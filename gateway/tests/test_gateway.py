@@ -59,6 +59,8 @@ import jwt
 import pytest
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi.testclient import TestClient
 from jwt import ImmatureSignatureError, InvalidAudienceError, MissingRequiredClaimError
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
@@ -77,6 +79,7 @@ from gateway.app import FEED_LIMIT_MAX, MESSAGE_BODY_MAX_BYTES, create_app
 from gateway.config import ConfigError, Settings
 from gateway.mcp_bridge import Bridge
 from gateway.oidc import CLOCK_LEEWAY_S, Verifier
+from gateway.perimeter import ATTESTATION_HEADER, POLICIES, TRANSPORTS, IngressPolicy, Refused
 from gateway.provisioning import INVITE_TTL_S, PERSONA, Provisioner, ring_covers
 from gateway.store import DAY_S, QuotaExceeded, Sealer, SealError, Store, day_start
 from gateway.tokens import TokenRewriter
@@ -86,6 +89,9 @@ PUBLIC_ORIGIN = f"https://{RELAY_HOST}"
 MCP_URL = f"{PUBLIC_ORIGIN}/mcp"
 RELAY_PUBLIC = f"wss://{RELAY_HOST}"
 CSRF = {"X-Crosswire-Requested-With": "1"}
+# What a client of the relay's public host sends: a gateway served on a loopback port (`served`)
+# answers only requests that name a host it serves (gateway/perimeter.py).
+AT_RELAY_HOST = {"Host": RELAY_HOST}
 
 
 def b64url(raw: bytes) -> str:
@@ -267,11 +273,12 @@ class Gateway:
         self.store: Store = app.state.store
         self.provisioner: Provisioner = app.state.provisioner
 
-    def sign_in(self, sub: str, *, email: str | None = None, name: str | None = None, **approve):
-        login = self.client.get("/auth/login", follow_redirects=False)
+    def sign_in(self, sub: str, *, email: str | None = None, name: str | None = None, at: str = "", **approve):
+        """A browser sign-in, at the client's base origin or at the served origin `at`."""
+        login = self.client.get(f"{at}/auth/login", follow_redirects=False)
         assert login.status_code == 302, login.text
         code, state = self.issuer.approve(login.headers["location"], sub=sub, email=email, name=name, **approve)
-        return self.client.get("/auth/callback", params={"code": code, "state": state}, follow_redirects=False)
+        return self.client.get(f"{at}/auth/callback", params={"code": code, "state": state}, follow_redirects=False)
 
     def bearer(self, sub: str, **kwargs) -> dict:
         """A remote MCP client's bearer: one audience, this gateway's /mcp, as the issuer grants it."""
@@ -301,15 +308,16 @@ def make_gateway(tmp_path, relay_server, issuer, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     opened = []
 
-    def make(**overrides) -> Gateway:
+    def make(*, relay: LoopbackRelay | None = None, base_url: str = PUBLIC_ORIGIN, **overrides) -> Gateway:
+        relay = relay or relay_server
         secret = secp256k1.generate_secret()
-        relay_server.add_member(secp256k1.pubkey_gen(secret).hex())
-        env = gateway_env(tmp_path / f"g{len(opened)}", relay_server.url, issuer, secret, **overrides)
+        relay.add_member(secp256k1.pubkey_gen(secret).hex())
+        env = gateway_env(tmp_path / f"g{len(opened)}", relay.url, issuer, secret, **overrides)
         app = create_app(Settings.from_env(env))
-        client = TestClient(app, base_url=PUBLIC_ORIGIN)
+        client = TestClient(app, base_url=base_url)
         client.__enter__()
         opened.append(client)
-        return Gateway(client, app, env, issuer, relay_server)
+        return Gateway(client, app, env, issuer, relay)
 
     yield make
     for client in opened:
@@ -732,12 +740,12 @@ def test_tokens_from_an_issuer_clock_a_moment_ahead_are_admitted(gateway):
     signed = gateway.sign_in(new_sub(), iat=ahead)
     assert (signed.status_code, signed.headers.get("location")) == (302, "/#relay"), signed.text
     verifier = Verifier(gateway.settings)
-    assert verifier.access_token(gateway.issuer.access_token("early", aud=[MCP_URL], iat=ahead, nbf=ahead)).sub == "early"
+    assert verifier.access_token(gateway.issuer.access_token("early", aud=[MCP_URL], iat=ahead, nbf=ahead), origin=PUBLIC_ORIGIN).sub == "early"
     far = int(time.time()) + 30
     refused = gateway.sign_in(new_sub(), iat=far)
     assert refused.status_code == 400 and "not yet valid" in refused.text, refused.text
     with pytest.raises(ImmatureSignatureError):
-        verifier.access_token(gateway.issuer.access_token("early", aud=[MCP_URL], nbf=far))
+        verifier.access_token(gateway.issuer.access_token("early", aud=[MCP_URL], nbf=far), origin=PUBLIC_ORIGIN)
 
 
 def test_a_bearer_names_this_gateway_and_nothing_else(gateway):
@@ -746,10 +754,10 @@ def test_a_bearer_names_this_gateway_and_nothing_else(gateway):
     issuer's resources must not replay here."""
     verifier, issuer = Verifier(gateway.settings), gateway.issuer
     for aud in ([MCP_URL], [PUBLIC_ORIGIN], [PUBLIC_ORIGIN, MCP_URL], MCP_URL):
-        assert verifier.access_token(issuer.access_token("someone", aud=aud)).sub == "someone", aud
+        assert verifier.access_token(issuer.access_token("someone", aud=aud), origin=PUBLIC_ORIGIN).sub == "someone", aud
     for aud in ([MCP_URL, "https://other.example"], ["https://other.example", PUBLIC_ORIGIN]):
         with pytest.raises(InvalidAudienceError, match="other.example"):
-            verifier.access_token(issuer.access_token("someone", aud=aud))
+            verifier.access_token(issuer.access_token("someone", aud=aud), origin=PUBLIC_ORIGIN)
 
 
 class FailurePage(HTMLParser):
@@ -1405,7 +1413,7 @@ def test_a_room_stream_sends_the_feed_then_each_post_through_the_gateway_at_once
     def bodies(body: dict) -> set[str]:
         return {m["body"] for m in body["messages"]}
 
-    with httpx.Client(timeout=wait) as http, contextlib.ExitStack() as left_open:
+    with httpx.Client(headers=AT_RELAY_HOST, timeout=wait) as http, contextlib.ExitStack() as left_open:
         with served(app, grace=0) as base:
             with room_stream(http, f"{base}/api/rooms/main/stream", session) as stream:
                 assert stream.status_code == 200
@@ -1488,7 +1496,7 @@ def test_a_room_stream_is_woken_by_its_rooms_watch_and_reads_nothing_while_quiet
     app = create_app(Settings.from_env({**gateway.env, "ROOM_STREAM_POLL_SECONDS": str(4 * wait),
                                         "ROOM_STREAM_KEEPALIVE_SECONDS": str(keepalive)}))
     reads, watch = counted_reads(app, monkeypatch), app.state.room_watch
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http:
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http:
         with room_stream(http, "/api/rooms/main/stream", session) as stream:
             frames = Frames(stream)
             (event, body, _), _ = frames.event()
@@ -1536,7 +1544,7 @@ def test_a_room_stream_reads_on_a_timer_only_while_its_rooms_watch_is_down(gatew
         spare.bind(("127.0.0.1", 0))
         closed_port = spare.getsockname()[1]
     dial = watch.dial
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http:
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http:
         with room_stream(http, "/api/rooms/main/stream", session) as stream:
             frames = Frames(stream)
             assert frames.event()[0][0] == "snapshot"
@@ -1738,7 +1746,7 @@ def test_the_mcp_event_stream_stays_open_until_its_session_is_deleted(gateway):
     ends it."""
     with served(create_app(Settings.from_env(gateway.env))) as origin:
         headers = gateway.bearer(new_sub())
-        with httpx.Client(base_url=origin, timeout=gateway.settings.relay_timeout_s) as http:
+        with httpx.Client(headers=AT_RELAY_HOST, base_url=origin, timeout=gateway.settings.relay_timeout_s) as http:
             opened = http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                              "params": {"protocolVersion": "2025-06-18"}},
                                headers={**headers, "Accept": "application/json, text/event-stream"})
@@ -1749,7 +1757,7 @@ def test_the_mcp_event_stream_stays_open_until_its_session_is_deleted(gateway):
                 assert stream.headers["mcp-session-id"] == headers["Mcp-Session-Id"]
                 chunks = stream.iter_bytes()
                 assert next(chunks).startswith(b": ready.")
-                with httpx.Client(base_url=origin, timeout=gateway.settings.relay_timeout_s) as other:
+                with httpx.Client(headers=AT_RELAY_HOST, base_url=origin, timeout=gateway.settings.relay_timeout_s) as other:
                     assert other.request("DELETE", "/mcp", headers=headers).status_code == 200
                 assert b"".join(chunks) == b"", "the stream ends when its session closes"
 
@@ -1925,7 +1933,7 @@ def test_a_private_relays_room_stream_ends_when_its_session_is_revoked(make_gate
     wait = gw.settings.relay_timeout_s
     app = create_app(Settings.from_env({**gw.env, "ROOM_STREAM_POLL_SECONDS": str(4 * wait),
                                         "ROOM_STREAM_KEEPALIVE_SECONDS": "0.3"}))
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http:
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http:
         with http.stream("GET", "/api/rooms/main/stream", headers={**CONSOLE, "Cookie": f"__Host-cw_session={session}"}) as stream:
             frames = Frames(stream)
             assert frames.event()[0][0] == "snapshot"
@@ -2161,7 +2169,7 @@ def test_withdrawal_during_room_read_withholds_the_payload(make_gateway, monkeyp
         return data
 
     monkeypatch.setattr(owner, "read_room", read)
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http, ThreadPoolExecutor(1) as pool:
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http, ThreadPoolExecutor(1) as pool:
         url = "/api/rooms/main"
         if stage == "cached":
             assert http.get(f"{url}/messages", headers=headers).status_code == 200
@@ -2235,7 +2243,7 @@ def test_private_mcp_stream_ends_when_admission_is_withdrawn(make_gateway):
     app = create_app(Settings.from_env({**gw.env, "ROOM_STREAM_POLL_SECONDS": "0.1"}))
     with (
         served(app) as base,
-        httpx.Client(base_url=base, timeout=5) as http,
+        httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=5) as http,
         http.stream("GET", "/mcp", headers={**gw.bearer(sub, **claims), "Accept": "text/event-stream"}) as response,
     ):
         frames = Frames(response)
@@ -2262,7 +2270,7 @@ def test_pre_post_read_cannot_replace_the_newer_cached_journal(make_gateway, mon
         return data
 
     monkeypatch.setattr(app.state.provisioner, "read_room", delayed)
-    with served(app) as base, httpx.Client(base_url=base, timeout=5) as http, ThreadPoolExecutor(1) as pool:
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=5) as http, ThreadPoolExecutor(1) as pool:
         messages = "/api/rooms/main/messages"
         pending = pool.submit(http.get, messages, headers=headers)
         try:
@@ -2507,22 +2515,22 @@ def test_a_private_gateways_bearer_names_its_mcp_resource_alone_and_when_it_was_
     revocation cutoff reads. A public gateway still takes the bare origin as well."""
     gw = make_gateway(**PRIVATE)
     verifier, issuer = Verifier(gw.settings), gw.issuer
-    assert verifier.access_token(issuer.access_token("someone", aud=[MCP_URL])).sub == "someone"
-    assert verifier.access_token(issuer.access_token("someone", aud=MCP_URL)).issued_at is not None
+    assert verifier.access_token(issuer.access_token("someone", aud=[MCP_URL]), origin=PUBLIC_ORIGIN).sub == "someone"
+    assert verifier.access_token(issuer.access_token("someone", aud=MCP_URL), origin=PUBLIC_ORIGIN).issued_at is not None
     for aud in ([PUBLIC_ORIGIN], PUBLIC_ORIGIN, [PUBLIC_ORIGIN, MCP_URL], [MCP_URL, "https://other.example"]):
         with pytest.raises(InvalidAudienceError):
-            verifier.access_token(issuer.access_token("someone", aud=aud))
+            verifier.access_token(issuer.access_token("someone", aud=aud), origin=PUBLIC_ORIGIN)
     now = int(time.time())
     undated = issuer.sign({"iss": issuer.url, "sub": "someone", "aud": [MCP_URL], "exp": now + 60}, key="ec")
     with pytest.raises(MissingRequiredClaimError):
-        verifier.access_token(undated)
+        verifier.access_token(undated, origin=PUBLIC_ORIGIN)
     ada = new_sub()
     assert gw.sign_in(ada, email="ada@work.example", **VOUCHED).status_code == 302
     origin_only = {"Authorization": "Bearer " + issuer.access_token(ada, aud=[PUBLIC_ORIGIN], email="ada@work.example",
                                                                     **VOUCHED)}
     assert mcp_call(gw, origin_only, "tools/list").status_code == 401
     public = Settings.from_env({k: v for k, v in gw.env.items() if k not in PRIVATE})
-    assert Verifier(public).access_token(issuer.access_token("x", aud=[PUBLIC_ORIGIN])).sub == "x"
+    assert Verifier(public).access_token(issuer.access_token("x", aud=[PUBLIC_ORIGIN]), origin=PUBLIC_ORIGIN).sub == "x"
 
 
 def test_sign_out_is_a_same_origin_post_and_a_get_only_asks(make_gateway):
@@ -2569,7 +2577,7 @@ def test_an_account_past_its_room_stream_cap_ends_its_oldest_stream(make_gateway
     wait = gw.settings.relay_timeout_s
     app = create_app(Settings.from_env({**gw.env, "ROOM_STREAM_POLL_SECONDS": "120",
                                         "ROOM_STREAM_KEEPALIVE_SECONDS": str(4 * wait)}))
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http:
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http:
         with room_stream(http, "/api/rooms/main/stream", sessions[ada]) as first, \
                 room_stream(http, "/api/rooms/main/stream", sessions[bob]) as other:
             oldest, bobs = Frames(first), Frames(other)
@@ -2623,7 +2631,7 @@ def test_an_account_past_its_mcp_session_cap_ends_its_oldest_mcp_stream(make_gat
     app = create_app(Settings.from_env(gw.env))
     with (
         served(app) as base,
-        httpx.Client(base_url=base, timeout=gw.settings.relay_timeout_s) as http,
+        httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=gw.settings.relay_timeout_s) as http,
         http.stream("GET", "/mcp", headers=headers) as first,
     ):
         oldest = Frames(first)
@@ -3005,11 +3013,11 @@ def test_a_room_stream_takes_its_place_before_its_first_read(make_gateway, monke
     monkeypatch.setattr(Provisioner, "read_room", held)
 
     def newer(base: str):
-        with httpx.Client(base_url=base, timeout=wait) as http, \
+        with httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http, \
                 room_stream(http, "/api/rooms/side/stream", session) as stream:
             return Frames(stream).event()[0][0]
 
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http, ThreadPoolExecutor(1) as pool, \
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http, ThreadPoolExecutor(1) as pool, \
             room_stream(http, "/api/rooms/main/stream", session) as first:
         oldest = Frames(first)
         assert oldest.event()[0][0] == "snapshot"
@@ -3069,7 +3077,7 @@ def test_a_replaced_room_stream_whose_client_reads_nothing_is_cut_off(make_gatew
                 arrived = stuck.recv(len(arrived) + 1024, socket.MSG_PEEK)
                 assert arrived, "the stuck stream ended before its snapshot"
             assert len(watch.streams[group]) == 1
-            with httpx.Client(transport=httpx.HTTPTransport(uds=str(path)), base_url=base, timeout=wait) as http, \
+            with httpx.Client(headers=AT_RELAY_HOST, transport=httpx.HTTPTransport(uds=str(path)), base_url=base, timeout=wait) as http, \
                     room_stream(http, f"/api/rooms/main/stream?limit={FEED_LIMIT_MAX}", session) as second:
                 newest = Frames(second)
                 assert newest.event()[0][0] == "snapshot"
@@ -3681,7 +3689,7 @@ def test_a_public_room_stream_ends_when_its_session_cookie_expires(make_gateway)
     session = gw.client.cookies.get("cw_session")
     app = create_app(Settings.from_env({**gw.env, "ROOM_STREAM_POLL_SECONDS": str(poll),
                                         "ROOM_STREAM_KEEPALIVE_SECONDS": str(4 * wait)}))
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http, \
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http, \
             room_stream(http, "/api/rooms/main/stream", session) as stream:
         frames = Frames(stream)
         assert frames.event()[0][0] == "snapshot"
@@ -3719,11 +3727,11 @@ def test_a_room_stream_replaced_during_a_later_read_stops_waiting_for_it(make_ga
     monkeypatch.setattr(Provisioner, "read_room", held)
 
     def first_event(base: str, slug: str):
-        with httpx.Client(base_url=base, timeout=wait) as http, \
+        with httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http, \
                 room_stream(http, f"/api/rooms/{slug}/stream", session) as stream:
             return Frames(stream).event()[0]
 
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http, ThreadPoolExecutor(1) as pool, \
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http, ThreadPoolExecutor(1) as pool, \
             room_stream(http, "/api/rooms/main/stream", session) as older:
         frames = Frames(older)
         assert frames.event()[0][0] == "snapshot"
@@ -3767,7 +3775,7 @@ def test_a_room_stream_replaced_during_its_first_read_stops_waiting_for_it(make_
     monkeypatch.setattr(Provisioner, "read_room", held)
 
     def first_event(base: str, slug: str):
-        with httpx.Client(base_url=base, timeout=wait) as http, \
+        with httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http, \
                 room_stream(http, f"/api/rooms/{slug}/stream", session) as stream:
             return Frames(stream).event()[0]
 
@@ -4183,7 +4191,7 @@ def test_a_member_its_keeper_removes_is_told_not_a_member_by_the_feed_its_stream
     def signed(session: str) -> dict:
         return {**CONSOLE, "Cookie": f"cw_session={session}"}
 
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http:
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http:
         assert http.post("/api/rooms/main/messages", json={"body": "before"},
                          headers=signed(keeper_session)).status_code == 201
         read = http.get(f"/api/rooms/{slug}/messages", headers=signed(carol_session))
@@ -4243,7 +4251,7 @@ def test_a_rooms_access_list_is_read_once_for_requests_together_and_kept_until_t
     monkeypatch.setattr(Provisioner, "room_access", counted)
     monkeypatch.setattr(Provisioner, "_cli", cli)
     headers = {**CONSOLE, "Cookie": f"cw_session={session}"}
-    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http, ThreadPoolExecutor(2) as pool:
+    with served(app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base, timeout=wait) as http, ThreadPoolExecutor(2) as pool:
         def read(**params) -> dict:
             got = http.get("/api/rooms/main/access", headers=headers, params=params)
             assert got.status_code == 200, got.text
@@ -4383,3 +4391,261 @@ def test_invite_terms_and_room_roles_are_added_to_a_database_written_before_them
             store.insert_invite(secrets.token_hex(32), "keeper", "main", 7, 10, role=role, history=history)
     store.set_room_role("keeper", "main-aaaaaaaaaaaa", "read-only")
     assert store.rooms("keeper")[0].role is None, "a room its account created keeps no role: it is the keeper's"
+
+
+# ========================================================== origins, tenant hosts, the edge
+# A company's Crosswire host under the example tenant domain, and the canonical NIP-42 URL its
+# relay knows itself by. ACME is the environment of that company's gateway: private, admitting
+# the company's own domain.
+TENANT_DOMAIN = "app.example.com"
+TENANT_HOST = f"acme-wire.{TENANT_DOMAIN}"
+TENANT_ORIGIN = f"https://{TENANT_HOST}"
+TENANT_RELAY = f"wss://{TENANT_HOST}"
+ACME = {"TENANT_WIRE_DOMAIN": TENANT_DOMAIN, "PUBLIC_ORIGIN": TENANT_ORIGIN, "RELAY_PUBLIC_URL": TENANT_RELAY,
+        "ALLOWED_EMAIL_DOMAINS": "acme.example"}
+MCP_ACCEPT = {"Accept": "application/json, text/event-stream"}
+INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+
+
+@pytest.fixture(scope="session")
+def tenant_relay():
+    """A second relay, switched as `relay_server` is, that knows itself by the company's own
+    Crosswire URL, as ncli does with NCLI_NIP11_URL=wss://<company>-wire.<tenant domain>."""
+    with NcliRefusals(public_url=TENANT_RELAY, member_claims=True) as relay:
+        yield relay
+
+
+@pytest.fixture
+def tenant_client(issuer, monkeypatch):
+    """The gateway's provider client, registered for the company's origin as well as the shared one:
+    each origin a gateway serves is a redirect URI and an audience of its client."""
+    monkeypatch.setattr(issuer, "client_audiences",
+                        [*issuer.client_audiences, TENANT_ORIGIN, f"{TENANT_ORIGIN}/mcp"])
+    return issuer
+
+
+def test_a_request_naming_a_host_the_gateway_does_not_serve_is_421_before_any_route(gateway):
+    """Host (HTTP/2's :authority) must name the one origin the gateway serves, or the request is
+    421 Misdirected Request and no route runs: no cookie is set and nothing is provisioned. The
+    kubelet's /healthz probe, which names the pod's address, is the one route answered anyway."""
+    elsewhere = f"https://globex-wire.{TENANT_DOMAIN}"
+    for method, path in (("GET", "/api/me"), ("GET", "/auth/login"), ("GET", "/auth/callback"),
+                         ("POST", "/auth/logout"), ("POST", "/api/rooms"), ("POST", "/mcp"), ("OPTIONS", "/mcp"),
+                         ("GET", "/.well-known/oauth-protected-resource/mcp"), ("GET", "/openapi.json"),
+                         ("POST", "/tools/mailbox_list"), ("GET", "/no-such-route")):
+        answer = gateway.client.request(method, f"{elsewhere}{path}", headers={**CSRF, "Origin": elsewhere})
+        assert (answer.status_code, answer.json()["error"]) == (421, "misdirected_request"), (method, path)
+        assert "set-cookie" not in answer.headers and answer.headers["cache-control"] == "no-store"
+    # A browser's MCP client can read the refusal: CORS stamps it as it stamps every /mcp answer.
+    assert gateway.client.post(f"{elsewhere}/mcp").headers["access-control-allow-origin"] == "*"
+    assert gateway.client.get("http://10.0.0.7:8080/healthz").json() == {"ok": True}
+    # Host as RFC 9110 writes it, in any case and with the default port or without; nothing else.
+    for host, answered in (("RELAY.Example.COM", True), (f"{RELAY_HOST}:443", True), (f"{RELAY_HOST}:8443", False),
+                         (f"{RELAY_HOST}.", False), (f"user@{RELAY_HOST}", False), (f"{RELAY_HOST}:https", False),
+                         (f"{RELAY_HOST}/api", False), (f"evil.example, {RELAY_HOST}", False)):
+        assert gateway.client.get("/api/me", headers={"Host": host}).status_code == (200 if answered else 421), host
+    # Two Host headers name no one origin, whichever comes first.
+    for hosts in ((RELAY_HOST, TENANT_HOST), (TENANT_HOST, RELAY_HOST)):
+        assert gateway.client.get("/api/me", headers=[("Host", h) for h in hosts]).status_code == 421, hosts
+    # On a real socket, uvicorn hands over the Host the client sent: its loopback address is no
+    # host this gateway serves.
+    with served(create_app(Settings.from_env(gateway.env))) as base, httpx.Client(base_url=base, timeout=5) as http:
+        assert http.get("/api/me").status_code == 421
+        assert http.get("/api/me", headers=AT_RELAY_HOST).json()["authenticated"] is False
+        assert http.get("/healthz").status_code == 200
+
+
+def test_a_tenant_gateway_is_one_companys_crosswire_host_and_names_its_canonical_nip42_url(tmp_path, issuer):
+    """TENANT_WIRE_DOMAIN makes the gateway one company's: PUBLIC_ORIGIN is that company's single-
+    label Crosswire host, RELAY_PUBLIC_URL is exactly wss:// on it (the URL its relay takes NIP-42
+    proofs for), it admits only listed people, and no legacy origin is another company's host.
+    Anything else stops the process with a message naming what is wrong."""
+    env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret(), **ACME)
+    settings = Settings.from_env(env)
+    assert (settings.company, settings.origins, settings.relay_public_url) == ("acme", (TENANT_ORIGIN,), TENANT_RELAY)
+    moving = Settings.from_env({**env, "LEGACY_PUBLIC_ORIGINS": PUBLIC_ORIGIN})
+    assert (moving.origins, moving.mcp_url) == ((TENANT_ORIGIN, PUBLIC_ORIGIN), f"{TENANT_ORIGIN}/mcp")
+    # Without TENANT_WIRE_DOMAIN the gateway names no company, as before.
+    assert Settings.from_env(gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())).company is None
+    wire_host = f"PUBLIC_ORIGIN must be https://<company>-wire.{TENANT_DOMAIN}"
+    canonical = f"RELAY_PUBLIC_URL must be {TENANT_RELAY} on this tenant gateway"
+    globex = f"globex-wire.{TENANT_DOMAIN}"
+    for change, said in (
+            ({"RELAY_PUBLIC_URL": f"{TENANT_RELAY}/"}, canonical),
+            ({"RELAY_PUBLIC_URL": f"{TENANT_RELAY}:443"}, canonical),
+            ({"RELAY_PUBLIC_URL": f"wss://{globex}"}, canonical),
+            ({"RELAY_PUBLIC_URL": RELAY_PUBLIC}, canonical),
+            ({"PUBLIC_ORIGIN": f"https://acme.{TENANT_DOMAIN}", "RELAY_PUBLIC_URL": f"wss://acme.{TENANT_DOMAIN}"},
+             wire_host),
+            ({"PUBLIC_ORIGIN": f"https://ops.{TENANT_HOST}", "RELAY_PUBLIC_URL": f"wss://ops.{TENANT_HOST}"}, wire_host),
+            ({"PUBLIC_ORIGIN": f"{TENANT_ORIGIN}:8443"}, wire_host),
+            ({"PUBLIC_ORIGIN": f"https://Acme-wire.{TENANT_DOMAIN}"}, wire_host),
+            ({"PUBLIC_ORIGIN": f"https://-wire.{TENANT_DOMAIN}", "RELAY_PUBLIC_URL": f"wss://-wire.{TENANT_DOMAIN}"},
+             wire_host),
+            ({"PUBLIC_ORIGIN": PUBLIC_ORIGIN, "RELAY_PUBLIC_URL": RELAY_PUBLIC}, wire_host),
+            # The slug "globex-wire" would have the workspace host globex-wire.<domain>: globex's Crosswire host.
+            ({"PUBLIC_ORIGIN": f"https://globex-wire-wire.{TENANT_DOMAIN}",
+              "RELAY_PUBLIC_URL": f"wss://globex-wire-wire.{TENANT_DOMAIN}"}, "ends in '-wire'"),
+            ({"ALLOWED_EMAIL_DOMAINS": None}, "a tenant gateway (TENANT_WIRE_DOMAIN) must be private"),
+            ({"LEGACY_PUBLIC_ORIGINS": f"https://{globex}"}, f"is under {TENANT_DOMAIN}"),
+            ({"LEGACY_PUBLIC_ORIGINS": f"https://{TENANT_DOMAIN}"}, f"is under {TENANT_DOMAIN}"),
+            ({"LEGACY_PUBLIC_ORIGINS": f"{TENANT_ORIGIN}:443"}, f"names the host and port of {TENANT_ORIGIN}"),
+            ({"LEGACY_PUBLIC_ORIGINS": f"{PUBLIC_ORIGIN} {PUBLIC_ORIGIN}"}, f"names the host and port of {PUBLIC_ORIGIN}"),
+            ({"LEGACY_PUBLIC_ORIGINS": " , "}, "LEGACY_PUBLIC_ORIGINS is set but lists nothing"),
+            ({"LEGACY_PUBLIC_ORIGINS": "http://relay.example.org"}, "https:// beyond loopback"),
+            ({"TENANT_WIRE_DOMAIN": " "}, "TENANT_WIRE_DOMAIN is set but empty"),
+            ({"TENANT_WIRE_DOMAIN": "localhost"}, "TENANT_WIRE_DOMAIN: 'localhost'")):
+        changed = {k: v for k, v in {**env, **change}.items() if v is not None}
+        with pytest.raises(ConfigError) as refused:
+            Settings.from_env(changed)
+        assert said in str(refused.value), (change, str(refused.value))
+
+
+def test_a_gateway_moving_hosts_answers_both_and_binds_each_request_to_its_own_origin(
+        make_gateway, tenant_relay, tenant_client):
+    """A company's gateway on its own Crosswire host, still answering on the shared host its
+    clients knew (LEGACY_PUBLIC_ORIGINS) while they move. Each origin is a whole front door of
+    its own: sign-in returns to the origin it started at, a session holds there alone, a page of
+    the other origin is another site, and a bearer must name the origin it is presented at.
+    Everything handed out names the canonical origin and NIP-42 URL. Its relay knows itself by
+    the company's URL, so the gateway's own NIP-42 proofs name it."""
+    gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, LEGACY_PUBLIC_ORIGINS=PUBLIC_ORIGIN, **ACME)
+    client, issuer = gw.client, tenant_client
+    # Sign-in starts and ends at the origin asked: its redirect URI and its one audience.
+    for at in (PUBLIC_ORIGIN, TENANT_ORIGIN):
+        login = client.get(f"{at}/auth/login", follow_redirects=False)
+        query = parse_qs(urlsplit(login.headers["location"]).query)
+        assert (query["redirect_uri"], query["audience"]) == ([f"{at}/auth/callback"], [f"{at}/mcp"]), at
+    # The company's own people, not the operator's or another company's.
+    refused = gw.sign_in(new_sub(), email="mallory@work.example", at=PUBLIC_ORIGIN, **VOUCHED)
+    assert refused.status_code == 403 and "does not admit addresses at work.example" in refused.text
+    ada = new_sub()
+    assert gw.sign_in(ada, email="ada@acme.example", at=PUBLIC_ORIGIN, **VOUCHED).status_code == 302
+    me = client.get(f"{PUBLIC_ORIGIN}/api/me").json()
+    assert me["authenticated"] is True
+    assert (me["relay_url"], me["mcp_url"]) == (TENANT_RELAY, f"{TENANT_ORIGIN}/mcp"), "the canonical ones"
+    # The session holds at the origin that issued it: its cookie sent to the other is not a session.
+    cookie = client.cookies.get("__Host-cw_session", domain=RELAY_HOST)
+    assert client.get("/api/me").json()["authenticated"] is False
+    elsewhere = client.get("/api/me", headers={"Cookie": f"__Host-cw_session={cookie}"})
+    assert elsewhere.json()["authenticated"] is False
+    # A page of the gateway's other origin is another site.
+    cross = client.post(f"{PUBLIC_ORIGIN}/api/rooms", json={"slug": "ops"}, headers={"Origin": TENANT_ORIGIN})
+    assert (cross.status_code, cross.json()["error"]) == (403, "cross_site")
+    made = client.post(f"{PUBLIC_ORIGIN}/api/rooms", json={"slug": "ops"}, headers={"Origin": PUBLIC_ORIGIN})
+    assert made.status_code == 201, made.text
+    # Signed in at the company's own origin too, the same account.
+    assert gw.sign_in(ada, email="ada@acme.example", **VOUCHED).status_code == 302
+    assert [r["slug"] for r in client.get("/api/me").json()["rooms"]] == ["main", "ops"]
+    # RFC 9728 and OpenAPI describe the origin asked; a bearer names the origin it is presented at.
+    bearers = {at: {"Authorization": "Bearer " + issuer.access_token(
+        ada, aud=[f"{at}/mcp"], email="ada@acme.example", **VOUCHED)} for at in (PUBLIC_ORIGIN, TENANT_ORIGIN)}
+    for at, other in ((PUBLIC_ORIGIN, TENANT_ORIGIN), (TENANT_ORIGIN, PUBLIC_ORIGIN)):
+        assert client.get(f"{at}/.well-known/oauth-protected-resource/mcp").json()["resource"] == f"{at}/mcp"
+        assert client.get(f"{at}/openapi.json").json()["servers"] == [{"url": at}]
+        opened = client.post(f"{at}/mcp", json=INITIALIZE, headers={**bearers[at], **MCP_ACCEPT})
+        assert opened.status_code == 200, opened.text
+        foreign = client.post(f"{at}/mcp", json=INITIALIZE, headers={**bearers[other], **MCP_ACCEPT})
+        assert foreign.status_code == 401, foreign.text
+        assert foreign.headers["www-authenticate"].startswith(
+            f'Bearer resource_metadata="{at}/.well-known/oauth-protected-resource/mcp"')
+
+
+def test_a_relay_that_takes_nip42_proofs_for_another_url_provisions_nothing(make_gateway, tenant_client):
+    """The relay, not the gateway, checks NIP-42, against the one URL it knows itself by (ncli's
+    NCLI_NIP11_URL). A company's gateway whose RELAY_PUBLIC_URL names the company's host, dialling
+    a relay that still knows itself by the shared host, proves nothing to it: the sign-in ends on a
+    page that says so, and no account joins the relay. A relay moving to a company host moves its
+    NCLI_NIP11_URL and the gateway's RELAY_PUBLIC_URL together."""
+    gw = make_gateway(base_url=TENANT_ORIGIN, **ACME)
+    assert gw.relay_server.name == RELAY_PUBLIC
+    ada = new_sub()
+    answer = gw.sign_in(ada, email="ada@acme.example", **VOUCHED)
+    assert answer.status_code == 502, answer.text
+    assert "could not be set up" in answer.text
+    assert not [line for line in answer.headers.get_list("set-cookie") if "cw_session=" in line]
+    user = gw.store.user(ada)
+    assert user is None or user.joined_relay_at is None
+    assert gw.client.get("/api/me").json()["authenticated"] is False
+
+
+def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_admits(make_gateway, tmp_path, issuer):
+    """INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID: every request but
+    /healthz carries one X-Ingress-Attestation, an EdDSA JWT the edge signed, naming this request's
+    origin, this gateway's container and a transport the company's policy admits; or it is 403
+    before any route runs. Here the edge's keys are real Ed25519 keys, one retiring and one new."""
+    retiring, edge, stranger = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+
+    def hexkey(key) -> str:
+        return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    def stamp(key=edge, **claims) -> str:
+        now = int(time.time())
+        body = {"aud": PUBLIC_ORIGIN, "iat": now, "exp": now + 60, "tenant_id": "tenant-1", "container_id": "ctr-acme",
+                "transport": "tailscale", "policy_version": 7, **claims}
+        return jwt.encode({k: v for k, v in body.items() if v is not None}, key, algorithm="EdDSA")
+
+    edge_env = {"INGRESS_ATTESTATION_KEYS": f"{hexkey(retiring)}, {hexkey(edge)}", "TENANT_ACCESS_POLICY": "private",
+                "TENANT_CONTAINER_ID": "ctr-acme"}
+    gw = make_gateway(**edge_env)
+
+    def me(*stamps: str):
+        return gw.client.get("/api/me", headers=[(ATTESTATION_HEADER, s) for s in stamps])
+
+    assert gw.client.get("/healthz").json() == {"ok": True}
+    for stamps, code in (
+            ((), "ingress_unattested"),
+            ((stamp(), stamp()), "ingress_unattested"),
+            ((stamp(key=stranger),), "ingress_unattested"),
+            ((stamp(aud=TENANT_ORIGIN),), "ingress_unattested"),
+            ((stamp(aud=[PUBLIC_ORIGIN, TENANT_ORIGIN]),), "ingress_unattested"),
+            ((stamp(exp=int(time.time()) - 5),), "ingress_unattested"),
+            ((stamp(exp=None),), "ingress_unattested"),
+            ((stamp(tenant_id=None),), "ingress_unattested"),
+            ((stamp(policy_version=None),), "ingress_unattested"),
+            ((stamp(transport=None),), "ingress_unattested"),
+            ((jwt.encode({"aud": PUBLIC_ORIGIN}, "not-the-edge-key-but-long-enough-for-hs256", algorithm="HS256"),),
+             "ingress_unattested"),
+            (("not a jwt",), "ingress_unattested"),
+            ((stamp(container_id="ctr-globex"),), "wrong_container"),
+            ((stamp(transport="public"),), "transport_not_permitted"),
+            ((stamp(transport="network"),), "transport_not_permitted"),
+            ((stamp(transport="carrier-pigeon"),), "transport_not_permitted")):
+        answer = me(*stamps)
+        assert (answer.status_code, answer.json()["error"]) == (403, code), (stamps, answer.text)
+    assert me(stamp()).status_code == 200 and me(stamp(key=retiring, transport="privatelink")).status_code == 200
+    # The host is checked first: an attested request for a host the gateway does not serve is 421.
+    assert gw.client.get(f"{TENANT_ORIGIN}/api/me", headers={ATTESTATION_HEADER: stamp()}).status_code == 421
+    # A whole sign-in and a room, through the edge.
+    gw.client.headers[ATTESTATION_HEADER] = stamp(exp=int(time.time()) + 600)
+    ada = new_sub()
+    assert gw.sign_in(ada, email="ada@work.example").status_code == 302
+    assert [r["slug"] for r in gw.client.get("/api/me").json()["rooms"]] == ["main"]
+    # What each policy admits, as the architecture states it.
+    admitted = {"sso": {"public", "network", "privatelink", "tailscale"},
+                "sso+network": {"network", "privatelink", "tailscale"},
+                "private": {"privatelink", "tailscale"}}
+    assert set(POLICIES) == set(admitted) and TRANSPORTS == admitted["sso"]
+    for policy, transports in admitted.items():
+        checker = IngressPolicy(keys=(edge.public_key(),), policy=policy, container_id="ctr-acme")
+        for transport in TRANSPORTS:
+            token = stamp(transport=transport)
+            if transport in transports:
+                assert checker.verify(token, origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S)["transport"] == transport
+            else:
+                with pytest.raises(Refused) as refused:
+                    checker.verify(token, origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S)
+                assert refused.value.code == "transport_not_permitted", (policy, transport)
+    # All three or none; each read strictly.
+    env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())
+    for change, said in (
+            ({"TENANT_ACCESS_POLICY": None}, "set TENANT_ACCESS_POLICY too"),
+            ({"TENANT_CONTAINER_ID": " "}, "set TENANT_CONTAINER_ID too"),
+            ({"TENANT_ACCESS_POLICY": "vpn"}, "TENANT_ACCESS_POLICY must be one of sso, sso+network, private"),
+            ({"INGRESS_ATTESTATION_KEYS": "npub1notahexkey"}, "is not an Ed25519 public key as 64 hex characters"),
+            ({"INGRESS_ATTESTATION_KEYS": " , "}, "INGRESS_ATTESTATION_KEYS is set but lists nothing")):
+        changed = {k: v for k, v in {**env, **edge_env, **change}.items() if v is not None}
+        with pytest.raises(ConfigError) as refused:
+            Settings.from_env(changed)
+        assert said in str(refused.value), (change, str(refused.value))
+    assert Settings.from_env(env).ingress is None

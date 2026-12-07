@@ -7,11 +7,15 @@ MAX_INVITES_PER_USER_DAY, MAX_ROOM_STREAMS_PER_USER, MAX_MCP_SESSIONS_PER_USER, 
 RELAY_TIMEOUT_SECONDS, OIDC_STATE_TTL_SECONDS, MCP_SSE_KEEPALIVE_SECONDS,
 ROOM_STREAM_POLL_SECONDS, ROOM_STREAM_KEEPALIVE_SECONDS, ALLOWED_EMAIL_DOMAINS, ALLOWED_EMAILS,
 TRUSTED_ROOM_AUTHORITIES, CROSSWIRE_META_KEYS (nostr-mailbox's own: which `meta` keys hosted
-posts carry; never machine).
+posts carry; never machine), LEGACY_PUBLIC_ORIGINS, TENANT_WIRE_DOMAIN, and, together,
+INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID (gateway/perimeter.py).
 gateway/README.md says what each one does. A value that is missing or malformed stops the
 process with a message naming it; nothing is guessed. ALLOWED_EMAIL_DOMAINS and ALLOWED_EMAILS
 make the gateway private (gateway/admission.py). Either one set but empty also stops the process:
-an allowlist that renders blank must not leave a private relay open to everyone."""
+an allowlist that renders blank must not leave a private relay open to everyone. So does a
+TENANT_WIRE_DOMAIN or LEGACY_PUBLIC_ORIGINS set but empty, and a tenant gateway that is not
+private: every company's people sign in with the same provider, and a public tenant gateway
+would give any of them an account on this company's relay."""
 from __future__ import annotations
 
 import ipaddress
@@ -28,7 +32,9 @@ from nostr_mailbox.errors import NostrError
 from nostr_mailbox.event import DEFAULT_WAIT_S
 from nostr_mailbox.profile import ProfileError, slug
 
+from . import perimeter
 from .admission import DOMAINS_ENV, EMAILS_ENV, PUBLIC, Admission, parse_addresses, parse_domains
+from .perimeter import LEGACY_ENV, TENANT_DOMAIN_ENV, IngressPolicy, ServedOrigin
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 # RFC 2104 §3: an HMAC key shorter than the hash's output (32 bytes for SHA-256) weakens it.
@@ -207,6 +213,79 @@ def _pubkey_list(env: Mapping[str, str], name: str) -> frozenset[str]:
     return frozenset(keys)
 
 
+def _legacy_origins(env: Mapping[str, str], public_origin: str) -> tuple[str, ...]:
+    """LEGACY_PUBLIC_ORIGINS: the origins the gateway also answers on while clients move off
+    them. Absent: none. Present: at least one, none naming the host and port of PUBLIC_ORIGIN
+    or of another listed origin, since a Host header could not tell the two apart."""
+    raw = env.get(LEGACY_ENV)
+    if raw is None:
+        return ()
+    items = [item for item in re.split(r"[\s,]+", raw) if item]
+    if not items:
+        raise ConfigError(f"{LEGACY_ENV} is set but lists nothing. Unset it, or list the origins this gateway "
+                          "still answers on, such as https://relay.example.org")
+    served = [ServedOrigin.of(public_origin)]
+    for item in items:
+        listed = ServedOrigin.of(_origin(LEGACY_ENV, item))
+        clash = next((known.url for known in served if (known.host, known.port) == (listed.host, listed.port)), None)
+        if clash is not None:
+            raise ConfigError(f"{LEGACY_ENV}: {item!r} names the host and port of {clash}, which this gateway "
+                              "already serves")
+        served.append(listed)
+    return tuple(known.url for known in served[1:])
+
+
+def _company(env: Mapping[str, str], public_origin: str, relay_public: str, legacy: tuple[str, ...],
+             admission: Admission) -> str | None:
+    """With TENANT_WIRE_DOMAIN set, the company whose Crosswire host PUBLIC_ORIGIN is
+    (gateway/perimeter.py), after checking that RELAY_PUBLIC_URL is that host's canonical NIP-42
+    URL, that no legacy origin is another company's host, and that the gateway is private."""
+    raw = env.get(TENANT_DOMAIN_ENV)
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise ConfigError(f"{TENANT_DOMAIN_ENV} is set but empty. Unset it, or name the parent of the company "
+                          "hosts, such as app.example.com")
+    try:
+        domain = perimeter.tenant_domain(raw)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    host = urlsplit(public_origin).hostname or ""
+    company = perimeter.wire_company(host, domain) if public_origin == f"https://{host}" else None
+    if company is None:
+        raise ConfigError(f"PUBLIC_ORIGIN must be https://<company>{perimeter.WIRE_SUFFIX}.{domain} on a tenant "
+                          f"gateway ({TENANT_DOMAIN_ENV}): lowercase, one label before {domain}, and no port. "
+                          f"Got {public_origin!r}")
+    try:
+        perimeter.check_company(company)
+    except ValueError as exc:
+        raise ConfigError(f"PUBLIC_ORIGIN: {exc}") from exc
+    canonical = f"wss://{host}"
+    if relay_public != canonical:
+        raise ConfigError(f"RELAY_PUBLIC_URL must be {canonical} on this tenant gateway, got {relay_public!r}. "
+                          "The relay takes NIP-42 proofs for one URL, the company's Crosswire host, and its "
+                          "NCLI_NIP11_URL must be that same URL, with no port, path or trailing slash")
+    for listed in legacy:
+        legacy_host = urlsplit(listed).hostname or ""
+        if legacy_host == domain or legacy_host.endswith(f".{domain}"):
+            raise ConfigError(f"{LEGACY_ENV}: {listed!r} is under {domain}, where every host is some company's "
+                              "own. List only the shared host this company is moving off")
+    if not admission.restricted:
+        raise ConfigError(f"a tenant gateway ({TENANT_DOMAIN_ENV}) must be private: set {DOMAINS_ENV} or "
+                          f"{EMAILS_ENV} to the company's own domains or people. Every company signs in with the "
+                          "same provider, and a public tenant gateway gives any of them an account on this "
+                          "company's relay")
+    return company
+
+
+def _ingress(env: Mapping[str, str]) -> IngressPolicy | None:
+    try:
+        return perimeter.ingress_policy(env.get(perimeter.KEYS_ENV), env.get(perimeter.POLICY_ENV),
+                                        env.get(perimeter.CONTAINER_ENV))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
 @dataclass(frozen=True)
 class Settings:
     public_origin: str
@@ -245,31 +324,52 @@ class Settings:
     trusted_room_authorities: frozenset[str] = frozenset()
     # The `meta` keys hosted posts carry (CROSSWIRE_META_KEYS while the app serves): never machine.
     meta_keys: tuple[str, ...] = HOSTED_META_KEYS
+    # Origins answered beside PUBLIC_ORIGIN while clients move off them (LEGACY_PUBLIC_ORIGINS).
+    legacy_origins: tuple[str, ...] = ()
+    # The company whose Crosswire host PUBLIC_ORIGIN is, when TENANT_WIRE_DOMAIN is set.
+    company: str | None = None
+    # What a tenant edge's attestation must say (INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY,
+    # TENANT_CONTAINER_ID). None: no attestation is checked.
+    ingress: IngressPolicy | None = None
 
     def __repr__(self) -> str:                  # never the secrets
         return f"Settings(public_origin={self.public_origin!r}, relay={self.relay_public_url!r})"
 
     # ------------------------------------------------------------------ derived
     @property
+    def origins(self) -> tuple[str, ...]:
+        """Every origin the gateway answers on: PUBLIC_ORIGIN first, then the legacy ones."""
+        return (self.public_origin, *self.legacy_origins)
+
+    @property
+    def served_origins(self) -> tuple[ServedOrigin, ...]:
+        return tuple(ServedOrigin.of(url) for url in self.origins)
+
+    @property
     def mcp_url(self) -> str:
-        return f"{self.public_origin}/mcp"
+        """The canonical MCP endpoint, the one the console and every new client are told."""
+        return self.mcp_url_at(self.public_origin)
 
-    @property
-    def resource_metadata_url(self) -> str:
-        return f"{self.public_origin}/.well-known/oauth-protected-resource/mcp"
+    @staticmethod
+    def mcp_url_at(origin: str) -> str:
+        return f"{origin}/mcp"
 
-    @property
-    def redirect_uri(self) -> str:
-        return f"{self.public_origin}/auth/callback"
+    @staticmethod
+    def resource_metadata_url_at(origin: str) -> str:
+        return f"{origin}/.well-known/oauth-protected-resource/mcp"
 
-    @property
-    def audiences(self) -> list[str]:
-        """What an access token for this gateway may name in `aud`. A private gateway takes
-        exactly the resource it advertises (RFC 9728 metadata, the browser's own request):
-        PUBLIC_ORIGIN/mcp. A public gateway also takes the bare origin, as it always did."""
+    @staticmethod
+    def redirect_uri_at(origin: str) -> str:
+        return f"{origin}/auth/callback"
+
+    def audiences_at(self, origin: str) -> list[str]:
+        """What an access token presented at `origin` may name in `aud`. A private gateway takes
+        exactly the resource it advertises there (RFC 9728 metadata, the browser's own request):
+        `<origin>/mcp`. A public gateway also takes the bare origin, as it always did. A token
+        for another served origin is refused: each origin is its own resource (RFC 8707)."""
         if self.admission.restricted:
-            return [self.mcp_url]
-        return [self.public_origin, self.mcp_url]
+            return [self.mcp_url_at(origin)]
+        return [origin, self.mcp_url_at(origin)]
 
     @property
     def homes_dir(self) -> Path:
@@ -343,7 +443,12 @@ class Settings:
             raise ConfigError(str(exc)) from exc
         data_dir = Path(env.get("DATA_DIR", "").strip() or "/data")
         homes_dir = _homes_dir(env, data_dir)
+        admission = _admission(env)
+        legacy = _legacy_origins(env, public_origin)
         return cls(
+            legacy_origins=legacy,
+            company=_company(env, public_origin, relay_public, legacy, admission),
+            ingress=_ingress(env),
             meta_keys=_meta_keys(env),
             public_origin=public_origin,
             relay_public_url=relay_public,
@@ -366,7 +471,7 @@ class Settings:
             mcp_sse_keepalive_s=_seconds(env, "MCP_SSE_KEEPALIVE_SECONDS", None),
             room_stream_poll_s=_seconds(env, "ROOM_STREAM_POLL_SECONDS", DEFAULT_ROOM_STREAM_POLL_S),
             room_stream_keepalive_s=_seconds(env, "ROOM_STREAM_KEEPALIVE_SECONDS", DEFAULT_ROOM_STREAM_KEEPALIVE_S),
-            admission=_admission(env),
+            admission=admission,
             max_room_streams_per_user=_positive_count(env, "MAX_ROOM_STREAMS_PER_USER", None),
             max_mcp_sessions_per_user=_positive_count(env, "MAX_MCP_SESSIONS_PER_USER", None),
             trusted_room_authorities=_pubkey_list(env, "TRUSTED_ROOM_AUTHORITIES"),

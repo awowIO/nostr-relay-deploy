@@ -40,8 +40,13 @@
     POST|GET|DELETE /mcp                             Streamable HTTP MCP, JWT bearer
     GET  /openapi.json, POST /tools/<tool>           the same tools as OpenAPI 3.1 operations
 
+Every request but GET /healthz names one origin the gateway serves in its Host (PUBLIC_ORIGIN,
+or one of LEGACY_PUBLIC_ORIGINS while clients move off it), or it is answered 421 before any route
+runs; behind a tenant edge, it also carries that edge's attestation (gateway/perimeter.py). The
+request then acts for that origin alone, its own origin below.
+
 The browser routes are same-origin with the console; a POST must carry an Origin equal to
-PUBLIC_ORIGIN, or no Origin and `X-Crosswire-Requested-With` (which no other site can send
+its own origin, or no Origin and `X-Crosswire-Requested-With` (which no other site can send
 without a CORS preflight, which these routes never answer). A room's messages are read under
 the same rule, GET included (so a browser reads the stream with fetch(), not EventSource, which
 can send neither), and so is a room's access list. A room route answers only for a room whose
@@ -70,7 +75,7 @@ person only when the provider vouches for a listed address. It checks that at ea
   is cleared, which ends every session it holds.
 - each read of the browser session. Its server-side session and verified address must
   still be admitted. Room reads check again before releasing their payloads.
-- each bearer at /mcp and /tools/*. The token names PUBLIC_ORIGIN/mcp alone in `aud`; its own
+- each bearer at /mcp and /tools/*. The token names its own origin's /mcp alone in `aud`; its own
   email must be verified and admitted, and it must be the account's recorded email. A bearer
   issued before the account's admission last changed (a withdrawal, a readmission or a new
   address: the revocation cutoff) is refused with 401, and an MCP session opened under an
@@ -135,6 +140,7 @@ from .oidc import (
     pkce_pair,
     same_text,
 )
+from .perimeter import Perimeter
 from .provisioning import Provisioner, not_a_member, npub, refused_membership
 from .room_watch import RoomWatch
 from .store import QuotaExceeded, Room, Sealer, Store, User
@@ -586,12 +592,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return fn(*args, authorize=authorize)
         return await anyio.to_thread.run_sync(dispatch, limiter=app.state.mcp_threads)
 
+    # Outermost last: _Headers stamps the perimeter's own refusals (421, 403) too.
+    app.add_middleware(Perimeter, origins=settings.served_origins, policy=settings.ingress,
+                       leeway=CLOCK_LEEWAY_S)
     app.add_middleware(_Headers)
 
     @app.exception_handler(ApiError)
     async def refused(request: Request, exc: ApiError):
         if exc.code == "unauthorized" and exc.status == 401:
-            return challenge(exc.message, invalid=True)
+            return challenge(request, exc.message, invalid=True)
         return JSONResponse(exc.payload(), status_code=exc.status, headers=NO_STORE)
 
     @app.exception_handler(NostrError)
@@ -631,12 +640,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise ApiError("invalid_json", f"The body is not JSON: {exc}", status=400) from exc
 
+    def here(request: Request) -> str:
+        """The served origin this request's Host names (gateway/perimeter.py set it)."""
+        return request.state.origin
+
     def same_site(request: Request) -> None:
+        """The request comes from a page of its own origin: a page of another of this gateway's
+        origins is another site too."""
         origin = request.headers.get("origin")
-        if origin is not None and origin != settings.public_origin:
+        if origin is not None and origin != here(request):
             raise ApiError("cross_site", "This request came from another site.", status=403)
         if origin is None and request.headers.get(CSRF_HEADER) is None:
-            raise ApiError("cross_site", f"Send the request from the console (Origin {settings.public_origin} "
+            raise ApiError("cross_site", f"Send the request from the console (Origin {here(request)} "
                            f"or {CSRF_HEADER}).", status=403)
 
     def cookie(response: Response, name: str, value: str, *, max_age: int, path: str) -> None:
@@ -666,9 +681,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def session_user(request: Request) -> User | None:
         """The account the request's browser session names, while that session holds (on a
-        private gateway: its server-side session and its admission). Blocking: SQLite."""
+        private gateway: its server-side session and its admission) at the origin it was issued
+        for. A session from before sessions named their origin was issued at PUBLIC_ORIGIN, the
+        one origin there was. Blocking: SQLite."""
         session = codec.decode(request.cookies.get(session_cookie), now=time.time())
         if session is None or not isinstance(session.get("sub"), str):
+            return None
+        if session.get("origin", settings.public_origin) != here(request):
             return None
         if admission.restricted:
             if not isinstance(session.get("sid"), str):
@@ -740,8 +759,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def healthz():
         return {"ok": True}
 
-    def resource_metadata() -> JSONResponse:
-        return JSONResponse({"resource": settings.mcp_url, "authorization_servers": [settings.oidc_issuer],
+    def resource_metadata(request: Request) -> JSONResponse:
+        """RFC 9728: the resource is the MCP endpoint of the origin asked, the one a client that
+        fetched this document connects to."""
+        return JSONResponse({"resource": settings.mcp_url_at(here(request)),
+                             "authorization_servers": [settings.oidc_issuer],
                              "scopes_supported": SCOPES_SUPPORTED, "bearer_methods_supported": ["header"]})
 
     app.get("/.well-known/oauth-protected-resource")(resource_metadata)
@@ -756,12 +778,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ------------------------------------------------------------------ browser sign-in
     @app.get("/auth/login")
-    async def login():
+    async def login(request: Request):
+        """A sign-in at the origin asked: the provider returns to that origin's /auth/callback,
+        where the state cookie this sets (host-only) is sent back."""
         now = time.time()
         state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         verifier_text, challenge = pkce_pair()
         await blocking(store.put_state, state, verifier_text, nonce, RETURN_TO, now, settings.oauth_state_ttl_s)
-        response = RedirectResponse(authorize_url(settings, state=state, nonce=nonce, challenge=challenge),
+        response = RedirectResponse(authorize_url(settings, origin=here(request), state=state, nonce=nonce,
+                                                  challenge=challenge),
                                     status_code=302, headers=NO_STORE)
         # The state is also bound to this browser: a callback carrying another browser's
         # state (a login CSRF) finds no matching cookie.
@@ -809,7 +834,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if flow is None:
             return failed(400, "This sign-in is stale or was already used.")
         try:
-            tokens = await exchange_code(settings, app.state.http, code=code, verifier=flow["verifier"])
+            tokens = await exchange_code(settings, app.state.http, origin=here(request), code=code,
+                                         verifier=flow["verifier"])
             claims = await blocking(verifier.id_token, tokens["id_token"], nonce=flow["nonce"])
         except SignInError as exc:
             return failed(502, str(exc))
@@ -862,8 +888,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return failed(502 if isinstance(exc, RelayError) else 422,
                           f"You are signed in, but your relay account could not be set up: {exc}")
         # The session lasts as long as the provider says this sign-in holds: the ID token's exp.
-        # A private gateway's session also names the address it was admitted with.
-        session = {"sub": user.sub, "exp": claims.expires_at}
+        # It holds at the origin it was issued for alone. A private gateway's session also names
+        # the address it was admitted with.
+        session = {"sub": user.sub, "exp": claims.expires_at, "origin": here(request)}
         if admission.restricted:
             sid = secrets.token_urlsafe(32)
             if not await blocking(store.finish_admission, user.sub, revision, claims.email, claims.name,
@@ -1376,8 +1403,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             status_code=200 if posted["status"] == "duplicate" else 201, headers=NO_STORE)
 
     # ------------------------------------------------------------------ hosted MCP
-    def challenge(message: str, *, invalid: bool) -> JSONResponse:
-        value = f'Bearer resource_metadata="{settings.resource_metadata_url}"'
+    def challenge(request: Request, message: str, *, invalid: bool) -> JSONResponse:
+        value = f'Bearer resource_metadata="{settings.resource_metadata_url_at(here(request))}"'
         if invalid:
             value += ', error="invalid_token"'
         return JSONResponse({"error": "unauthorized", "message": message}, status_code=401,
@@ -1388,7 +1415,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         does not loop through sign-in for a token that would be refused again."""
         return JSONResponse(exc.payload(), status_code=exc.status, headers={**CORS, **NO_STORE})
 
-    async def admitted_bearer(claims) -> User | JSONResponse:
+    async def admitted_bearer(request: Request, claims) -> User | JSONResponse:
         """A private gateway's bearer: its own verified email is admitted, and it is the
         recorded email of an account that a browser sign-in made. Nothing is provisioned here."""
         try:
@@ -1396,19 +1423,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             user = await blocking(store.private_user, claims.sub)
             if user is None or user.joined_relay_at is None:
                 raise NotAdmitted("sign_in_required", "This relay is private, and an account here begins with a "
-                                  f"browser sign-in at {settings.public_origin}/auth/login. Sign in there, then "
+                                  f"browser sign-in at {here(request)}/auth/login. Sign in there, then "
                                   "connect again.")
             if not admission.same_address(address, user.email):
                 raise NotAdmitted("sign_in_required", "This account was last admitted with another address, or "
-                                  f"its admission was withdrawn. Sign in at {settings.public_origin}/auth/login "
+                                  f"its admission was withdrawn. Sign in at {here(request)}/auth/login "
                                   "with the address this token names, then connect again.")
         except NotAdmitted as exc:
             log.info("bearer of %s refused: %s", subject(claims.sub), exc.code)
             return forbidden(exc)
         if not issued_after_cutoff(claims, user):
             log.info("bearer of %s refused: issued before its revocation cutoff", subject(claims.sub))
-            return challenge("The bearer token was issued before this account's admission last changed. Get a "
-                             "new access token.", invalid=True)
+            return challenge(request, "The bearer token was issued before this account's admission last "
+                             "changed. Get a new access token.", invalid=True)
         if user.sub not in ready:
             await blocking(provisioner.ensure_home, user)
             ready.add(user.sub)
@@ -1417,14 +1444,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def bearer(request: Request) -> User | JSONResponse:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token.strip():
-            return challenge(f"Send an access token from {settings.oidc_issuer} as a bearer.", invalid=False)
+            return challenge(request, f"Send an access token from {settings.oidc_issuer} as a bearer.",
+                             invalid=False)
         try:
-            claims = await blocking(verifier.access_token, token.strip())
+            claims = await blocking(verifier.access_token, token.strip(), origin=here(request))
         except jwt.InvalidTokenError as exc:
-            return challenge(f"The bearer token was refused: {exc}", invalid=True)
+            return challenge(request, f"The bearer token was refused: {exc}", invalid=True)
         request.state.bearer_claims = claims
         if admission.restricted:
-            user = await admitted_bearer(claims)
+            user = await admitted_bearer(request, claims)
             if isinstance(user, User):
                 request.state.admission_revision = user.admission_revision
                 await recheck(request)
@@ -1578,8 +1606,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ------------------------------------------------------------------ OpenAPI
     @app.get("/openapi.json")
-    async def openapi():
-        doc = mcp_http.openapi(settings.public_origin, auth=True)
+    async def openapi(request: Request):
+        doc = mcp_http.openapi(here(request), auth=True)
         doc["info"] = {**doc["info"], "title": "Crosswire Hosted MCP"}
         # A hosted caller acts as its account's one identity: no `persona` argument is offered.
         for item in doc["paths"].values():
@@ -1589,7 +1617,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 schema["required"] = [k for k in schema["required"] if k != "persona"]
         doc["components"]["securitySchemes"] = {
             "bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT",
-                           "description": f"An access token from {settings.oidc_issuer} for {settings.mcp_url}"},
+                           "description": f"An access token from {settings.oidc_issuer} for "
+                                          f"{settings.mcp_url_at(here(request))}"},
             "oauth2": {"type": "oauth2", "flows": {"authorizationCode": {
                 "authorizationUrl": f"{settings.oidc_auth_origin.rstrip('/')}/oauth2/auth",
                 "tokenUrl": f"{settings.oidc_base}/oauth2/token",
