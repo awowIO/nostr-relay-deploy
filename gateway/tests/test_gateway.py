@@ -1441,7 +1441,8 @@ def test_a_room_stream_sends_the_feed_then_each_post_through_the_gateway_at_once
             until_unwatched(app, "the stream still watches the room after its client went")
 
             stream = left_open.enter_context(room_stream(http, f"{base}/api/rooms/main/stream", session))
-            assert Frames(stream).event()[0][0] == "snapshot" and set(watch.streams) == {group}
+            kept = Frames(stream)
+            assert kept.event()[0][0] == "snapshot" and set(watch.streams) == {group}
         assert (watch.streams, watch.lanes) == ({}, {}), "a server that stops ends the streams still open, and their watch"
 
 
