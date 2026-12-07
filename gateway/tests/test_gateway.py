@@ -111,14 +111,15 @@ class NcliRefusals(LoopbackRelay):
 
 
 @pytest.fixture(scope="session")
-def relay_server():
+def relay_server(request):
     """nostr-mailbox's LoopbackRelay on a loopback port, switched as templates/shared/relay.yaml
     switches ncli: NIP-42 and membership required, members mint single-use invites over the
     WebSocket (`memberClaims`), gift wraps and pairwise envelopes served only to their recipients
     (`recipientOnlyKinds`, on by default), NIP-29 groups. It knows itself by the public URL every
     NIP-42 proof names, and is dialled at its loopback `url`, as the gateway dials the relay's
     in-cluster Service. `add_member` is what `ncli relay members add` does."""
-    with NcliRefusals(public_url=RELAY_PUBLIC, member_claims=True) as relay:
+    relay_type = getattr(request, "param", NcliRefusals)
+    with relay_type(public_url=RELAY_PUBLIC, member_claims=True) as relay:
         yield relay
 
 
@@ -4157,11 +4158,12 @@ def test_a_keeper_admits_reroles_uninvites_and_removes_members_from_the_console(
     assert (shut.status_code, shut.json()["error"]) == (403, "not_a_member"), shut.text
 
 
+@pytest.mark.parametrize("relay_server", [NcliRefusals, LoopbackRelay], indirect=True)
 def test_a_member_its_keeper_removes_is_told_not_a_member_by_the_feed_its_stream_and_the_composer(make_gateway):
     """Over a real uvicorn server, nothing faked but the OpenID provider: a member reads the room it
     joined from its keeper's console invite and follows it on the room's stream, beside the keeper's
-    own stream. The keeper removes it in the console. The relay then refuses the member's key the
-    room (ncli's `restricted:`, as NcliRefusals answers it), and the gateway says that for what it
+    own stream. The keeper removes it in the console. Whether the relay refuses reads explicitly
+    or filters them and lists only current members, the gateway reports the removal for what it
     is, never as an outage: the member's open stream, woken by the removal itself (poll and
     keepalive both outlast the test), sends `event: error` `not_a_member` and ends; a fresh GET
     /messages, a fresh stream and a post are each 403 `not_a_member`, the stream's before it
@@ -4202,6 +4204,7 @@ def test_a_member_its_keeper_removes_is_told_not_a_member_by_the_feed_its_stream
             (event, body, _), _ = kept.event()
             assert (event, {m["body"] for m in body["messages"]}) == ("snapshot", {"before", "after"})
         for answer in (http.get(f"/api/rooms/{slug}/messages", headers=signed(carol_session)),
+                       http.get(f"/api/rooms/{slug}/access", headers=signed(carol_session)),
                        http.get(f"/api/rooms/{slug}/stream", headers=signed(carol_session)),
                        http.post(f"/api/rooms/{slug}/messages", json={"body": "still here?"},
                                  headers=signed(carol_session))):

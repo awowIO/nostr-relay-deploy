@@ -1262,7 +1262,13 @@ class Provisioner:
         with self.locked(user.sub):
             self.snapshot(user)
             try:
-                return self._cli(home, "--topic", room.group_id, "read", "bus")
+                journal = self._cli(home, "--topic", room.group_id, "read", "bus")
+                if not journal["messages"]:
+                    # Some relays silently filter a removed member's events. An empty
+                    # journal alone cannot distinguish removal from a quiet room.
+                    with self._topic(user, room) as topic:
+                        self._seated(topic, reading=room)
+                return journal
             except RelayRejected as exc:
                 if not refused_membership(exc):
                     raise
@@ -1436,7 +1442,7 @@ class Provisioner:
                 raise
             raise not_a_member(room) from exc
 
-    def _seated(self, topic: Topic) -> frozenset[str]:
+    def _seated(self, topic: Topic, *, reading: Room | None = None) -> frozenset[str]:
         """The keys the relay itself lists as members of the group (its newest 39002, signed by
         the relay's NIP-11 `self`), whoever admitted them: a key that spent an invite's code is
         listed here before the keeper admits it."""
@@ -1444,11 +1450,15 @@ class Provisioner:
             info = fetch_info(self.settings.dial_url, timeout_s=self.settings.relay_timeout_s,
                               allow_cleartext=self.settings.relay_internal_url is not None)
             if info.self_pubkey is None:
+                if reading is not None:  # no authenticated roster to resolve an ambiguous read
+                    return frozenset()
                 raise ApiError("relay_not_private", f"{self.settings.dial_url} names no `self` key in its NIP-11 "
                                "document, so its member list cannot be checked", status=502)
             self._relay_key = info.self_pubkey
         listed = topic.relay.query({"kinds": [GROUP_MEMBERS], "#d": [topic.group], "authors": [self._relay_key]})
         newest = max(listed, key=lambda event: (event.created_at, event.id), default=None)
+        if newest is not None and reading is not None and topic.me not in newest.values("p"):
+            raise not_a_member(reading)
         return frozenset(newest.values("p")) if newest is not None else frozenset()
 
     def room_access(self, user: User, room: Room, *, sync: bool = False,
@@ -1488,6 +1498,8 @@ class Provisioner:
             made = topic.creation()
             roles = topic.roles()
             seated = self._seated(topic) if keeper else frozenset()
+            if not keeper and made is None:
+                self._seated(topic, reading=room)
             waiting = topic.requests() if keeper else []
         creator = made.pubkey if made is not None else None
         role = roles.get(user.pubkey) or room_role(room, view)
