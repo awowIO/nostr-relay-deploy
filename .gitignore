@@ -1,0 +1,18 @@
+# Local operator configuration and hydrated output (never commit cluster/domain traces)
+*.local.toml
+.build/
+.env
+*.invite
+*.nsec
+*.key
+kubeconfig*
+.kube/
+
+# Python / Node / Tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+node_modules/
+dist/

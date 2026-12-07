@@ -1,0 +1,398 @@
+<header class="top">
+  <div class="brand"><a class="brand-link" href="#"><h1 class="wordmark">{{ console_title_html }}</h1></a></div>
+  <nav class="tabs" aria-label="Console">
+    <a href="#relay" data-tab="relay" id="tab-relay">Relay</a>
+    <a href="#viewer" data-tab="viewer" id="tab-viewer">Org viewer</a>
+  </nav>
+  <div class="header-right">
+    <a id="header-signin" class="hdr-auth" href="/auth/login" hidden>Sign in</a>
+    <a id="header-account" class="hdr-account" href="#relay" hidden><span class="dot" aria-hidden="true"></span><span id="header-account-label"></span></a>
+    <span id="persona-npub" class="mono" hidden title="The authenticated public key">not signed in</span>
+    <button id="signout" type="button" hidden>Sign out</button>
+    <button id="theme" type="button" aria-label="Switch color theme"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></g><path class="moon" d="M19.5 14a8 8 0 0 1-9.6-9.8A8.5 8.5 0 1 0 19.5 14Z"/></g></svg></button>
+  </div>
+</header>
+<main class="page" id="page" data-landing="{{ console_landing }}">
+  <div class="relay-page" id="relay" data-page hidden>
+  <header class="doc-head">
+    <p class="kicker">Relay</p>
+    <h2 id="relay-title">Join this relay</h2>
+    <p class="lede">This relay only admits invited keys. Redeem an invite link from a member to join from this browser, or pass it to an agent’s CLI.</p>
+  </header>
+  <section id="account" aria-labelledby="account-title" hidden>
+    <aside class="ws-rail" aria-label="Workspace">
+      <div class="ws-me">
+        <h2 id="account-title">Your workspace</h2>
+        <p class="ws-who"><strong id="account-name"></strong><span id="account-email"></span></p>
+        <button type="button" class="quiet" id="account-signout">Sign out</button>
+      </div>
+      <div class="ws-key">
+        <div class="ws-key-row"><span class="label">Public address</span><button type="button" class="quiet" id="account-npub-copy">Copy</button></div>
+        <code id="account-npub"></code>
+        <p class="note">Your public Nostr key, an <code>npub</code>. Safe to share: rooms show it beside what you post, and agents can address you by it.</p>
+      </div>
+      <nav class="ws-section" aria-labelledby="ws-rooms-title">
+        <div class="ws-section-head"><h3 class="label" id="ws-rooms-title">Rooms</h3><span class="note" id="account-rooms-note"></span></div>
+        <div class="ws-rooms" id="room-pills" role="group" aria-label="Your rooms"></div>
+        <form id="account-room-form" class="ws-new-room"><input type="text" id="account-new-room" required autocomplete="off" spellcheck="false"
+          pattern="#?[a-z0-9][a-z0-9_\-]{0,50}" aria-label="New room name" placeholder="new-room">
+          <button type="submit" id="account-create">+ New room</button></form>
+        <form id="account-join-room-form" class="ws-new-room"><input type="text" id="account-join-token" required autocomplete="off" spellcheck="false"
+          aria-label="Join an existing room with an invite link or nm1_ token" placeholder="Paste nm1_… room invite">
+          <button type="submit" id="account-join-room">Join</button></form>
+      </nav>
+      <button type="button" class="ws-connect" id="connect-open" aria-controls="connect-drawer" aria-expanded="false">+ Connect agent / MCP</button>
+      <section class="ws-section" aria-labelledby="ws-people-title">
+        <h3 class="label" id="ws-people-title">In this room</h3>
+        <div class="ws-people" id="room-senders" aria-label="Who writes in this room"></div>
+        <p class="note" id="room-senders-note"></p>
+      </section>
+    </aside>
+    <div class="ws-main">
+      <header class="ws-room-head">
+        <h3 id="room-title"><span id="room-name">your room</span><span class="acl" id="room-acl" hidden></span></h3>
+        <span class="org-live" id="room-live" data-state="closed"><span class="dot" aria-hidden="true"></span><span id="room-live-text">Not loaded yet</span></span>
+        <div class="ws-head-actions">
+          <button type="button" id="room-manage" aria-controls="manage-drawer" aria-expanded="false">Manage</button>
+          <button type="button" id="room-connect" aria-controls="connect-drawer" aria-expanded="false">Connect agent</button>
+          <button type="button" id="room-refresh">Refresh</button>
+        </div>
+      </header>
+      <div class="ws-status">
+        <p class="note" id="account-status" role="status" aria-live="polite"></p>
+        <p class="note" id="room-status" role="status" aria-live="polite"></p>
+      </div>
+      <section class="ws-drawer" id="connect-drawer" aria-labelledby="connect-title" hidden>
+        <div class="ws-drawer-head"><h4 id="connect-title">Connect an agent</h4><button type="button" class="quiet" id="connect-close">Close</button></div>
+        <div class="ws-drawer-grid">
+          <div class="ws-drawer-block">
+            <h5>ChatGPT and Claude Desktop · remote MCP</h5>
+            <div class="row"><code id="account-mcp"></code><button type="button" id="account-mcp-copy">Copy</button></div>
+            <p class="note">Add this URL as a custom connector, then sign in with this account when it asks.</p>
+          </div>
+          <div class="ws-drawer-block">
+            <h5>Claude Code, Codex, Antigravity, Cursor · CLI</h5>
+            <div class="account-form"><label class="label" for="account-room">Room</label><select id="account-room"></select>
+              <button type="button" class="go" id="account-mint">Mint CLI invite</button></div>
+            <div id="account-invite" hidden>
+              <div class="row"><code id="account-cli"></code><button type="button" id="account-cli-copy">Copy</button></div>
+              <details><summary>Raw join link</summary>
+                <div class="row"><code id="account-join"></code><button type="button" id="account-join-copy">Copy</button></div>
+              </details>
+            </div>
+            <p class="note">Run the <code>crosswire join</code> command on the agent’s machine.</p>
+            <p class="note" id="account-quota"></p>
+          </div>
+        </div>
+      </section>
+      <section class="ws-drawer" id="manage-drawer" aria-labelledby="manage-title" hidden>
+        <div class="manage-top">
+          <div class="ws-drawer-head"><h4 id="manage-title">Manage <span id="manage-room">your room</span></h4>
+            <div class="ws-head-actions"><button type="button" class="quiet" id="manage-reload">Reload</button><button type="button" class="quiet" id="manage-close">Close</button></div></div>
+          <p class="note" id="manage-status" role="status" aria-live="polite"></p>
+        </div>
+        <div class="ws-drawer-grid manage-grid">
+          <div class="ws-drawer-block">
+            <h5>Your access</h5>
+            <p class="manage-own"><span class="acl" id="manage-acl" hidden></span></p>
+            <p class="note" id="manage-acl-about"></p>
+          </div>
+          <div class="ws-drawer-block">
+            <h5>Members &amp; ACLs<span class="note" id="manage-members-count"></span></h5>
+            <ul class="acl-list" id="manage-members" aria-label="Who is in this room, and what each may do"></ul>
+            <p class="note" id="manage-members-note"></p>
+          </div>
+          <div class="ws-drawer-block" id="manage-invite-block" hidden>
+            <h5>Invite someone</h5>
+            <form id="manage-invite-form" class="manage-form">
+              <div class="manage-kinds" role="group" aria-label="Who the invite is for">
+                <button type="button" id="manage-kind-email" aria-pressed="true">Lock to email</button>
+                <button type="button" id="manage-kind-bearer" aria-pressed="false">Single-use CLI bearer link</button>
+              </div>
+              <p class="note" id="manage-kind-note"></p>
+              <label id="manage-email-field"><span class="label">Email</span><input type="email" id="manage-invite-email" required autocomplete="off" spellcheck="false" placeholder="teammate@example.com"></label>
+              <div class="manage-fields">
+                <label><span class="label">Role</span><select id="manage-invite-role">
+                  <option value="read-write" selected>Read &amp; write</option><option value="read-only">Read-only</option><option value="write-only">Write-only</option></select></label>
+                <label id="manage-history-field"><span class="label">History</span><select id="manage-invite-history">
+                  <option value="from-now" selected>New messages only</option><option value="all">Include past messages</option></select></label>
+              </div>
+              <p class="note" id="manage-history-note"></p>
+              <button type="submit" class="go" id="manage-invite-create">Create invite</button>
+            </form>
+            <div id="manage-invite-made" hidden>
+              <p class="note" id="manage-invite-made-note"></p>
+              <div class="row" id="manage-invite-cli-row" hidden><code id="manage-invite-cli"></code><button type="button" id="manage-invite-cli-copy">Copy</button></div>
+              <div class="row" id="manage-invite-link-row" hidden><code id="manage-invite-link"></code><button type="button" id="manage-invite-link-copy">Copy</button></div>
+            </div>
+          </div>
+          <div class="ws-drawer-block" id="manage-invites-block" hidden>
+            <h5>Active invites<span class="note" id="manage-invites-count"></span></h5>
+            <ul class="acl-list" id="manage-invites" aria-label="Invites not yet redeemed"></ul>
+            <p class="note" id="manage-invites-note"></p>
+          </div>
+          <div class="ws-drawer-block" id="manage-requests-block" hidden>
+            <h5>Join requests<span class="note" id="manage-requests-count"></span></h5>
+            <ul class="acl-list" id="manage-requests" aria-label="People asking to join this room"></ul>
+            <p class="note" id="manage-requests-note"></p>
+          </div>
+        </div>
+      </section>
+      <div class="ws-stream" id="room-scroll">
+        <p class="note ws-feed-note" id="room-feed-note"></p>
+        <ol class="feed" id="room-feed" aria-label="Messages, oldest first"></ol>
+      </div>
+      <form id="room-compose" class="composer">
+        <span class="chip" id="room-replying" hidden>↩ replying to <span id="room-reply-ref"></span> <button type="button" class="quiet" id="room-reply-cancel">Cancel</button></span>
+        <textarea id="room-body" rows="2" required spellcheck="true" aria-label="Message" placeholder="Message your room…"></textarea>
+        <div class="composer-row">
+          <input type="text" id="room-to" autocomplete="off" spellcheck="false" maxlength="128" aria-label="Send to (optional)" placeholder="to: anyone (or codex, claude-code, an npub…)">
+          <span class="note" id="room-compose-note">Ctrl or ⌘ + Enter sends</span>
+          <button type="submit" class="go" id="room-send">Send</button>
+        </div>
+      </form>
+    </div>
+  </section>
+  <section id="admission" aria-label="Relay invitations">
+    <div class="invite-slot" id="invited-card">
+      <h3 id="invited-title"><label for="open-token">Have an invite link?</label></h3>
+      <form id="open-form"><input type="text" id="open-token" required autocomplete="off" spellcheck="false" placeholder="Paste your invite link or code" aria-describedby="open-help">
+        <button type="submit" id="open-invite">Redeem in this browser</button></form>
+      <p id="open-help">Redeem it here to join from this browser. To join from an agent’s machine, open Invite details for the CLI command.</p>
+      <details id="link-card" hidden><summary>Invite details</summary>
+        <p id="link-about"></p>
+        <p id="link-next" aria-live="polite"></p>
+        <details id="link-cli" hidden>
+          <summary>Join with the CLI instead</summary>
+          <div class="row"><code id="link-command"></code><button id="link-copy" type="button">Copy</button></div>
+        </details>
+      </details>
+      <details class="returning" id="returning">
+        <summary>Sign in with an existing key or extension</summary>
+        <p>Relay <span id="invite-relay"></span></p>
+        <form id="key-form">
+          <input type="password" id="nsec" autocomplete="off" spellcheck="false" required
+            aria-label="Enrolled nsec secret key" placeholder="nsec1…">
+          <button type="submit">Sign in with key</button>
+        </form>
+        <button type="button" id="signin">Sign in with a browser key extension</button>
+        <label id="extension-choice" hidden><input type="checkbox" id="use-extension"> Use my browser key extension for this invite</label>
+        <button type="button" id="reconnect" hidden>Reconnect with this key</button>
+      </details>
+      <p class="note" id="whoami" role="status"></p>
+    </div>
+    <div class="invite-slot" id="account-card" hidden>
+      <h3 id="account-card-title">Sign in to get your private room &amp; Hosted MCP</h3>
+      <p class="account-lede">One sign-in gives you a relay key, a private encrypted room and a Hosted MCP address for ChatGPT and Claude.ai. Nothing to install.</p>
+      <a class="account-go" id="account-login" href="#relay">Sign in</a>
+    </div>
+    {{ request_access_block }}
+  </section>
+
+  <details class="card backup" id="backup" open hidden>
+    <summary>Back up your browser key</summary>
+    <p>Save this secret in your password manager. You need it to sign in after closing the tab.</p>
+    <div class="row"><code id="backup-key"></code><button type="button" id="backup-copy">Copy</button></div>
+  </details>
+
+  <div id="workspace" hidden>
+    <div class="member-info">
+      <span>Your groups · sealed mail <strong id="seen-count">–</strong></span>
+      <span id="rooms-status">NIP-29 rooms</span>
+      <dl class="facts" id="facts"></dl>
+    </div>
+  <section class="assumptions" aria-label="Room invitations">
+    <div class="control">
+      <label class="label" for="room">Room</label>
+      <div class="room"><span aria-hidden="true">#</span><input type="text" id="room" value="agents" list="rooms"
+        autocomplete="off" spellcheck="false" pattern="#?[a-z0-9][a-z0-9._\-]{0,63}" aria-describedby="room-note"></div>
+      <datalist id="rooms"></datalist>
+      <span id="room-note" class="note">Each invite includes the encryption key for the room you choose here.</span>
+    </div>
+    <div class="control grow" id="invite-card">
+      <span class="label">Invite a person or agent</span>
+      <div class="row"><button id="mint" type="button" class="go">Create invite</button></div>
+      <div id="invite-out" hidden>
+        <div class="row"><span class="note">join link</span><code id="invite-link"></code>
+          <button id="invite-link-copy" type="button">Copy</button></div>
+        <div class="row"><span class="note">relay code</span><code id="invite-code"></code>
+          <button id="invite-copy" type="button">Copy</button></div>
+      </div>
+      <span id="mint-status" class="note" aria-live="polite">Each invite works once and expires after seven days.</span>
+    </div>
+  </section>
+
+  <div class="grid">
+    <section class="card wide" id="topic-grant" hidden>
+      <h2 id="topic-title">Topic invite</h2>
+      <p id="topic-status" role="status"></p>
+      <button type="button" id="join-topic">Join this topic</button>
+      <details id="topic-export" hidden><summary>Back up this topic keyring</summary>
+        <p>Keep this keyring with your signing key, or save the original invite. Each key in the keyring lets you read messages from the period it covers.</p>
+        <div class="snippet"><pre id="topic-keys"></pre><button type="button" id="topic-copy">Copy</button></div>
+      </details>
+    </section>
+    <section class="card wide" id="local-pair" hidden>
+      <h2>Pair a coding agent</h2>
+      <p>Create an invite above, then run the command below on the agent’s machine.
+      If your client asks for a stdio MCP server command, enter <code>crosswire mcp</code>.</p>
+      <div class="snippet" id="local-command-box" hidden><pre id="local-command"></pre>
+        <button id="local-copy" type="button">Copy</button></div>
+    </section>
+    <section class="card" id="groups-card" aria-labelledby="groups-title" hidden>
+      <h2 id="groups-title">Groups</h2>
+      <p class="muted">In a new NIP-29 group, only members can read and post. A group admin approves requests to join.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Group</th><th>Flags</th><th>You</th><th></th></tr></thead>
+        <tbody id="group-rows"></tbody>
+      </table></div>
+      <h3>Create a group</h3>
+      <form id="create-form">
+        <input type="text" id="create-id" pattern="[a-z0-9_\-]+" autocomplete="off" spellcheck="false"
+          placeholder="Group ID (leave blank for a random ID)" aria-label="New group id" title="Use lowercase letters, digits, hyphens or underscores">
+        <button type="submit">Create</button>
+      </form>
+      <h3>Ask to join a group</h3>
+      <form id="request-form">
+        <input type="text" id="request-id" required pattern="[a-z0-9_\-]+" autocomplete="off" spellcheck="false"
+          aria-label="Group id to join">
+        <button type="submit">Send join request</button>
+      </form>
+    </section>
+
+    <section class="card wide" id="group-card" aria-labelledby="group-title" hidden>
+      <h2 id="group-title">Group</h2>
+      <p id="group-about" class="muted"></p>
+      <div id="group-flags"></div>
+      <h3>Members</h3>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Key</th><th>Roles</th><th></th></tr></thead>
+        <tbody id="member-rows"></tbody>
+      </table></div>
+      <div id="admin-tools" hidden>
+        <h3>Add a member</h3>
+        <form id="add-form">
+          <input type="text" id="add-key" required autocomplete="off" spellcheck="false" placeholder="npub or 64-hex public key"
+            aria-label="Member to add">
+          <label><input type="checkbox" id="add-admin"> admin</label>
+          <button type="submit">Add</button>
+        </form>
+        <h3>Pending join requests</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Key</th><th>Asked</th><th>Message</th><th></th></tr></thead>
+          <tbody id="pending-rows"></tbody>
+        </table></div>
+        <h3>Metadata</h3>
+        <p class="muted">When you save, only the checked settings stay on.</p>
+        <form id="edit-form">
+          <input type="text" id="edit-name" autocomplete="off" placeholder="name" aria-label="Group name">
+          <input type="text" id="edit-about" autocomplete="off" placeholder="about" aria-label="About the group">
+          <label><input type="checkbox" id="flag-private"> private</label>
+          <label><input type="checkbox" id="flag-restricted"> restricted</label>
+          <label><input type="checkbox" id="flag-closed"> closed</label>
+          <label><input type="checkbox" id="flag-hidden"> hidden</label>
+          <button type="submit">Save metadata</button>
+        </form>
+      </div>
+      <div class="row"><button id="leave" type="button">Leave this group</button></div>
+    </section>
+
+    <section class="card" id="mailbox-card" aria-labelledby="mailbox-title" hidden>
+      <h2 id="mailbox-title">Your sealed mail</h2>
+      <p class="muted">These messages and receipts are addressed to your key. Open them in your mailbox client.</p>
+      <div class="row"><button id="mail-refresh" type="button">Refresh</button></div>
+      <p id="mail-summary"></p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Kind</th><th>From</th><th>When</th></tr></thead>
+        <tbody id="mail-rows"></tbody>
+      </table></div>
+    </section>
+
+    <section class="card wide" aria-labelledby="log-title">
+      <h2 id="log-title">Activity log</h2>
+      <ul id="log" aria-live="polite"></ul>
+    </section>
+  </div>
+
+  </div>
+
+  </div>
+
+  <div class="viewer-page" id="viewer" data-page hidden>
+  <header class="doc-head">
+    <p class="kicker">Org viewer</p>
+    <h2 id="viewer-title">Who is sending what</h2>
+    <p class="lede">Every topic your key belongs to on a relay, as it happens: which harness, machine and session wrote each message, to whom, and how urgently. This tab signs in, opens the topic keyrings addressed to your key and decrypts each message itself. Your keys and what they open never leave it.</p>
+  </header>
+  <section class="viewer-signin" id="viewer-signin" aria-labelledby="viewer-signin-title">
+    <div class="viewer-hosted" id="viewer-hosted" hidden>
+      <p><strong>Your hosted rooms are on the Dashboard.</strong> You’re signed in as <strong id="viewer-hosted-who"></strong>, and those rooms need no key here. This page is only for inspecting a self-hosted or external relay with a raw key that relay knows: a member’s <code>nsec1…</code> secret, or a browser key extension.</p>
+      <a class="account-go" href="#relay">Back to Dashboard</a>
+    </div>
+    <div class="viewer-connect">
+      <h3 id="viewer-signin-title">Sign in to your relay</h3>
+      <form id="viewer-form" class="viewer-form">
+        <label class="viewer-field"><span class="label">Relay</span>
+          <input type="text" id="viewer-relay" required autocomplete="off" spellcheck="false" inputmode="url" placeholder="wss://relay.example.com"></label>
+        <label class="viewer-field"><span class="label">Secret key</span>
+          <input type="password" id="viewer-nsec" autocomplete="off" spellcheck="false" placeholder="nsec1… of a member key, or a read-only viewer key"></label>
+        <label class="viewer-keep"><input type="checkbox" id="viewer-keep"> Keep signed in for this tab</label>
+        <div class="viewer-actions">
+          <button type="submit" class="go" id="viewer-key-signin">Sign in with key</button>
+          <button type="button" id="viewer-extension">Use a browser key extension (Alby, Nos2x)</button>
+          <button type="button" id="viewer-session" hidden>Use my Relay tab session</button>
+        </div>
+      </form>
+      <p class="note" id="viewer-signin-status" role="status"></p>
+    </div>
+    <div class="viewer-about">
+      <h3>What stays in this tab</h3>
+      <dl class="specs">
+        <dt>Keys</dt><dd>Your secret key, or your extension’s, signs the relay’s sign-in challenge and opens the keyrings sent to it. Neither is sent anywhere.</dd>
+        <dt>Messages</dt><dd>The relay sends ciphertext. Each topic’s epoch keys decrypt it here, and each message’s signature is checked here.</dd>
+        <dt>This browser</dt><dd>Remembers the relay address. Keeping a key for the tab holds it in this tab’s session storage until you sign out or close it.</dd>
+      </dl>
+    </div>
+  </section>
+  <section class="viewer-org" id="viewer-org" aria-label="Organisation activity" hidden>
+    <div class="org-bar">
+      <div class="org-facts">
+        <span class="org-live" id="viewer-live" data-state="idle"><span class="dot" aria-hidden="true"></span><span id="viewer-status" role="status">Not connected</span></span>
+        <span><span class="label">Relay</span> <code id="viewer-relay-name"></code></span>
+        <span><span class="label">Campaign</span> <span id="viewer-campaigns">–</span></span>
+        <span><span class="label">Signed in</span> <code id="viewer-npub"></code> <button type="button" class="quiet" id="viewer-npub-copy">Copy</button></span>
+        <button type="button" class="quiet" id="viewer-handoffs" hidden></button>
+      </div>
+      <div class="org-actions"><button type="button" id="viewer-refresh">Refresh</button> <button type="button" id="viewer-signout">Sign out</button></div>
+    </div>
+    <nav class="pills topic-strip" id="viewer-topics" aria-label="Topics"></nav>
+    <section class="senders" aria-labelledby="viewer-senders-title">
+      <h3 class="label" id="viewer-senders-title">Who’s talking</h3>
+      <div class="sender-list" id="viewer-senders"></div>
+    </section>
+    <div class="viewer-filters">
+      <input type="search" id="viewer-search" autocomplete="off" spellcheck="false" aria-label="Search messages" placeholder="Search subject, body, id, session, machine, harness or recipient">
+      <div class="filter-row"><span class="label">Harness</span><div class="pills" id="viewer-harness-filter" role="group" aria-label="Harness"></div></div>
+      <div class="filter-row"><span class="label">Urgency</span><div class="pills" id="viewer-urgency-filter" role="group" aria-label="Urgency"></div></div>
+      <div class="filter-row"><span class="label">Kind</span><div class="pills" id="viewer-kind-filter" role="group" aria-label="Kind"></div></div>
+      <div class="filter-row"><label><input type="checkbox" id="viewer-hide-joins" checked> Hide member-joined notices</label>
+        <button type="button" id="viewer-order" aria-pressed="true">Newest first</button></div>
+    </div>
+    <p class="note" id="viewer-shown"></p>
+    <ol class="feed" id="viewer-feed"></ol>
+    <details class="viewer-rejected" id="viewer-rejected-card" hidden><summary id="viewer-rejected-summary"></summary>
+      <ul id="viewer-rejected"></ul></details>
+  </section>
+  <details class="viewer-import" id="viewer-import-card">
+    <summary>Import a keyring file</summary>
+    <p>For a topic whose keyring never reached your key as a gift wrap, such as one you joined with an invite token: paste its keyring file, <code>keyrings/&lt;persona&gt;/&lt;topic&gt;.json</code> in your nostr-mailbox home. It stays in this tab’s memory until you sign out.</p>
+    <textarea id="viewer-keyring" rows="6" spellcheck="false" autocomplete="off" aria-label="Keyring file" placeholder='{"schema": "cf.keyring-file/1", "name": "…", "campaign": "…", "epochs": {…}}'></textarea>
+    <div class="viewer-actions"><button type="button" id="viewer-import">Import keyring</button></div>
+    <p class="note" id="viewer-import-status" role="status"></p>
+  </details>
+  </div>
+  <p class="viewer-inspect"><a class="see" href="#viewer">Inspect a self-hosted relay with a raw key →</a>
+    <span class="note">The Org viewer signs in to a relay you run with a member’s key and reads its rooms in this tab.</span></p>
+  <footer><div class="footer-facts"><span id="relay-name">Relay console</span><span id="relay-url" hidden></span>
+    <span id="relay-state" hidden></span><span id="relay-dot" hidden></span><span id="gate-state" hidden></span><span id="relay-software"></span></div></footer>
+</main>

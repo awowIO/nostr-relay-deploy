@@ -1,0 +1,1660 @@
+#!/usr/bin/env python3
+"""Hydrate the relay templates with one operator's settings, and keep those settings out of Git.
+
+    python3 scripts/hydrate.py init --target compose --host relay.example.com
+                                                              a relay.local.toml for that target only
+    python3 scripts/hydrate.py --target all                   relay.local.toml -> .build/<target>/
+    python3 scripts/hydrate.py --example --target all         relay.toml.example -> .build/<target>/
+    python3 scripts/hydrate.py --config relay.external.local.toml --profile external --target compose
+    python3 scripts/hydrate.py --check-clean                  nothing private in what Git would publish
+    python3 scripts/hydrate.py --target kubernetes --apply    namespace, signing Secret, apply -k
+    python3 scripts/hydrate.py --target kubernetes --verify   rollout state + NIP-11 at https://<relay_host>/
+                                                              (or http://<external IP>:5500/ without ingress,
+                                                              and the Web Console, with web_console = true)
+
+Targets: kubernetes, compose (or all). A configuration needs the top-level relay settings,
+[hygiene] and the section of each target it renders, and [console] with
+kubernetes.web_console = true; --target all needs every section. Output goes to
+.build/<target>/ or .build/<profile>/<target>/. Both .build/ and *.local.toml are gitignored.
+Standard library only, Python 3.12+.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import contextlib
+import errno
+import hashlib
+import html
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Self
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES = REPO_ROOT / "templates"
+EXAMPLE_CONFIG = REPO_ROOT / "relay.toml.example"
+LOCAL_CONFIG = REPO_ROOT / "relay.local.toml"
+BUILD_DIR = REPO_ROOT / ".build"
+TARGETS = ("kubernetes", "compose")
+MANIFEST = ".hydrated"          # what the last hydration wrote, so stale outputs can go
+
+# The relay release nostr-mailbox is tested against, pinned by digest.
+NCLI_IMAGE = ("ghcr.io/ohstr/ncli:0.8.0-rc.54"
+              "@sha256:fc131ffc2de36b54e2e7598f2ee0cddec1e64a113d85491632c51e3dc988516a")
+# Names nostr-mailbox's `--kubectl` reaches by default (namespace aside, which is
+# configurable): pod nostr-relay-0, container relay. They are also the names of the live
+# objects a zero-downtime apply must update in place, so they are not settings.
+STATEFULSET_NAME = "nostr-relay"
+APP_LABEL = "nostr-relay"
+SIGNING_SECRET = "nostr-relay-signing"
+CONFIGMAP_NAME = "nostr-relay-config"
+RELAY_PORT = 5500               # the relay's own port: Service, external IPs, NetworkPolicy
+
+# The Web Console on Kubernetes (`kubernetes.web_console = true`): one page, assembled from
+# templates/console/ at hydration and served by a static web server of its own beside the
+# relay. Pinned by digest: the unprivileged stable nginx build, UID 101.
+CONSOLE_IMAGE = ("docker.io/nginxinc/nginx-unprivileged:1.30.6-alpine-slim"
+                 "@sha256:5d8bb9437d74a600ec5dbf90c035451c724dc33eac8d3a71078f6f8612c345f6")
+CONSOLE_NAME = "nostr-relay-console"       # Deployment, Service, label and ConfigMap
+CONSOLE_PORT = 8080
+CONSOLE_DIR = TEMPLATES / "console"
+# The page's parts: its markup, its style, and its script, which is these files joined in this
+# order inside one strict-mode function (they share its scope, as one script).
+CONSOLE_BODY = "body.html"
+CONSOLE_STYLE = "style.css"
+CONSOLE_SCRIPTS = ("core.js", "nm1.js", "secp256k1.js", "org-engine.js", "member.js", "workspace.js",
+                   "viewer.js", "boot.js")
+# The relays the Org viewer may dial: any relay over wss:, so one relay's console reads another,
+# and ws: on this machine for a relay under development. HTTP stays shut beyond the page's own
+# origin and the origins of [console] extra_script.
+VIEWER_RELAYS = "wss: ws://localhost:* ws://127.0.0.1:*"
+
+
+class HydrateError(Exception):
+    """Something the operator has to fix; the message says what."""
+
+
+class ConfigError(HydrateError):
+    """relay.local.toml (or the file given) is not a valid configuration."""
+
+
+class ApplyError(HydrateError):
+    """A kubectl step of --apply or --verify failed."""
+
+
+class VerifyError(HydrateError):
+    """The deployed relay does not answer as configured."""
+
+
+# ============================================================================ validation
+_DNS_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+_QUANTITY = re.compile(r"(?P<num>\d+(\.\d*)?|\.\d+)(?P<suffix>[eE][+-]?\d+|Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|M|G|T|P|E)?")
+_QUANTITY_SCALE = {
+    "": Decimal(1), "n": Decimal("1e-9"), "u": Decimal("1e-6"), "m": Decimal("1e-3"),
+    "k": Decimal("1e3"), "M": Decimal("1e6"), "G": Decimal("1e9"), "T": Decimal("1e12"),
+    "P": Decimal("1e15"), "E": Decimal("1e18"),
+    "Ki": Decimal(2**10), "Mi": Decimal(2**20), "Gi": Decimal(2**30), "Ti": Decimal(2**40),
+    "Pi": Decimal(2**50), "Ei": Decimal(2**60),
+}
+_LABEL_NAME = re.compile(r"[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
+_LABEL_VALUE = re.compile(r"([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?")
+
+
+def _require(kind: type, value: Any, where: str, what: str) -> Any:
+    # bool is an int in Python; a TOML `true` is never a count.
+    if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+        raise ConfigError(f"{where} must be {what}, got {value!r}")
+    return value
+
+
+def hostname(value: Any, where: str) -> str:
+    _require(str, value, where, "a DNS hostname string")
+    if len(value) > 253 or "." not in value:
+        raise ConfigError(f"{where} must be a fully qualified hostname such as relay.example.com, "
+                          f"got {value!r}")
+    for label in value.split("."):
+        if not _DNS_LABEL.fullmatch(label):
+            raise ConfigError(
+                f"{where} must be a lowercase hostname (labels of a-z, 0-9 and inner '-', 1-63 "
+                f"characters; no scheme, port or path), got {value!r}")
+    return value
+
+
+def text_line(value: Any, where: str) -> str:
+    _require(str, value, where, "a string")
+    if not value.strip() or any(ch in value for ch in "\r\n\t") or not value.isprintable():
+        raise ConfigError(f"{where} must be one non-empty line of printable text, got {value!r}")
+    return value
+
+
+def positive_int(value: Any, where: str) -> int:
+    _require(int, value, where, "a positive integer")
+    if value <= 0:
+        raise ConfigError(f"{where} must be a positive integer, got {value!r}")
+    return value
+
+
+def boolean(value: Any, where: str) -> bool:
+    return _require(bool, value, where, "true or false")
+
+
+def quantity_value(text: str) -> Decimal:
+    """A Kubernetes resource quantity as a number of base units ("4Gi" -> 4294967296)."""
+    m = _QUANTITY.fullmatch(text)
+    if m is None:
+        raise ValueError(text)
+    suffix = m.group("suffix") or ""
+    number = Decimal(m.group("num"))
+    if suffix[:1] in ("e", "E"):
+        return number * (Decimal(10) ** int(suffix[1:]))
+    return number * _QUANTITY_SCALE[suffix]
+
+
+def k8s_quantity(value: Any, where: str) -> str:
+    _require(str, value, where, 'a Kubernetes quantity string such as "4Gi" or "500m"')
+    try:
+        amount = quantity_value(value)
+    except (ValueError, InvalidOperation) as exc:
+        raise ConfigError(f'{where} must be a Kubernetes quantity such as "4Gi", "128Gi", "2" or '
+                          f'"500m", got {value!r}') from exc
+    if amount <= 0:
+        raise ConfigError(f"{where} must be a positive quantity, got {value!r}")
+    return value
+
+
+def dns_label(value: Any, where: str) -> str:
+    _require(str, value, where, "a DNS-1123 label")
+    if not _DNS_LABEL.fullmatch(value):
+        raise ConfigError(f"{where} must be a DNS-1123 label (a-z, 0-9, inner '-', at most 63 "
+                          f"characters), got {value!r}")
+    return value
+
+
+def dns_subdomain(value: Any, where: str) -> str:
+    _require(str, value, where, "a DNS-1123 subdomain")
+    if len(value) > 253 or not all(_DNS_LABEL.fullmatch(part) for part in value.split(".")):
+        raise ConfigError(f"{where} must be a DNS-1123 subdomain (lowercase labels joined by '.'), "
+                          f"got {value!r}")
+    return value
+
+
+def plain_name(value: Any, where: str) -> str:
+    """A name rendered unquoted into YAML: letters, digits, '-', '_' and '.' only."""
+    _require(str, value, where, "a name")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value):
+        raise ConfigError(f"{where} must be letters, digits, '.', '_' or '-', got {value!r}")
+    return value
+
+
+def path_text(value: Any, where: str) -> str:
+    _require(str, value, where, "a file path")
+    if "\n" in value or "\x00" in value:
+        raise ConfigError(f"{where} must be a single-line path, got {value!r}")
+    return value
+
+
+def label_selector(value: Any, where: str) -> str:
+    """`key=value[,key=value...]`, the equality form `kubectl -l` takes."""
+    _require(str, value, where, 'a label selector such as "app.kubernetes.io/name=traefik"')
+    for pair in value.split(","):
+        key, sep, val = pair.partition("=")
+        prefix, slash, name = key.rpartition("/")
+        ok = (sep == "=" and _LABEL_NAME.fullmatch(name) and _LABEL_VALUE.fullmatch(val)
+              and (not slash or dns_subdomain_ok(prefix)))
+        if not ok:
+            raise ConfigError(f"{where} must be key=value pairs joined by ',' with valid Kubernetes "
+                              f"label keys and values, got {value!r}")
+    return value
+
+
+def dns_subdomain_ok(text: str) -> bool:
+    return 0 < len(text) <= 253 and all(_DNS_LABEL.fullmatch(p) for p in text.split("."))
+
+
+def compose_cpus(value: Any, where: str) -> str:
+    _require(str, value, where, 'a CPU count string such as "2" or "0.5"')
+    if not re.fullmatch(r"\d+(\.\d+)?", value) or Decimal(value) <= 0:
+        raise ConfigError(f'{where} must be a positive decimal CPU count such as "2" or "0.5", '
+                          f"got {value!r}")
+    return value
+
+
+def compose_bytes(value: Any, where: str) -> str:
+    _require(str, value, where, 'a Compose byte value such as "4G" or "512M"')
+    m = re.fullmatch(r"(\d+(\.\d+)?)([bkmgBKMG][bB]?)?", value)
+    if m is None or Decimal(m.group(1)) <= 0:
+        raise ConfigError(f'{where} must be a positive Compose byte value such as "4G", "512M" or '
+                          f'"1g", got {value!r}')
+    return value
+
+
+def token_list(value: Any, where: str) -> list[str]:
+    _require(list, value, where, "a list of strings")
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{where} must hold non-empty strings, got {item!r}")
+    return list(value)
+
+
+def ip_networks(value: Any, where: str) -> list[str]:
+    """Source networks, each an address or a CIDR with its host bits zero. Every one must
+    narrow who is admitted: a /0 admits every address, the internet included."""
+    _require(list, value, where, 'a list of networks such as ["10.0.0.0/16"], or [] for none')
+    seen: set[ipaddress.IPv4Network | ipaddress.IPv6Network] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise ConfigError(f"{where} must hold network strings such as \"10.0.0.0/16\", got {item!r}")
+        try:
+            network = ipaddress.ip_network(item, strict=True)
+        except ValueError as exc:
+            raise ConfigError(f"{where}: {item!r} is not an address or a CIDR network with its host bits "
+                              f"zero, such as \"10.0.0.0/16\" ({exc})") from exc
+        if network.prefixlen == 0:
+            raise ConfigError(f"{where}: {item!r} admits every address, the internet included; name the "
+                              "private networks the relay serves")
+        if network in seen:
+            raise ConfigError(f"{where} lists {item!r} twice")
+        seen.add(network)
+    return list(value)
+
+
+def ip_addresses(value: Any, where: str) -> list[str]:
+    """Addresses a node owns, each one written as Kubernetes keeps it. The API server refuses
+    the unspecified, loopback, link-local and multicast ones as a Service's external IPs."""
+    _require(list, value, where, 'a list of addresses such as ["10.0.0.5"], or [] for none')
+    seen: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise ConfigError(f"{where} must hold address strings such as \"10.0.0.5\", got {item!r}")
+        try:
+            address = ipaddress.ip_address(item)
+        except ValueError as exc:
+            raise ConfigError(f"{where}: {item!r} is not an IP address such as \"10.0.0.5\" ({exc})") from exc
+        if str(address) != item:
+            raise ConfigError(f"{where}: write {item!r} as {str(address)!r}, the form Kubernetes keeps")
+        if address.is_unspecified or address.is_loopback or address.is_link_local or address.is_multicast:
+            raise ConfigError(f"{where}: {item!r} is an unspecified, loopback, link-local or multicast "
+                              "address, which Kubernetes refuses as an external IP")
+        if address in seen:
+            raise ConfigError(f"{where} lists {item!r} twice")
+        seen.add(address)
+    return list(value)
+
+
+def optional(check: Callable[[Any, str], Any]) -> Callable[[Any, str], Any]:
+    """`check`, except that the empty string means "not set"."""
+    def checked(value: Any, where: str) -> Any:
+        return value if value == "" else check(value, where)
+    checked.__name__ = f"optional_{check.__name__}"
+    return checked
+
+
+# An https origin: a lowercase DNS name and an optional port, nothing else. Origins are written
+# into the console's Content-Security-Policy, so a space, a quote, a ';' or a path could add a
+# directive; none can pass this.
+_HTTPS_ORIGIN = r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z](?:[a-z0-9-]*[a-z0-9])?(?::[0-9]{1,5})?"
+_SCRIPT_URL = re.compile(rf"(?P<origin>{_HTTPS_ORIGIN})/[A-Za-z0-9._~%/+-]*")
+_LINK_URL = re.compile(rf"{_HTTPS_ORIGIN}(?:/[A-Za-z0-9._~%/+-]*)?(?:\?[A-Za-z0-9._~%/+=&-]*)?"
+                       r"|mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
+LANDINGS = ("relay", "viewer")
+_EXTRA_SCRIPT_KEYS = ("src", "origins", "frame_origins")
+
+
+def link_url(value: Any, where: str) -> str:
+    _require(str, value, where, "a URL")
+    if not _LINK_URL.fullmatch(value):
+        raise ConfigError(f"{where} must be an https:// URL (a lowercase host, a path and query of plain URL "
+                          f"characters) or a mailto: address, got {value!r}")
+    return value
+
+
+def landing_tab(value: Any, where: str) -> str:
+    _require(str, value, where, f"one of {', '.join(LANDINGS)}")
+    if value not in LANDINGS:
+        raise ConfigError(f"{where} must be one of {', '.join(repr(v) for v in LANDINGS)}, got {value!r}")
+    return value
+
+
+def _origins(value: Any, where: str) -> list[str]:
+    _require(list, value, where, 'a list of origins such as ["https://cdn.example.com"]')
+    for item in value:
+        if not (isinstance(item, str) and re.fullmatch(_HTTPS_ORIGIN, item)):
+            raise ConfigError(f"{where} must hold https:// origins (a lowercase host and an optional port, no "
+                              f"path or trailing '/'), got {item!r}")
+    if len(set(value)) != len(value):
+        raise ConfigError(f"{where} lists an origin twice")
+    return list(value)
+
+
+def extra_script(value: Any, where: str) -> dict[str, Any]:
+    """One more script the console loads, and the origins its Content-Security-Policy admits for
+    it: `{}` for none, or `{ src, origins, frame_origins }`. `origins` (which must include the
+    origin of `src`) are added to script, style, font, image and connect sources, and
+    `frame_origins` (which may be empty) are the frames the page may show. Nothing else is."""
+    _require(dict, value, where, "an inline table: {} or { src = ..., origins = [...], frame_origins = [...] }")
+    if not value:
+        return {}
+    unknown = sorted(value.keys() - set(_EXTRA_SCRIPT_KEYS))
+    missing = [key for key in _EXTRA_SCRIPT_KEYS if key not in value]
+    if unknown or missing:
+        raise ConfigError(f"{where} must have exactly the keys {', '.join(_EXTRA_SCRIPT_KEYS)}"
+                          + (f"; unknown: {', '.join(unknown)}" if unknown else "")
+                          + (f"; missing: {', '.join(missing)}" if missing else ""))
+    src = value["src"]
+    found = _SCRIPT_URL.fullmatch(src) if isinstance(src, str) else None
+    if found is None:
+        raise ConfigError(f"{where}.src must be an https:// URL with a path of plain URL characters and no "
+                          f"query, got {src!r}")
+    origins = _origins(value["origins"], f"{where}.origins")
+    if found.group("origin") not in origins:
+        raise ConfigError(f"{where}.origins must include {found.group('origin')}, the origin of {where}.src")
+    return {"src": src, "origins": origins, "frame_origins": _origins(value["frame_origins"], f"{where}.frame_origins")}
+
+
+# ============================================================================== schema
+@dataclass(frozen=True)
+class Field:
+    check: Callable[[Any, str], Any]
+    # An identifying value names the operator's own environment (a host, a cluster
+    # object, a path). When relay.local.toml changes one from the example, --check-clean
+    # forbids it in everything Git would publish. Sizes, counts and switches identify
+    # nothing and are not checked.
+    identifying: bool = False
+
+
+SCHEMA: dict[str, dict[str, Field]] = {
+    "relay": {
+        "relay_host": Field(hostname, identifying=True),
+        "relay_name": Field(text_line, identifying=True),
+        "events_per_minute": Field(positive_int),
+        "max_blob_bytes": Field(positive_int),
+        "max_uploads_per_signer": Field(positive_int),
+    },
+    "kubernetes": {
+        "namespace": Field(dns_label, identifying=True),
+        "storage_size": Field(k8s_quantity),
+        "storage_class": Field(optional(dns_subdomain), identifying=True),
+        "priority_class": Field(optional(dns_subdomain), identifying=True),
+        "cpu_request": Field(k8s_quantity),
+        "memory_request": Field(k8s_quantity),
+        "memory_limit": Field(k8s_quantity),
+        "cert_resolver": Field(plain_name, identifying=True),
+        "ingress_priority": Field(positive_int),
+        "avoid_control_plane": Field(boolean),
+        "relay_node_selector": Field(optional(label_selector), identifying=True),
+        "console_node_selector": Field(optional(label_selector), identifying=True),
+        "traefik_namespace": Field(dns_label, identifying=True),
+        "traefik_pod_selector": Field(optional(label_selector), identifying=True),
+        "traefik_egress_network_policy": Field(boolean),
+        "web_console": Field(boolean),
+        "ingress_enabled": Field(boolean),
+        "external_ips": Field(ip_addresses, identifying=True),
+        "direct_sources": Field(ip_networks, identifying=True),
+        "kubeconfig": Field(optional(path_text), identifying=True),
+        "context": Field(optional(path_text), identifying=True),
+    },
+    "console": {
+        "title": Field(optional(text_line), identifying=True),
+        "landing": Field(landing_tab),
+        "request_access_url": Field(optional(link_url), identifying=True),
+        "extra_script": Field(extra_script, identifying=True),
+    },
+    "compose": {
+        "cpus": Field(compose_cpus),
+        "memory_limit": Field(compose_bytes),
+    },
+    "hygiene": {
+        "forbidden_tokens": Field(token_list),
+    },
+}
+
+
+# Every configuration has the top-level relay settings and [hygiene]; each target renders
+# from one section more, and a Kubernetes relay with its Web Console from [console] too. A file
+# may leave out the section of a target it never renders.
+BASE_SECTIONS = ("relay", "hygiene")
+TARGET_SECTIONS = {"kubernetes": "kubernetes", "compose": "compose"}
+
+
+@dataclass
+class Config:
+    path: Path
+    values: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def __getitem__(self, section: str) -> dict[str, Any]:
+        return self.values[section]
+
+    def __contains__(self, section: str) -> bool:
+        return section in self.values
+
+
+def load_config(path: Path, targets: Iterable[str] | None = None) -> Config:
+    """Parse and validate one configuration file for the given targets (None: every one).
+    The top level, [hygiene] and each target's section are required. Any other section may
+    be left out, and is checked in full when it is there: a section is all or nothing, and
+    an unknown key is an error, so a typo never silently falls back to a default."""
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ConfigError(f"{path} not found. Write one for a target: python3 scripts/hydrate.py init "
+                          "--target <target> --host <relay_host>; or for every target: cp relay.toml.example "
+                          "relay.local.toml (both gitignored); or pass --example") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path} is not valid TOML: {exc}") from exc
+    return parse_config(raw, path, targets)
+
+
+def _section_needed_by(section: str, targets: Iterable[str] | None) -> str | None:
+    """Why `section` is required for `targets`, or None when it may be left out."""
+    if section in BASE_SECTIONS:
+        return "every configuration has it"
+    if targets is None:
+        return "--target all renders every section"
+    named = [target for target in targets if TARGET_SECTIONS[target] == section]
+    return f"--target {named[0]} renders from it" if named else None
+
+
+def parse_config(raw: dict[str, Any], path: Path, targets: Iterable[str] | None = None) -> Config:
+    """load_config() for an already parsed TOML document; `path` names it in messages."""
+    targets = None if targets is None else list(targets)
+    unknown = [t for t in targets or () if t not in TARGET_SECTIONS]
+    if unknown:
+        raise HydrateError(f"unknown target(s) {', '.join(unknown)} (known: {', '.join(TARGETS)})")
+    sections = {"relay": {k: v for k, v in raw.items() if not isinstance(v, dict)}}
+    for name, value in raw.items():
+        if isinstance(value, dict):
+            if name not in SCHEMA or name == "relay":
+                raise ConfigError(f"{path}: unknown section [{name}] (known: "
+                                  f"{', '.join('[' + s + ']' for s in SCHEMA if s != 'relay')})")
+            sections[name] = value
+    cfg = Config(path=path)
+    problems: list[str] = []
+    for section, fields in SCHEMA.items():
+        given = sections.get(section)
+        label = "top level" if section == "relay" else f"[{section}]"
+        if given is None:
+            why = _section_needed_by(section, targets)
+            if why:
+                problems.append(f"missing section [{section}]: {why} (copy it from relay.toml.example)")
+            continue
+        for key in given.keys() - fields.keys():
+            problems.append(f"unknown key {key!r} at the {label}")
+        cfg.values[section] = {}
+        for key, spec in fields.items():
+            where = key if section == "relay" else f"{section}.{key}"
+            if key not in given:
+                problems.append(f"missing key {where} (see relay.toml.example)")
+                continue
+            try:
+                cfg.values[section][key] = spec.check(given[key], where)
+            except ConfigError as exc:
+                problems.append(str(exc))
+    if not problems and "kubernetes" in cfg:
+        k8s = cfg["kubernetes"]
+        if quantity_value(k8s["memory_request"]) > quantity_value(k8s["memory_limit"]):
+            problems.append(f"kubernetes.memory_request ({k8s['memory_request']}) is larger than "
+                            f"kubernetes.memory_limit ({k8s['memory_limit']}); Kubernetes refuses that")
+        if k8s["web_console"] and "console" not in cfg:
+            problems.append("missing section [console]: kubernetes.web_console = true renders the console from it "
+                            "(copy it from relay.toml.example)")
+        if k8s["console_node_selector"] and not k8s["web_console"]:
+            problems.append("kubernetes.console_node_selector is set but kubernetes.web_console is false: "
+                            "there is no console pod for it to place")
+        if not k8s["ingress_enabled"]:
+            if k8s["web_console"]:
+                problems.append("kubernetes.web_console is true but kubernetes.ingress_enabled is false: "
+                                "browsers reach the console only through the IngressRoute")
+            if k8s["traefik_egress_network_policy"]:
+                problems.append("kubernetes.traefik_egress_network_policy is true but kubernetes.ingress_enabled "
+                                "is false: without an IngressRoute Traefik never reaches the relay, so there "
+                                "is no door to open for it")
+        if k8s["external_ips"] and not k8s["direct_sources"]:
+            problems.append("kubernetes.external_ips is set but kubernetes.direct_sources is empty: the relay's "
+                            "NetworkPolicy would admit no client at those addresses")
+    if problems:
+        raise ConfigError(f"{path} is not a valid relay configuration:\n  - " + "\n  - ".join(problems))
+    return cfg
+
+
+# =========================================================================== rendering
+_PLACEHOLDER = re.compile(r"\{\{\s*([a-z0-9_]+)\s*\}\}")
+
+
+def render(text: str, values: dict[str, str], *, source: str) -> str:
+    """Fill `{{ name }}` placeholders. A placeholder ending in `_block` must stand alone on
+    its line: it expands to any number of lines at that indentation, or to none."""
+    def lookup(name: str) -> str:
+        if name not in values:
+            raise HydrateError(f"template {source} uses {{{{ {name} }}}}, which hydrate.py does not set")
+        return values[name]
+
+    out: list[str] = []
+    for line in text.splitlines(keepends=True):
+        whole = _PLACEHOLDER.fullmatch(line.strip())
+        if whole and whole.group(1).endswith("_block"):
+            indent = line[: len(line) - len(line.lstrip())]
+            out.extend(f"{indent}{block_line}\n" for block_line in lookup(whole.group(1)).splitlines())
+            continue
+        for name in _PLACEHOLDER.findall(line):
+            if name.endswith("_block"):
+                raise HydrateError(f"template {source}: {{{{ {name} }}}} must stand alone on its line")
+        out.append(_PLACEHOLDER.sub(lambda m: lookup(m.group(1)), line))
+    return "".join(out)
+
+
+def _flow_labels(selector: str) -> str:
+    pairs = (pair.partition("=") for pair in selector.split(","))
+    return ", ".join(f"{json.dumps(k)}: {json.dumps(v)}" for k, _, v in pairs)
+
+
+# A key's REQ budget on the ncli relay (relay.yaml `limits.reads`), as a multiple of its event
+# budget (`events_per_minute`): READS_PER_EVENT times as many reads a minute as events, with a
+# burst of half a minute's reads. Reads outnumber writes: every post wakes each live stream of
+# its room for one read of the journal (several REQs: the key sync, the history page, its
+# acknowledgements), and a seat reads before it writes. Chosen by the operator on 2026-12-07,
+# after hosted accounts were refused reads at the 1:1 budget (60 a minute).
+READS_PER_EVENT = 5
+
+
+def read_budget(events_per_minute: int) -> tuple[int, int]:
+    """(reads a minute, burst) of one key on the ncli relay: READS_PER_EVENT times its events a
+    minute, with half of that as its burst (at least one)."""
+    reads = READS_PER_EVENT * events_per_minute
+    return reads, max(1, reads // 2)
+
+
+def common_values(cfg: Config) -> dict[str, str]:
+    relay = cfg["relay"]
+    reads_per_minute, reads_burst = read_budget(relay["events_per_minute"])
+    return {
+        "ncli_image": NCLI_IMAGE,
+        "relay_host": relay["relay_host"],
+        "relay_name_yaml": json.dumps(relay["relay_name"]),
+        "events_per_minute": str(relay["events_per_minute"]),
+        "reads_per_minute": str(reads_per_minute),
+        "reads_burst": str(reads_burst),
+        "max_blob_bytes": str(relay["max_blob_bytes"]),
+        "max_uploads_per_signer": str(relay["max_uploads_per_signer"]),
+    }
+
+
+AVOID_CONTROL_PLANE = """\
+affinity:
+  nodeAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        preference:
+          matchExpressions:
+            - key: node-role.kubernetes.io/control-plane
+              operator: DoesNotExist
+"""
+
+
+def _node_selector(selector: str) -> str:
+    """A required placement: the pod schedules only on a node carrying every label, and stays
+    Pending when none does. Unlike affinity_block it never falls back to another node."""
+    return f"nodeSelector: {{ {_flow_labels(selector)} }}" if selector else ""
+
+
+def console_parts() -> dict[str, str]:
+    """The console's markup, style and script, from templates/console/. The script is the
+    CONSOLE_SCRIPTS joined in order inside one strict-mode function, so they share one scope."""
+    def read(name: str) -> str:
+        path = CONSOLE_DIR / name
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise HydrateError(f"{_shown(path)} is missing: the Web Console is assembled from it") from exc
+
+    style = read(CONSOLE_STYLE)
+    scripts = {name: read(name) for name in CONSOLE_SCRIPTS}
+    for name, text in [(CONSOLE_STYLE, style), *scripts.items()]:
+        # Inline in the page, a closing tag would end the <style> or <script> element early.
+        if re.search(r"</(?:style|script)", text, re.IGNORECASE):
+            raise HydrateError(f"{_shown(CONSOLE_DIR / name)} holds a closing </style or </script tag, which would "
+                               "end the page's inline element")
+    script = "(function () {\n'use strict';\n" + "".join(scripts.values()) + "})();\n"
+    return {"body": read(CONSOLE_BODY), "style": style, "script": script}
+
+
+def _request_access(url: str) -> str:
+    """The Relay tab's link for someone without an invite, where [console] names one."""
+    if not url:
+        return ""
+    return ('<div class="invite-slot" id="request-card">\n'
+            '  <h3 id="request-title">Need an invite?</h3>\n'
+            f'  <p><a class="see" id="request-access" href="{html.escape(url)}" rel="noopener noreferrer">'
+            'Ask for one →</a></p>\n'
+            '</div>')
+
+
+def console_html(parts: dict[str, str], console: dict[str, Any], relay_name: str) -> str:
+    """The Web Console's page: the body with this configuration's [console] settings written in,
+    the style and script inline (the policy admits them by hash), and [console] extra_script, if
+    any, after them."""
+    title = console["title"] or relay_name
+    body = render(parts["body"], {
+        "console_title_html": html.escape(title),
+        "console_landing": console["landing"],
+        "request_access_block": _request_access(console["request_access_url"]),
+    }, source="console/body.html")
+    extra = console["extra_script"]
+    loaded = f'<script src="{html.escape(extra["src"])}" defer></script>' if extra else ""
+    return ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            '<meta name="color-scheme" content="light dark">\n'
+            f'<meta name="referrer" content="no-referrer">\n<title>{html.escape(title)}</title>\n'
+            f'<style>{parts["style"]}</style>\n</head>\n<body>{body}'
+            f'<script>{parts["script"]}</script>{loaded}\n</body>\n</html>\n')
+
+
+def _sha256_source(text: str) -> str:
+    return "'sha256-" + base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode() + "'"
+
+
+def console_policy(parts: dict[str, str], console: dict[str, Any]) -> str:
+    """The Content-Security-Policy nginx sends with the page: its own script and style by hash,
+    images from itself, the relays the Org viewer dials, and the origins [console] extra_script
+    names (script, style, font, image and connect sources; its frame origins as frames)."""
+    extra = console["extra_script"]
+    origins = "".join(f" {o}" for o in extra["origins"]) if extra else ""
+    directives = [
+        "default-src 'none'",
+        f"script-src {_sha256_source(parts['script'])}{origins}",
+        f"style-src {_sha256_source(parts['style'])}{origins}",
+        f"img-src 'self' data:{origins}",
+        f"connect-src 'self' {VIEWER_RELAYS}{origins}",
+    ]
+    if extra:
+        directives.append(f"font-src{origins}")
+        if extra["frame_origins"]:
+            directives.append(f"frame-src {' '.join(extra['frame_origins'])}")
+    directives.extend([
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    ])
+    return "; ".join(directives)
+
+
+# `GET`/`HEAD /` on the IngressRoute. With the relay alone behind it, one route: ncli tells a
+# WebSocket, a NIP-11 client and a browser apart. With the Web Console beside it, two: a
+# WebSocket upgrade and any Accept naming NIP-11's type (ncli answers a list of types 400)
+# reach the relay; a browser at `/` or a join path reaches the console. The two rules exclude
+# each other.
+_UPGRADE = "HeaderRegexp(`Upgrade`, `(?i)^websocket$`)"
+_NIP11 = "HeaderRegexp(`Accept`, `(?i)application/nostr\\+json`)"
+_ROOT_ROUTE = """\
+- match: 'Host(`{host}`) && Path(`/`) && (Method(`GET`) || Method(`HEAD`))'
+  kind: Rule
+  priority: {priority}
+  services: [{{ name: {relay}, port: 5500 }}]"""
+_ROOT_ROUTES_WITH_CONSOLE = f"""\
+- match: 'Host(`{{host}}`) && Path(`/`) && ((Method(`GET`) && {_UPGRADE}) || ((Method(`GET`) || Method(`HEAD`)) && {_NIP11}))'
+  kind: Rule
+  priority: {{priority}}
+  services: [{{{{ name: {{relay}}, port: 5500 }}}}]
+- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && ((Path(`/`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}) || Path(`/join`) || Path(`/join/`))'
+  kind: Rule
+  priority: {{priority}}
+  services: [{{{{ name: {{console}}, port: {{port}} }}}}]"""
+
+
+def _relay_ingress(k8s: dict[str, Any]) -> str:
+    """The relay NetworkPolicy's `ingress`: one rule for port 5500 whose peers are Traefik,
+    with an IngressRoute, and each network of `direct_sources`. With neither, none: the
+    relay is reached only by `kubectl port-forward`, which no NetworkPolicy sees."""
+    peers = []
+    if k8s["ingress_enabled"]:
+        selector = k8s["traefik_pod_selector"]
+        peers.append(f"- namespaceSelector: {{ matchLabels: {{ kubernetes.io/metadata.name: "
+                     f"{k8s['traefik_namespace']} }} }}")
+        if selector:
+            peers.append(f"  podSelector: {{ matchLabels: {{ {_flow_labels(selector)} }} }}")
+    peers.extend(f"- ipBlock: {{ cidr: {ipaddress.ip_network(source)} }}" for source in k8s["direct_sources"])
+    if not peers:
+        return "ingress: []"
+    return "\n".join(["ingress:", "  - from:", *(f"      {peer}" for peer in peers),
+                      f"    ports: [{{ protocol: TCP, port: {RELAY_PORT} }}]"])
+
+
+def _external_ips(addresses: list[str]) -> str:
+    """kube-proxy answers on each address at the relay's port. Local: only the node that runs
+    the relay answers there, and the relay's NetworkPolicy sees each client's own address."""
+    if not addresses:
+        return ""
+    return f"externalIPs: {json.dumps(addresses)}\nexternalTrafficPolicy: Local"
+
+
+# The Traefik egress policy's second door, to the console, when there is one.
+_TRAEFIK_TO_CONSOLE = """\
+- to:
+    - namespaceSelector: {{ matchLabels: {{ kubernetes.io/metadata.name: {namespace} }} }}
+      podSelector: {{ matchLabels: {{ app: {console} }} }}
+  ports: [{{ protocol: TCP, port: {port} }}]"""
+
+_CONSOLE_GENERATOR = """\
+- name: {console}
+  namespace: {namespace}
+  files:
+    - index.html=console/index.html
+    - nginx.conf=console/nginx.conf"""
+
+
+def kubernetes_files(cfg: Config) -> dict[str, str]:
+    k8s = cfg["kubernetes"]
+    selector = k8s["traefik_pod_selector"]
+    console = k8s["web_console"]
+    # Without ingress there is no IngressRoute, and load_config refuses the console and the
+    # Traefik egress policy, which only Traefik would use.
+    resources = ["namespace.yaml", "statefulset.yaml", "service.yaml",
+                 *(["ingressroute.yaml"] if k8s["ingress_enabled"] else []), "networkpolicy.yaml"]
+    if console:
+        resources.append("console.yaml")
+    if k8s["traefik_egress_network_policy"]:
+        resources.append("traefik-networkpolicy.yaml")
+    routes = _ROOT_ROUTES_WITH_CONSOLE if console else _ROOT_ROUTE
+    names = {"namespace": k8s["namespace"], "console": CONSOLE_NAME, "port": CONSOLE_PORT}
+    values = {
+        **common_values(cfg),
+        "namespace": k8s["namespace"],
+        "statefulset_name": STATEFULSET_NAME,
+        "app_label": APP_LABEL,
+        "signing_secret": SIGNING_SECRET,
+        "configmap_name": CONFIGMAP_NAME,
+        "storage_size": k8s["storage_size"],
+        "cpu_request": k8s["cpu_request"],
+        "memory_request": k8s["memory_request"],
+        "memory_limit": k8s["memory_limit"],
+        "cert_resolver": k8s["cert_resolver"],
+        "ingress_priority": str(k8s["ingress_priority"]),
+        "traefik_namespace": k8s["traefik_namespace"],
+        "priority_class_block": f"priorityClassName: {k8s['priority_class']}" if k8s["priority_class"] else "",
+        "storage_class_block": f"storageClassName: {k8s['storage_class']}" if k8s["storage_class"] else "",
+        "affinity_block": AVOID_CONTROL_PLANE if k8s["avoid_control_plane"] else "",
+        "relay_node_selector_block": _node_selector(k8s["relay_node_selector"]),
+        "console_node_selector_block": _node_selector(k8s["console_node_selector"]),
+        "traefik_from_pod_selector_block":
+            f"podSelector: {{ matchLabels: {{ {_flow_labels(selector)} }} }}" if selector else "",
+        "traefik_pod_selector_flow": f"{{ matchLabels: {{ {_flow_labels(selector)} }} }}" if selector else "{}",
+        "resources_block": "\n".join(f"- {name}" for name in resources),
+        "root_routes_block": routes.format(host=cfg["relay"]["relay_host"], priority=k8s["ingress_priority"],
+                                           relay=STATEFULSET_NAME, console=CONSOLE_NAME, port=CONSOLE_PORT),
+        "relay_ingress_block": _relay_ingress(k8s),
+        "external_ips_block": _external_ips(k8s["external_ips"]),
+        "traefik_to_console_block": _TRAEFIK_TO_CONSOLE.format(**names) if console else "",
+        "console_generator_block": _CONSOLE_GENERATOR.format(**names) if console else "",
+        "console_name": CONSOLE_NAME,
+        "console_image": CONSOLE_IMAGE,
+        "console_port": str(CONSOLE_PORT),
+    }
+    files = {name: render(_template("kubernetes", name), values, source=f"kubernetes/{name}")
+             for name in [*resources, "kustomization.yaml"]}
+    files["relay.yaml"] = render(_template("shared", "relay.yaml"), values, source="shared/relay.yaml")
+    if console:
+        parts = console_parts()
+        files["console/index.html"] = console_html(parts, cfg["console"], cfg["relay"]["relay_name"])
+        files["console/nginx.conf"] = render(
+            _template("kubernetes", "console-nginx.conf"),
+            {"console_policy": console_policy(parts, cfg["console"]), "console_port": str(CONSOLE_PORT)},
+            source="kubernetes/console-nginx.conf")
+    return files
+
+
+def compose_files(cfg: Config) -> dict[str, str]:
+    values = {**common_values(cfg), "compose_cpus": cfg["compose"]["cpus"],
+              "compose_memory_limit": cfg["compose"]["memory_limit"]}
+    return {
+        "compose.yaml": render(_template("compose", "compose.yaml"), values, source="compose/compose.yaml"),
+        "Caddyfile": render(_template("compose", "Caddyfile"), values, source="compose/Caddyfile"),
+        ".env.example": render(_template("compose", "env.example"), values, source="compose/env.example"),
+        "relay.yaml": render(_template("shared", "relay.yaml"), values, source="shared/relay.yaml"),
+    }
+
+
+RENDERERS: dict[str, Callable[[Config], dict[str, str]]] = {
+    "kubernetes": kubernetes_files,
+    "compose": compose_files,
+}
+
+
+def _template(target: str, name: str) -> str:
+    return (TEMPLATES / target / name).read_text(encoding="utf-8")
+
+
+def _not_a_link(path: Path, out: Path) -> None:
+    if path.is_symlink():
+        raise HydrateError(f"{_shown(path)} is a symbolic link. hydrate.py writes and removes files inside "
+                           f"{_shown(out)} only, and follows no link out of it; nothing was written or removed. "
+                           "Remove the link and hydrate again")
+
+
+def _output_path(out: Path, name: str, named_by: str) -> Path:
+    """`out/name` for a name an output may have: a relative POSIX path with no empty, `.` or
+    `..` part, and no symbolic link on the way from `out` to it, so the path stays inside
+    `out` however the directory was left."""
+    parts = name.split("/")
+    if not name or "\\" in name or "\0" in name or any(part in ("", ".", "..") for part in parts):
+        raise HydrateError(f"{named_by} names {name!r}, which is not a path inside {_shown(out)}; nothing was "
+                           "written or removed")
+    path = out
+    for part in parts:
+        path = path / part
+        _not_a_link(path, out)
+    return path
+
+
+# A folder of the output tree, opened by name inside its parent's descriptor: never through a
+# link (O_NOFOLLOW), and only a folder (O_DIRECTORY).
+_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+class _OutputTree:
+    """An output directory held open, for writing and removing inside it. Each folder is
+    opened by name inside its parent's descriptor (`_FOLDER`), from the first directory of the
+    chain down, and every write, read and removal acts on a name inside an open folder. So a
+    folder swapped for a link after it was checked redirects nothing: the descriptor is the
+    folder that was opened. A file is written as a new file beside its name and renamed over
+    it (`replace`), never opened and truncated in place, so a hard link at that name (which
+    shares the file with a name outside) keeps what it held; the replaced file's permissions
+    carry over."""
+
+    def __init__(self, chain: tuple[Path, ...], out: Path):
+        self.out = out
+        self._folders: dict[tuple[str, ...], int] = {}
+        chain[0].parent.mkdir(parents=True, exist_ok=True)
+        fd = self._open(None, str(chain[0]), chain[0], create=True)
+        try:
+            for directory in chain[1:]:
+                inner = self._open(fd, directory.name, directory, create=True)
+                os.close(fd)
+                fd = inner
+        except BaseException:
+            os.close(fd)
+            raise
+        self._folders[()] = fd
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        for fd in self._folders.values():
+            os.close(fd)
+
+    def _refused(self, path: Path, *, link: bool, expected: str) -> HydrateError:
+        what = "is a symbolic link" if link else f"is not a {expected}"
+        return HydrateError(f"{_shown(path)} {what}. hydrate.py writes and removes files inside {_shown(self.out)} "
+                            "only, and follows no link out of it; nothing more was written or removed. Remove "
+                            f"{'the link' if link else 'it'} and hydrate again")
+
+    def _open(self, at: int | None, name: str, shown: Path, *, create: bool) -> int | None:
+        """The folder `name` inside the folder open as `at` (a path when `at` is None), never
+        through a link: created first when `create`; None when it is missing and not."""
+        if create:
+            with contextlib.suppress(FileExistsError):          # it is there: opened below
+                os.mkdir(name, 0o777, dir_fd=at)
+        try:
+            return os.open(name, _FOLDER, dir_fd=at)
+        except FileNotFoundError:
+            if create:
+                raise
+            return None
+        except OSError as exc:
+            if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                raise
+            link = stat.S_ISLNK(os.stat(name, dir_fd=at, follow_symlinks=False).st_mode)
+            raise self._refused(shown, link=link, expected="folder") from exc
+
+    def _folder(self, parts: tuple[str, ...], *, create: bool) -> int | None:
+        if parts in self._folders:
+            return self._folders[parts]
+        parent = self._folder(parts[:-1], create=create)
+        if parent is None:
+            return None
+        fd = self._open(parent, parts[-1], self.out.joinpath(*parts), create=create)
+        if fd is not None:
+            self._folders[parts] = fd
+        return fd
+
+    def _leaf(self, name: str, *, create: bool) -> tuple[int | None, str, os.stat_result | None]:
+        """(the open folder `name` is in, its last part, what is there now without following
+        a link), refusing a link or anything but a file at `name`."""
+        *folders, leaf = name.split("/")
+        fd = self._folder(tuple(folders), create=create)
+        if fd is None:
+            return None, leaf, None
+        try:
+            held = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return fd, leaf, None
+        if not stat.S_ISREG(held.st_mode):
+            raise self._refused(self.out / name, link=stat.S_ISLNK(held.st_mode), expected="regular file")
+        return fd, leaf, held
+
+    def read(self, name: str) -> str | None:
+        fd, leaf, held = self._leaf(name, create=False)
+        if held is None:
+            return None
+        with os.fdopen(os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), encoding="utf-8") as fh:
+            return fh.read()
+
+    def replace(self, name: str, content: str) -> None:
+        fd, leaf, held = self._leaf(name, create=True)
+        temporary = f".{leaf}.{secrets.token_hex(8)}.hydrating"
+        made = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=fd)
+        try:
+            with os.fdopen(made, "w", encoding="utf-8") as fh:
+                if held is not None:
+                    os.fchmod(fh.fileno(), stat.S_IMODE(held.st_mode))
+                fh.write(content)
+            os.replace(temporary, leaf, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):        # the error that brought us here is raised
+                os.unlink(temporary, dir_fd=fd)
+            raise
+
+    def remove(self, name: str) -> None:
+        fd, leaf, held = self._leaf(name, create=False)
+        if held is not None:
+            os.unlink(leaf, dir_fd=fd)
+
+
+def write_target(target: str, files: dict[str, str], build_dir: Path = BUILD_DIR) -> Path:
+    """Write one target's files. Only files an earlier hydration wrote (listed in its
+    manifest) are ever removed, so an operator's own .env or data/ next to
+    them survives a re-hydration.
+
+    Every write and every removal stays inside the output directory: each path is checked,
+    the manifest's included, before anything is written or removed, and a symbolic link in
+    the output tree (the directory itself, a folder on the way, a file, the manifest) is
+    refused, never followed. The writes and removals then go through folders held open
+    (`_OutputTree`): a folder swapped for a link after the check redirects none of them, and a
+    file is replaced by rename, so a hard link to a file elsewhere is never written through. A
+    build directory someone else could change cannot make a render overwrite or delete a file
+    elsewhere."""
+    out = build_dir / target
+    chain = ((BUILD_DIR,) if build_dir.parent == BUILD_DIR else ()) + (build_dir, out)
+    for directory in chain:
+        _not_a_link(directory, out)
+    _output_path(out, MANIFEST, "the manifest's own name")
+    for name in files:
+        _output_path(out, name, f"the {target} renderer")
+    with _OutputTree(chain, out) as tree:
+        listed = tree.read(MANIFEST)
+        previous = set(listed.split("\n")) - {""} if listed is not None else set()
+        stale = sorted(previous - files.keys())
+        for name in stale:
+            _output_path(out, name, f"{_shown(out / MANIFEST)} (from an earlier hydration)")
+        for name, content in files.items():
+            tree.replace(name, content)
+        for name in stale:
+            tree.remove(name)
+        tree.replace(MANIFEST, "".join(f"{name}\n" for name in sorted(files)))
+    return out
+
+
+NEXT_STEPS = {
+    "kubernetes": "python3 scripts/hydrate.py --config {config}{profile_arg} --target kubernetes --apply",
+    "compose": "copy {out}/ to the host and follow the steps at the top of compose.yaml",
+}
+
+
+def hydrate(cfg: Config, targets: list[str], profile: str | None = None) -> list[Path]:
+    build_dir = BUILD_DIR / profile if profile else BUILD_DIR
+    written = []
+    for target in targets:
+        files = RENDERERS[target](cfg)
+        out = write_target(target, files, build_dir)
+        written.append(out)
+        print(f"hydrated {out.relative_to(REPO_ROOT)}/ ({len(files)} files) from {_shown(cfg.path)}")
+        next_step = NEXT_STEPS[target].format(out=_shown(out), config=shlex.quote(_shown(cfg.path)),
+                                              profile_arg=f" --profile {profile}" if profile else "")
+        print(f"  next: {next_step}")
+    return written
+
+
+def _shown(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
+
+
+# ======================================================================== check-clean
+@dataclass
+class Finding:
+    what: str              # the forbidden token, or the name of a secret pattern
+    origin: str            # where the token comes from
+    locations: list[str] = field(default_factory=list)
+
+
+_SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
+    "a bech32 nsec secret key": re.compile(rb"nsec1[02-9ac-hj-np-z]{58}"),
+    "a PEM private key block": re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    "a relay signing key value": re.compile(rb"RELAY_SIGNING_KEY\s*[=:]\s*[\"']?[0-9a-fA-F]{64}"),
+    "an ADMIN_TOKEN value": re.compile(rb"ADMIN_TOKEN\s*[=:]\s*[\"']?[0-9a-fA-F]{64}"),
+}
+SECRET_KINDS = [*_SECRET_PATTERNS, "a kubeconfig client key", "an nm1_ invite token"]
+_KUBE_CLIENT_KEY = re.compile(rb"client-key-data:\s*([A-Za-z0-9+/=]+)")
+_INVITE_TOKEN = re.compile(rb"nm1_([A-Za-z0-9_-]+)")
+
+
+def _secret_hits(data: bytes) -> list[tuple[str, int]]:
+    """(pattern name, byte offset) of each secret-shaped value in `data`."""
+    hits = [(name, m.start()) for name, pattern in _SECRET_PATTERNS.items() for m in pattern.finditer(data)]
+    for m in _KUBE_CLIENT_KEY.finditer(data):
+        try:
+            decoded = base64.b64decode(m.group(1), validate=True)
+        except binascii.Error:
+            continue                        # not base64, so not key material
+        if decoded.startswith(b"-----BEGIN"):
+            hits.append(("a kubeconfig client key", m.start()))
+    for m in _INVITE_TOKEN.finditer(data):
+        body = m.group(1)
+        try:
+            decoded = json.loads(base64.urlsafe_b64decode(body + b"=" * (-len(body) % 4)))
+        except (binascii.Error, ValueError):
+            continue                        # prose such as nm1_<token>, not a token
+        if isinstance(decoded, dict) and "code" in decoded:
+            hits.append(("an nm1_ invite token (it carries a bearer code)", m.start()))
+    return hits
+
+
+def private_tokens(local: Config, example: Config) -> tuple[dict[str, str], list[str]]:
+    """Tokens that must not be published, each with where it came from, and notes on
+    values deliberately not checked."""
+    tokens: dict[str, str] = {}
+    notes: list[str] = []
+    example_text = example.path.read_text(encoding="utf-8").casefold()
+
+    def strings(value: Any) -> set[str]:
+        if isinstance(value, str):
+            return {value} if value else set()
+        if isinstance(value, dict):                 # its keys are the schema's, its values the operator's
+            return {s for v in value.values() for s in strings(v)}
+        if isinstance(value, list):
+            return {s for v in value for s in strings(v)}
+        return set()
+
+    for section, fields in SCHEMA.items():
+        if section not in local:
+            continue                        # a target this configuration does not render
+        for key, spec in fields.items():
+            if not spec.identifying:
+                continue
+            origin = key if section == "relay" else f"{section}.{key}"
+            derived = set(strings(local[section][key])) - strings(example[section][key])
+            if key == "relay_host":
+                host = local[section][key]
+                parent = host.split(".", 1)[1]
+                if "." in parent and parent not in strings(example[section][key]):
+                    derived.add(parent)
+            for value in sorted(derived):
+                folded = value.casefold()
+                if folded in example_text:
+                    notes.append(f"{origin} value {value!r} is not checked: relay.toml.example "
+                                 "already contains it, so it is public vocabulary")
+                    continue
+                tokens.setdefault(folded, f"{origin} in {_shown(local.path)}")
+    for token in local["hygiene"]["forbidden_tokens"]:
+        tokens.setdefault(token.casefold(), f"hygiene.forbidden_tokens in {_shown(local.path)}")
+    return tokens, notes
+
+
+def _git(*args: str, data: bytes | None = None) -> bytes:
+    argv = ["git", "-C", str(REPO_ROOT), *args]
+    try:
+        done = subprocess.run(argv, input=data, capture_output=True, check=False)
+    except FileNotFoundError as exc:
+        raise HydrateError("git is not installed or not on PATH; --check-clean needs it") from exc
+    if done.returncode != 0:
+        raise HydrateError(f"`{shlex.join(argv)}` exited {done.returncode}: "
+                           f"{done.stderr.decode(errors='replace').strip()}")
+    return done.stdout
+
+
+def _ignored(rel: str) -> bool:
+    argv = ["git", "-C", str(REPO_ROOT), "check-ignore", "-q", "--no-index", "--", rel]
+    code = subprocess.run(argv, capture_output=True, check=False).returncode
+    if code not in (0, 1):                  # 0: ignored, 1: not ignored, anything else: broken
+        raise HydrateError(f"`{shlex.join(argv)}` exited {code}: is {REPO_ROOT} a Git repository?")
+    return code == 0
+
+
+def _cat_blobs(shas: list[str]) -> dict[str, bytes]:
+    """Contents of the given blob ids, read in one `git cat-file --batch`."""
+    if not shas:
+        return {}
+    raw = _git("cat-file", "--batch", data="".join(f"{s}\n" for s in shas).encode())
+    blobs, at = {}, 0
+    for sha in shas:
+        end = raw.index(b"\n", at)
+        header = raw[at:end].split()
+        if len(header) < 3 or header[1] != b"blob":
+            raise HydrateError(f"git cat-file did not return blob {sha}: {raw[at:end]!r}")
+        size = int(header[2])
+        blobs[sha] = raw[end + 1:end + 1 + size]
+        at = end + 1 + size + 1
+    return blobs
+
+
+def _publishable() -> Iterator[tuple[str, bytes]]:
+    """(location, bytes) of everything Git would publish: the working tree (tracked files
+    and files not ignored), the index, every reachable commit message and blob, and the
+    paths themselves."""
+    paths = sorted(set(_git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+                       .decode().split("\0")) - {""})
+    worktree: dict[str, bytes] = {}
+    for rel in paths:
+        yield f"path name {rel}", rel.encode()
+        path = REPO_ROOT / rel
+        if path.is_symlink():
+            worktree[rel] = str(path.readlink()).encode()
+        elif path.is_file():
+            worktree[rel] = path.read_bytes()
+        else:
+            continue                        # deleted in the working tree: the index has it
+        yield rel, worktree[rel]
+    staged: dict[str, str] = {}
+    for entry in _git("ls-files", "-z", "--stage").decode().split("\0"):
+        if entry:
+            meta, rel = entry.split("\t", 1)
+            if meta.split()[0] != "160000":                   # not a submodule commit
+                staged[meta.split()[1]] = rel
+    for sha, data in _cat_blobs(list(staged)).items():
+        if worktree.get(staged[sha]) != data:   # a staged version the working tree no longer shows
+            yield f"index (staged) {staged[sha]}", data
+    if not _git("rev-parse", "--all").strip():
+        return                                                # no commits yet
+    log = _git("log", "--all", "--format=%H%x00%B%x00").decode(errors="replace").split("\0")
+    for sha, message in zip(log[0::2], log[1::2]):
+        yield f"commit message {sha.strip()[:12]}", message.encode()
+    history: dict[str, str] = {}
+    for line in _git("rev-list", "--all", "--objects").decode(errors="replace").splitlines():
+        sha, _, rel = line.partition(" ")
+        if rel:
+            history.setdefault(sha, rel)
+    kinds = _git("cat-file", "--batch-check", data="".join(f"{s}\n" for s in history).encode())
+    blob_shas = [line.split()[0] for line in kinds.decode().splitlines() if line.split()[1] == "blob"]
+    for rel in sorted(set(history.values())):
+        yield f"history path name {rel}", rel.encode()
+    for sha, data in _cat_blobs(blob_shas).items():
+        yield f"history {history[sha]} (blob {sha[:12]})", data
+
+
+def _line_of(data: bytes, offset: int) -> int:
+    return data.count(b"\n", 0, offset) + 1
+
+
+def check_clean(cfg_path: Path | None, extra_tokens: list[str]) -> int:
+    """0 when nothing private would be published, 1 when something would."""
+    problems: list[str] = []
+    # Include ignored operator files. Avoid walking relay data volumes and installed
+    # dependencies, which can be much larger than the configuration tree.
+    config_names = _git("ls-files", "-z", "--cached", "--others", "--exclude=.build/",
+                        "--exclude=.venv/", "--exclude=node_modules/", "--", "*.local.toml")
+    local_names = set(config_names.decode().split("\0")) - {""}
+    local_paths = {REPO_ROOT / rel for rel in local_names if (REPO_ROOT / rel).is_file()}
+    probes = {"relay.local.toml", "relay.profile.local.toml", ".build/kubernetes/statefulset.yaml",
+              ".build/profile/kubernetes/statefulset.yaml", ".env", ".kube/cache/discovery"}
+    probes.update(local_names)
+    for probe in sorted(probes):
+        if not _ignored(probe):
+            problems.append(f"{probe} is not gitignored: restore the rules in .gitignore")
+    tracked_private = _git("ls-files", "-z", "--", "*.local.toml", ".build", ".env").decode().split("\0")[:-1]
+    problems.extend(f"{rel} is tracked by Git: `git rm --cached {rel}`" for rel in tracked_private)
+
+    example = load_config(EXAMPLE_CONFIG)
+    if cfg_path is not None:
+        local_paths.add(cfg_path.absolute())
+    if not local_paths:
+        print("check-clean: no relay.local.toml or other *.local.toml; checking secret patterns and --forbid")
+    tokens = {token.casefold(): "--forbid" for token in extra_tokens}
+    for path in sorted(local_paths):
+        # Whatever targets it renders: every section it has is checked, none more is required.
+        derived, notes = private_tokens(load_config(path, targets=()), example)
+        tokens.update(derived)
+        for note in notes:
+            print(f"check-clean: note: {note}")
+
+    findings: dict[str, Finding] = {}
+    for location, data in _publishable():
+        text = data.decode("utf-8", errors="replace").casefold()
+        for token, origin in tokens.items():
+            at = text.find(token)
+            if at >= 0:
+                line = text.count("\n", 0, at) + 1
+                findings.setdefault(token, Finding(token, origin)).locations.append(f"{location}:{line}")
+        for name, offset in _secret_hits(data):
+            findings.setdefault(name, Finding(name, "secret pattern")).locations.append(
+                f"{location}:{_line_of(data, offset)}")
+
+    scanned = f"{len(tokens)} private token(s) and {len(SECRET_KINDS)} kinds of secret"
+    if not problems and not findings:
+        print(f"check-clean: OK: {scanned}, none found in the working tree, the index or history")
+        return 0
+    print("check-clean: FAIL", file=sys.stderr)
+    for problem in problems:
+        print(f"  {problem}", file=sys.stderr)
+    for finding in findings.values():
+        print(f"  {finding.what!r} ({finding.origin}) found in:", file=sys.stderr)
+        for location in finding.locations:
+            print(f"      {location}", file=sys.stderr)
+        if any(loc.startswith(("history", "commit message")) for loc in finding.locations):
+            print("      It is in committed history: only rewriting that history removes it.",
+                  file=sys.stderr)
+    return 1
+
+
+# ========================================================================== kubernetes
+def kubectl_base(cfg: Config) -> list[str]:
+    k8s = cfg["kubernetes"]
+    argv = ["kubectl"]
+    if k8s["kubeconfig"]:
+        path = Path(k8s["kubeconfig"]).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"kubernetes.kubeconfig points at {path}, which is not a file")
+        argv += ["--kubeconfig", str(path)]
+    if k8s["context"]:
+        argv += ["--context", k8s["context"]]
+    return argv
+
+
+def run_kubectl(argv: list[str], *, stdin: str | None = None) -> str:
+    print(f"+ {shlex.join(argv)}", file=sys.stderr)
+    try:
+        done = subprocess.run(argv, input=stdin, capture_output=True, text=True, check=False)
+    except FileNotFoundError as exc:
+        raise ApplyError(f"{argv[0]} is not installed or not on PATH") from exc
+    if done.returncode != 0:
+        raise ApplyError(f"`{shlex.join(argv)}` exited {done.returncode}:\n{done.stderr.strip()}")
+    return done.stdout
+
+
+_IMMUTABLE_HINT = (
+    "\nThe live StatefulSet differs in a field Kubernetes never updates in place "
+    "(serviceName, selector, podManagementPolicy or volumeClaimTemplates). For a "
+    "zero-downtime apply, set kubernetes.storage_size and kubernetes.storage_class in "
+    "{config} to the live values: kubectl -n {ns} get statefulset {name} "
+    "-o jsonpath='{{.spec.volumeClaimTemplates}}'")
+
+
+def apply_kubernetes(cfg: Config, build: Path) -> None:
+    k = kubectl_base(cfg)
+    ns = cfg["kubernetes"]["namespace"]
+    run_kubectl([*k, "apply", "-f", str(build / "namespace.yaml")])
+    existing = run_kubectl([*k, "-n", ns, "get", "secret", SIGNING_SECRET, "--ignore-not-found", "-o", "name"])
+    if existing.strip():
+        print(f"secret/{SIGNING_SECRET} already exists in {ns}: left untouched")
+    else:
+        # 32 random bytes as hex, handed to kubectl on stdin: never in argv, a file or output.
+        run_kubectl([*k, "-n", ns, "create", "secret", "generic", SIGNING_SECRET,
+                     "--from-file=RELAY_SIGNING_KEY=/dev/stdin"], stdin=secrets.token_hex(32))
+        print(f"secret/{SIGNING_SECRET} created in {ns} with a fresh signing key")
+    try:
+        run_kubectl([*k, "apply", "-k", str(build), "--dry-run=server"])
+    except ApplyError as exc:
+        if "updates to statefulset spec" in str(exc):
+            raise ApplyError(str(exc) + _IMMUTABLE_HINT.format(config=_shown(cfg.path), ns=ns,
+                                                               name=STATEFULSET_NAME)) from exc
+        raise
+    print(run_kubectl([*k, "apply", "-k", str(build)]).rstrip())
+    print(f"applied. updateStrategy is OnDelete: a changed template reaches the pod only when "
+          f"{STATEFULSET_NAME}-0 is deleted. `--verify` shows whether a rollout is pending.")
+    if not cfg["kubernetes"]["ingress_enabled"]:
+        print(f"ingress_enabled is false, and an apply never deletes: an IngressRoute this relay had before "
+              f"still routes it until `kubectl -n {ns} delete ingressroute {STATEFULSET_NAME}`. "
+              f"`--verify` refuses while one is there.")
+
+
+def verify_rollout(cfg: Config) -> None:
+    k = kubectl_base(cfg)
+    ns = cfg["kubernetes"]["namespace"]
+    sts = json.loads(run_kubectl([*k, "-n", ns, "get", "statefulset", STATEFULSET_NAME, "-o", "json"]))
+    status = sts.get("status", {})
+    if status.get("readyReplicas", 0) < 1:
+        raise VerifyError(f"statefulset/{STATEFULSET_NAME} in {ns} has no ready replica: "
+                          f"kubectl -n {ns} describe pod {STATEFULSET_NAME}-0")
+    pod = json.loads(run_kubectl([*k, "-n", ns, "get", "pod", f"{STATEFULSET_NAME}-0", "-o", "json"]))
+    running = pod.get("metadata", {}).get("labels", {}).get("controller-revision-hash")
+    wanted = status.get("updateRevision")
+    if running == wanted:
+        print(f"rollout: {STATEFULSET_NAME}-0 runs the applied revision {wanted}")
+    else:
+        print(f"rollout PENDING: {STATEFULSET_NAME}-0 runs revision {running}, the applied one is "
+              f"{wanted}. When a restart suits the members (it drops every socket once): "
+              f"kubectl -n {ns} delete pod {STATEFULSET_NAME}-0")
+    if cfg["kubernetes"]["web_console"]:
+        verify_console_rollout(k, ns)
+    if not cfg["kubernetes"]["ingress_enabled"]:
+        verify_no_ingress(cfg, k, ns)
+
+
+_NO_SUCH_TYPE = "the server doesn't have a resource type"
+
+
+def verify_no_ingress(cfg: Config, k: list[str], ns: str) -> None:
+    """With ingress off, no IngressRoute of this relay may be left. An apply never deletes,
+    so one that an earlier apply made keeps the relay on Traefik's public entry point."""
+    try:
+        left = run_kubectl([*k, "-n", ns, "get", "ingressroute.traefik.io", STATEFULSET_NAME,
+                            "--ignore-not-found", "-o", "name"]).strip()
+    except ApplyError as exc:
+        if _NO_SUCH_TYPE not in str(exc):
+            raise
+        print(f"ingress: none. The cluster has no Traefik IngressRoute type ({exc})")
+        return
+    if left:
+        raise VerifyError(f"kubernetes.ingress_enabled is false, but {left} in {ns} still routes "
+                          f"https://{cfg['relay']['relay_host']}/ to the relay, and an apply never deletes "
+                          f"it: kubectl -n {ns} delete ingressroute {STATEFULSET_NAME}")
+    print(f"ingress: none. No IngressRoute in {ns} routes the relay")
+
+
+def nip11_url(cfg: Config) -> str:
+    """Where --verify asks for NIP-11 by default: the relay's hostname through its ingress or,
+    on Kubernetes without one, its first external IP on the relay's own port."""
+    if "kubernetes" not in cfg:
+        return f"https://{cfg['relay']['relay_host']}/"
+    k8s = cfg["kubernetes"]
+    if k8s["ingress_enabled"]:
+        return f"https://{cfg['relay']['relay_host']}/"
+    if k8s["external_ips"]:
+        address = ipaddress.ip_address(k8s["external_ips"][0])
+        return f"http://{f'[{address}]' if address.version == 6 else address}:{RELAY_PORT}/"
+    raise HydrateError("kubernetes.ingress_enabled is false and kubernetes.external_ips is empty, so only "
+                       "`kubectl port-forward` reaches this relay. Verify it through one: "
+                       f"kubectl -n {k8s['namespace']} port-forward svc/{STATEFULSET_NAME} :{RELAY_PORT}, "
+                       "then --verify --verify-url http://127.0.0.1:<port>/")
+
+
+def verify_console_rollout(k: list[str], ns: str) -> None:
+    """The console's Deployment: an available replica, and whether the applied revision has
+    reached all of them. A RollingUpdate replaces its pods by itself; nothing to delete."""
+    dep = json.loads(run_kubectl([*k, "-n", ns, "get", "deployment", CONSOLE_NAME, "-o", "json"]))
+    status, wanted = dep.get("status", {}), dep.get("spec", {}).get("replicas", 1)
+    available, updated = status.get("availableReplicas", 0), status.get("updatedReplicas", 0)
+    if available < 1:
+        raise VerifyError(f"deployment/{CONSOLE_NAME} in {ns} has no available replica: "
+                          f"kubectl -n {ns} describe deployment {CONSOLE_NAME}")
+    if status.get("observedGeneration") == dep.get("metadata", {}).get("generation") and updated >= wanted:
+        print(f"console: deployment/{CONSOLE_NAME} serves the applied revision ({available}/{wanted} available)")
+    else:
+        print(f"console rollout IN PROGRESS: deployment/{CONSOLE_NAME} has {updated}/{wanted} replicas on the "
+              f"applied revision and {available} available: kubectl -n {ns} rollout status deployment/{CONSOLE_NAME}")
+
+
+def verify_nip11(cfg: Config, url: str | None = None) -> dict[str, Any]:
+    """Fetch the relay's NIP-11 document, bypassing any HTTP(S)_PROXY in the environment,
+    and require the two gates and the configured name."""
+    url = url or nip11_url(cfg)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url, headers={"Accept": "application/nostr+json"})
+    try:
+        with opener.open(request) as response:
+            body = response.read()
+            cors = response.headers.get("Access-Control-Allow-Origin")
+    except urllib.error.HTTPError as exc:
+        raise VerifyError(f"{url} answered the NIP-11 request with HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise VerifyError(f"cannot reach {url}: {exc.reason}") from exc
+    try:
+        document = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise VerifyError(f"the NIP-11 answer of {url} is not JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise VerifyError(f"the NIP-11 answer of {url} is not a JSON object")
+    limits = document.get("limitation") if isinstance(document.get("limitation"), dict) else {}
+    failures = []
+    for gate in ("auth_required", "membership_required"):
+        if limits.get(gate) is not True:
+            failures.append(f"limitation.{gate} is {limits.get(gate)!r}, not true")
+    if document.get("name") != cfg["relay"]["relay_name"]:
+        failures.append(f"name is {document.get('name')!r}, relay_name is {cfg['relay']['relay_name']!r}")
+    if failures:
+        raise VerifyError(f"{url} does not answer as configured:\n  - " + "\n  - ".join(failures))
+    summary = {"url": url, "name": document["name"], "auth_required": True, "membership_required": True,
+               "supported_nips": document.get("supported_nips"), "software": document.get("software"),
+               "version": document.get("version"), "access_control_allow_origin": cors}
+    print(f"verify: OK {json.dumps(summary)}")
+    return summary
+
+
+_CONSOLE_MARK = b'<span id="relay-name">Relay console</span>'
+
+
+def verify_console(cfg: Config, origin: str | None = None) -> None:
+    """A browser at the root and join paths gets the Web Console under a policy that admits its
+    own script and style: the page a ConfigMap carries and the hashes nginx sends agree."""
+    origin = origin or f"https://{cfg['relay']['relay_host']}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    failures, pages = [], {}
+    for path in ("/", "/join/"):
+        url = origin + path
+        request = urllib.request.Request(url, headers={"Accept": "text/html"})
+        try:
+            with opener.open(request) as response:
+                body, headers = response.read(), response.headers
+        except urllib.error.HTTPError as exc:
+            raise VerifyError(f"{url} answered a browser with HTTP {exc.code}, not the Web Console") from exc
+        except urllib.error.URLError as exc:
+            raise VerifyError(f"cannot reach {url}: {exc.reason}") from exc
+        pages[path] = body
+        if not (headers.get("Content-Type") or "").startswith("text/html") or _CONSOLE_MARK not in body:
+            failures.append(f"{url} is not the Web Console (Content-Type {headers.get('Content-Type')!r})")
+            continue
+        page = body.decode("utf-8")
+        policy = headers.get("Content-Security-Policy") or ""
+        for tag, directive in (("script", "script-src"), ("style", "style-src")):
+            inline = re.search(rf"<{tag}>(.*?)</{tag}>", page, re.DOTALL)
+            wanted = f"{directive} {_sha256_source(inline.group(1))}" if inline else None
+            if wanted is None or wanted not in policy:
+                failures.append(f"{url}: its Content-Security-Policy does not admit the page's own {tag} "
+                                f"(the browser would block it): {policy!r}")
+    for path, body in pages.items():
+        if body != pages["/"]:
+            failures.append(f"{origin}{path} is not the same page as {origin}/")
+    if failures:
+        raise VerifyError("the Web Console does not answer as configured:\n  - " + "\n  - ".join(failures))
+    print(f"verify: OK the Web Console at {origin}/ and /join/")
+
+
+# ================================================================================ init
+_SECTION_HEAD = re.compile(r"^\[([a-z_]+)\][ \t]*$", re.MULTILINE)
+_RELAY_HOST_LINE = re.compile(r'^(relay_host = "[^"\n]*"[ \t]*)(#.*)?$', re.MULTILINE)
+
+
+def example_blocks() -> tuple[str, dict[str, str]]:
+    """relay.toml.example cut at its section headers: the top-level settings (from the first
+    one, without the file's opening comment) and each section's text, its comments kept."""
+    text = EXAMPLE_CONFIG.read_text(encoding="utf-8")
+    heads = list(_SECTION_HEAD.finditer(text))
+    if not heads:
+        raise HydrateError(f"{_shown(EXAMPLE_CONFIG)} has no [section] headers to copy from")
+    top = text[:heads[0].start()].splitlines(keepends=True)
+    first = next((i for i, line in enumerate(top) if line.strip() and not line.lstrip().startswith("#")), None)
+    if first is None:
+        raise HydrateError(f"{_shown(EXAMPLE_CONFIG)} has no top-level settings to copy")
+    ends = [m.start() for m in heads[1:]] + [len(text)]
+    blocks = {m.group(1): text[m.start():end].rstrip("\n") + "\n" for m, end in zip(heads, ends, strict=True)}
+    return "".join(top[first:]).rstrip("\n") + "\n", blocks
+
+
+def _with_relay_host(top: str, host: str) -> str:
+    """The top-level settings with relay_host set to `host`, its comment kept in its column."""
+    def swap(m: re.Match[str]) -> str:
+        assignment = f'relay_host = "{host}"'
+        comment = m.group(2) or ""
+        pad = max(1, len(m.group(1)) - len(assignment)) if comment else 0
+        return assignment + " " * pad + comment
+
+    new, count = _RELAY_HOST_LINE.subn(swap, top)
+    if count != 1:
+        raise HydrateError(f"{_shown(EXAMPLE_CONFIG)} has {count} relay_host lines at the top level, not one")
+    return new
+
+
+def init_config(target: str, host: str, out: Path) -> str:
+    """The text of a configuration for `target` alone: the top-level settings with
+    relay_host = `host`, the target's section and [hygiene], with relay.toml.example's
+    values and comments. It is validated for `target` before it is returned."""
+    hostname(host, "--host")
+    top, blocks = example_blocks()
+    sections = [TARGET_SECTIONS[target], "hygiene"]
+    absent = [s for s in sections if s not in blocks]
+    if absent:
+        raise HydrateError(f"{_shown(EXAMPLE_CONFIG)} has no {', '.join('[' + s + ']' for s in absent)} to copy")
+    config_arg = "" if out.absolute() == LOCAL_CONFIG else f" --config {shlex.quote(_shown(out))}"
+    header = (f"# Settings for one relay, written by `hydrate.py init --target {target}`. Git ignores\n"
+              "# *.local.toml. Every key of a section is required. To render another target, copy its\n"
+              "# section from relay.toml.example, which explains each setting.\n"
+              "#\n"
+              f"#   python3 scripts/hydrate.py{config_arg} --target {target}\n"
+              f"#   python3 scripts/hydrate.py{config_arg} --check-clean          # before every commit\n\n")
+    text = header + _with_relay_host(top, host) + "".join("\n" + blocks[s] for s in sections)
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise HydrateError(f"the configuration init built from {_shown(EXAMPLE_CONFIG)} is not valid TOML: "
+                           f"{exc}") from exc
+    parse_config(raw, out, [target])
+    return text
+
+
+def write_init(target: str, host: str, out: Path, *, force: bool = False) -> Path:
+    """Write init_config() to `out`, which must be a *.local.toml (gitignored) file. An
+    existing file is replaced only with `force`."""
+    if not out.name.endswith(".local.toml"):
+        raise HydrateError(f"--out must name a *.local.toml file, which .gitignore keeps out of Git, "
+                           f"got {_shown(out)}")
+    if out.is_dir():
+        raise HydrateError(f"--out {_shown(out)} is a directory")
+    text = init_config(target, host, out)
+    try:
+        with out.open("w" if force else "x", encoding="utf-8") as handle:
+            handle.write(text)
+    except FileExistsError as exc:
+        raise HydrateError(f"{_shown(out)} already exists and was left as it is: pass --force to replace "
+                           "it, or --out to write another *.local.toml") from exc
+    except FileNotFoundError as exc:
+        raise HydrateError(f"cannot write {_shown(out)}: its directory does not exist") from exc
+    config_arg = "" if out.absolute() == LOCAL_CONFIG else f" --config {shlex.quote(_shown(out))}"
+    print(f"wrote {_shown(out)} for --target {target} with relay_host = {json.dumps(host)} and the "
+          f"example's other settings")
+    print(f"  next: python3 scripts/hydrate.py{config_arg} --target {target}")
+    return out
+
+
+def build_init_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hydrate.py init",
+        description="Write a configuration for one target: the top-level relay settings with your "
+                    "relay_host, the target's section and [hygiene], with relay.toml.example's values "
+                    "and comments. Nothing else to fill in before the first hydration.")
+    p.add_argument("--target", required=True, choices=TARGETS, help="the deployment target to configure")
+    p.add_argument("--host", required=True, metavar="RELAY_HOST",
+                   help="the relay's public DNS name, such as relay.example.com")
+    p.add_argument("--out", type=Path, metavar="PATH",
+                   help="file to write, ending in .local.toml (default: relay.local.toml)")
+    p.add_argument("--force", action="store_true", help="replace the file if it exists")
+    return p
+
+
+def init_main(argv: list[str]) -> int:
+    args = build_init_parser().parse_args(argv)
+    try:
+        write_init(args.target, args.host, args.out if args.out is not None else LOCAL_CONFIG, force=args.force)
+    except HydrateError as exc:
+        print(f"hydrate.py init: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+# ================================================================================ main
+def profile_name(value: str) -> str:
+    if not _DNS_LABEL.fullmatch(value) or value in TARGETS:
+        raise argparse.ArgumentTypeError("use a lowercase DNS label distinct from the target names")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="hydrate.py", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="To start a configuration for one target: hydrate.py init --target "
+                                       "compose --host relay.example.com (see hydrate.py init --help)")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--config", type=Path, help="configuration file (default: relay.local.toml)")
+    source.add_argument("--example", action="store_true", help="use relay.toml.example")
+    p.add_argument("--profile", type=profile_name, help="write targets under .build/<profile>/")
+    p.add_argument("--target", choices=[*TARGETS, "all"], help="render the selected deployment target(s)")
+    p.add_argument("--check-clean", action="store_true",
+                   help="fail if anything Git would publish holds a private value or a secret")
+    p.add_argument("--forbid", action="append", default=[], metavar="TOKEN",
+                   help="one more forbidden token for --check-clean (repeatable)")
+    p.add_argument("--apply", action="store_true", help="apply the rendered manifests (needs --target kubernetes)")
+    p.add_argument("--verify", action="store_true",
+                   help="check the NIP-11 document at https://<relay_host>/, or http://<external IP>:5500/ "
+                        "with ingress_enabled = false (and, with --target kubernetes, the StatefulSet rollout)")
+    p.add_argument("--verify-url", metavar="URL",
+                   help="NIP-11 URL to check instead of the default one (e.g. a port-forward)")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["init"]:
+        return init_main(argv[1:])
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not (args.target or args.check_clean or args.verify):
+        parser.error("nothing to do: give --target, --check-clean or --verify (or run `hydrate.py init`)")
+    if args.apply and args.target != "kubernetes":
+        parser.error("--apply needs --target kubernetes")
+    if args.verify_url and not args.verify:
+        parser.error("--verify-url needs --verify")
+    config_path = EXAMPLE_CONFIG if args.example else args.config
+    try:
+        status = 0
+        if args.target or args.verify:
+            targets = list(TARGETS) if args.target == "all" else [args.target] if args.target else []
+            # --target all needs every section (None), a single target only its own.
+            cfg = load_config(config_path or LOCAL_CONFIG, None if args.target == "all" else targets)
+            if args.target:
+                written = hydrate(cfg, targets, args.profile)
+                if args.apply:
+                    apply_kubernetes(cfg, written[0])
+            if args.verify:
+                if args.target == "kubernetes" and not args.verify_url:
+                    verify_rollout(cfg)
+                verify_nip11(cfg, args.verify_url)
+                # A --verify-url is the relay itself (a port-forward, say), where no console is.
+                if "kubernetes" in cfg and cfg["kubernetes"]["web_console"] and not args.verify_url:
+                    verify_console(cfg)
+        if args.check_clean:
+            status = check_clean(config_path, args.forbid)
+        return status
+    except VerifyError as exc:                  # the relay answered, and not as configured
+        print(f"hydrate.py: verify FAILED: {exc}", file=sys.stderr)
+        return 1
+    except HydrateError as exc:                 # configuration, usage or tooling
+        print(f"hydrate.py: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

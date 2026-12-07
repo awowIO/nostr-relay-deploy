@@ -1,0 +1,55 @@
+[project]
+name = "nostr-relay-deploy"
+version = "0.1.0"
+description = "Deployment templates and hydration tool for a private, invite-gated Nostr + Blossom relay (Kubernetes, Docker Compose), with its Web Console and a signup gateway."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[dependency-groups]
+# The signup gateway's direct dependencies, at the versions its image installs (gateway/requirements.txt).
+gateway = [
+    "fastapi==0.165.1",
+    "uvicorn==0.55.0",
+    "httpx==0.29.0",
+    "pyjwt[crypto]==2.15.1",
+    "cryptography==51.0.0",
+    "coincurve==21.0.0",
+]
+dev = ["pytest>=8", "ruff>=0.11", { include-group = "gateway" }]
+
+[tool.uv]
+# Every package of the gateway's image at the version it installs (gateway/requirements.txt), so
+# the suite runs the gateway on what is deployed.
+constraint-dependencies = [
+    "annotated-doc==0.0.7",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "certifi==2026.11.20",
+    "cffi==2.1.1 ; platform_python_implementation != 'PyPy'",
+    "click==8.5.1",
+    "coincurve==21.0.0",
+    "cryptography==51.0.0",
+    "fastapi==0.165.1",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.29.0",
+    "idna==3.20",
+    "opentelemetry-api==1.45.3",
+    "pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'",
+    "pydantic==2.14.4",
+    "pydantic-core==2.50.5",
+    "pyjwt==2.15.1",
+    "starlette==1.10.0",
+    "typing-extensions==4.16.0",
+    "typing-inspection==0.4.5",
+    "uvicorn==0.55.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "gateway/tests"]
+
+[tool.ruff]
+line-length = 108
+target-version = "py312"

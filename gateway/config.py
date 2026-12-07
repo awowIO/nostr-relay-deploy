@@ -1,0 +1,373 @@
+"""The gateway's configuration: environment variables only, checked once at startup.
+
+Required: PUBLIC_ORIGIN, RELAY_PUBLIC_URL, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET,
+SESSION_SECRET, KEY_ENCRYPTION_KEY, GATEWAY_NSEC. Optional: RELAY_INTERNAL_URL,
+OIDC_AUTH_ORIGIN, DATA_DIR, HOMES_DIR, MAX_DAILY_SIGNUPS, MAX_ROOMS_PER_USER,
+MAX_INVITES_PER_USER_DAY, MAX_ROOM_STREAMS_PER_USER, MAX_MCP_SESSIONS_PER_USER, CAMPAIGN,
+RELAY_TIMEOUT_SECONDS, OIDC_STATE_TTL_SECONDS, MCP_SSE_KEEPALIVE_SECONDS,
+ROOM_STREAM_POLL_SECONDS, ROOM_STREAM_KEEPALIVE_SECONDS, ALLOWED_EMAIL_DOMAINS, ALLOWED_EMAILS,
+TRUSTED_ROOM_AUTHORITIES, CROSSWIRE_META_KEYS (nostr-mailbox's own: which `meta` keys hosted
+posts carry; never machine).
+gateway/README.md says what each one does. A value that is missing or malformed stops the
+process with a message naming it; nothing is guessed. ALLOWED_EMAIL_DOMAINS and ALLOWED_EMAILS
+make the gateway private (gateway/admission.py). Either one set but empty also stops the process:
+an allowlist that renders blank must not leave a private relay open to everyone."""
+from __future__ import annotations
+
+import ipaddress
+import math
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from nostr_mailbox import bech32, cli, identity, origin, spool
+from nostr_mailbox.errors import NostrError
+from nostr_mailbox.event import DEFAULT_WAIT_S
+from nostr_mailbox.profile import ProfileError, slug
+
+from .admission import DOMAINS_ENV, EMAILS_ENV, PUBLIC, Admission, parse_addresses, parse_domains
+
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+# RFC 2104 §3: an HMAC key shorter than the hash's output (32 bytes for SHA-256) weakens it.
+SESSION_SECRET_MIN_BYTES = 32
+# Hydra's own default `ttl.login_consent_request` (30m): an authorization flow older than
+# that cannot complete at the provider anyway, so its `state` is kept no longer.
+DEFAULT_STATE_TTL_S = 30 * 60
+# The console's room stream (GET /api/rooms/<slug>/stream). A post made through this gateway
+# wakes the stream at once, and so does a post from anywhere else (a CLI seat, another relay
+# client): the room's watch (gateway/room_watch.py) holds one REQ open on the relay for it. Only
+# while that socket is down does a stream re-read the room on a timer, one relay read per
+# interval per (account, room) streamed. The default is nostr-mailbox's own longest redial
+# wait (spool.RECONNECT_MAX_SECONDS, 30 s): a stream without its watch reads the room no more
+# often than the watch tries to come back at its slowest.
+# A stream that has sent nothing for the keepalive interval checks its session and sends an SSE
+# comment, so a reverse proxy that closes idle connections keeps it open; 15 s is the
+# dashboard's choice, well under the common proxy idle timeouts (nginx's proxy_read_timeout,
+# 60 s by default). The room's watch pings its relay socket at the same interval.
+DEFAULT_ROOM_STREAM_POLL_S = spool.RECONNECT_MAX_SECONDS
+DEFAULT_ROOM_STREAM_KEEPALIVE_S = 15.0
+# The `meta` keys a hosted post carries: every one nostr-mailbox sends but `machine`. A hosted
+# client is elsewhere, so nostr-mailbox's fallback for it, this process's host name, would name
+# the gateway's pod (socket.gethostname()) on every post of every account. The app sets
+# CROSSWIRE_META_KEYS to these while it serves.
+HOSTED_META_KEYS = tuple(key for key in origin.META_KEYS if key != "machine")
+# Process-wide nostr-mailbox settings. Each user's call names its own home and persona; a
+# declaration, persona, seat, home or session id set for the whole process would act for
+# every user at once. So would a harness (CROSSWIRE_HARNESS labels every client of every
+# account as one) or a harness's own session variable (CLAUDE_CODE_SESSION_ID and its kin,
+# origin.HARNESS_SESSION_ENVS): nostr-mailbox prefers it to each connection's own session,
+# so every account's browser and MCP sessions would be one session, and none would read
+# what another posts as a peer's.
+FORBIDDEN_ENV = (cli.TRUST_ENV, cli.IDENTITY_ENV, cli.SEAT_ENV, identity.HOME_ENV, origin.SESSION_ENV,
+                 origin.HARNESS_ENV, *origin.HARNESS_SESSION_ENVS)
+
+
+class ConfigError(Exception):
+    """The environment does not describe a usable gateway; the message says which variable."""
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _origin(name: str, value: str) -> str:
+    """`scheme://host[:port]`, https unless the host is loopback (local development)."""
+    parts = urlsplit(value)
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        raise ConfigError(f"{name} must be an http(s) origin such as https://relay.example.com, got {value!r}")
+    if parts.path not in ("", "/") or parts.query or parts.fragment or parts.username or parts.password:
+        raise ConfigError(f"{name} must be an origin alone (scheme, host and port), got {value!r}")
+    if parts.scheme == "http" and not _loopback(parts.hostname):
+        raise ConfigError(f"{name} must be https:// beyond loopback, got {value!r}")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _relay_url(name: str, value: str, *, public: bool) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in ("wss", "ws") or not parts.hostname or parts.query or parts.fragment:
+        raise ConfigError(f"{name} must be a ws:// or wss:// URL, got {value!r}")
+    if public and parts.scheme == "ws" and not _loopback(parts.hostname):
+        raise ConfigError(f"{name} is the address members dial and the NIP-42 relay URL: it must be "
+                          f"wss:// beyond loopback, got {value!r}")
+    return value
+
+
+def _count(env: Mapping[str, str], name: str, default: int | None) -> int | None:
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    if not raw.strip().isdigit():
+        raise ConfigError(f"{name} must be a whole number of 0 or more, got {raw!r}")
+    return int(raw)
+
+
+def _positive_count(env: Mapping[str, str], name: str, default: int | None) -> int | None:
+    """A cap that must admit at least one: 0 would refuse every stream or session outright."""
+    value = _count(env, name, default)
+    if value is not None and value < 1:
+        raise ConfigError(f"{name} must be 1 or more, got {env.get(name)!r}")
+    return value
+
+
+def _homes_dir(env: Mapping[str, str], data_dir: Path) -> Path:
+    """HOMES_DIR, or DATA_DIR/homes. Set it to keep the materialized homes (each account's key
+    and room keyrings in nostr-mailbox's own files) off the persistent volume, e.g. on a
+    memory-backed tmpfs: the database keeps everything sealed, and a home that is gone is
+    written again from it."""
+    raw = env.get("HOMES_DIR", "").strip()
+    if not raw:
+        return data_dir / "homes"
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ConfigError(f"HOMES_DIR must be an absolute path, got {raw!r}")
+    return path
+
+
+def _seconds(env: Mapping[str, str], name: str, default: float | None) -> float | None:
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number of seconds, got {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{name} must be a finite number of seconds greater than zero, got {raw!r}")
+    return value
+
+
+def _admission(env: Mapping[str, str]) -> Admission:
+    """ALLOWED_EMAIL_DOMAINS and ALLOWED_EMAILS. A variable that is absent leaves that list
+    empty. A variable that is present must list something."""
+    lists = {}
+    for name, parse in ((DOMAINS_ENV, parse_domains), (EMAILS_ENV, parse_addresses)):
+        raw = env.get(name)
+        try:
+            lists[name] = parse(raw) if raw is not None else frozenset()
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+    return Admission(domains=lists[DOMAINS_ENV], addresses=lists[EMAILS_ENV])
+
+
+def _meta_keys(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The `meta` keys hosted posts carry: CROSSWIRE_META_KEYS when the operator narrows them,
+    else every one, and never `machine` (HOSTED_META_KEYS)."""
+    try:
+        named = origin.sent_keys(env) if (env.get(origin.META_KEYS_ENV) or "").strip() else HOSTED_META_KEYS
+    except NostrError as exc:
+        raise ConfigError(str(exc)) from exc
+    if "machine" in named:
+        raise ConfigError(f"{origin.META_KEYS_ENV} names machine: a hosted post's machine would be this "
+                          "gateway's own host name (its pod's), the same on every account's posts. Leave "
+                          f"machine out, or unset {origin.META_KEYS_ENV}")
+    return tuple(named)
+
+
+def _secret_key(name: str, raw: str) -> bytes:
+    text = raw.strip()
+    try:
+        secret = bech32.decode(bech32.NSEC, text) if text.startswith("nsec1") else (
+            bytes.fromhex(text) if _HEX64.fullmatch(text) else None)
+    except bech32.Bech32Error as exc:
+        raise ConfigError(f"{name} is not a usable nsec: {exc}") from exc
+    if secret is None or len(secret) != 32:
+        raise ConfigError(f"{name} must be an nsec1… key or 64 hex characters")
+    return secret
+
+
+def _pubkey_list(env: Mapping[str, str], name: str) -> frozenset[str]:
+    """Optional comma/whitespace-separated npub1… or 64-hex public keys. Absent: empty. Present
+    but blank or malformed: ConfigError (fail closed at startup)."""
+    raw = env.get(name)
+    if raw is None:
+        return frozenset()
+    if not raw.isascii():
+        raise ConfigError(f"{name} is not ASCII")
+    items = [item for item in re.split(r"[\s,]+", raw) if item]
+    if not items:
+        raise ConfigError(f"{name} is set but lists nothing. Unset it, or list npub1… / 64-hex keys")
+    keys: set[str] = set()
+    for item in items:
+        try:
+            pub = bech32.decode(bech32.NPUB, item) if item.startswith("npub1") else (
+                bytes.fromhex(item) if _HEX64.fullmatch(item) else None)
+        except bech32.Bech32Error as exc:
+            raise ConfigError(f"{name}: {item!r} is not a usable npub: {exc}") from exc
+        if pub is None or len(pub) != 32:
+            raise ConfigError(f"{name}: {item!r} must be an npub1… key or 64 hex characters")
+        keys.add(pub.hex())
+    return frozenset(keys)
+
+
+@dataclass(frozen=True)
+class Settings:
+    public_origin: str
+    relay_public_url: str
+    relay_internal_url: str | None
+    oidc_issuer: str
+    oidc_auth_origin: str
+    oidc_client_id: str
+    oidc_client_secret: str
+    session_secret: bytes
+    key_encryption_key: bytes
+    gateway_secret: bytes
+    data_dir: Path
+    max_daily_signups: int
+    max_rooms_per_user: int
+    max_invites_per_user_day: int
+    campaign: str
+    relay_timeout_s: float
+    oauth_state_ttl_s: float
+    mcp_sse_keepalive_s: float | None
+    room_stream_poll_s: float = DEFAULT_ROOM_STREAM_POLL_S
+    room_stream_keepalive_s: float = DEFAULT_ROOM_STREAM_KEEPALIVE_S
+    admission: Admission = PUBLIC
+    # Where the accounts' nostr-mailbox homes are written: DATA_DIR/homes unless HOMES_DIR says.
+    homes_dir_override: Path | None = None
+    # Live room streams (GET /api/rooms/<slug>/stream) one account may hold at once. None: as
+    # many as the rooms it may keep (MAX_ROOMS_PER_USER, at least 1), so it can watch every room
+    # it keeps at the same time. A stream past the cap ends the account's oldest one.
+    max_room_streams_per_user: int | None = None
+    # Open MCP sessions (and GET /mcp streams) one account may hold at once. None: the size of
+    # the gateway's MCP thread pool, the most MCP calls it can run at the same moment. A session
+    # past the cap closes the account's least recently used one.
+    max_mcp_sessions_per_user: int | None = None
+    # External room keepers whose signed grants a private gateway accepts for rooms not created
+    # on this gateway (TRUSTED_ROOM_AUTHORITIES). Empty by default (fail closed).
+    trusted_room_authorities: frozenset[str] = frozenset()
+    # The `meta` keys hosted posts carry (CROSSWIRE_META_KEYS while the app serves): never machine.
+    meta_keys: tuple[str, ...] = HOSTED_META_KEYS
+
+    def __repr__(self) -> str:                  # never the secrets
+        return f"Settings(public_origin={self.public_origin!r}, relay={self.relay_public_url!r})"
+
+    # ------------------------------------------------------------------ derived
+    @property
+    def mcp_url(self) -> str:
+        return f"{self.public_origin}/mcp"
+
+    @property
+    def resource_metadata_url(self) -> str:
+        return f"{self.public_origin}/.well-known/oauth-protected-resource/mcp"
+
+    @property
+    def redirect_uri(self) -> str:
+        return f"{self.public_origin}/auth/callback"
+
+    @property
+    def audiences(self) -> list[str]:
+        """What an access token for this gateway may name in `aud`. A private gateway takes
+        exactly the resource it advertises (RFC 9728 metadata, the browser's own request):
+        PUBLIC_ORIGIN/mcp. A public gateway also takes the bare origin, as it always did."""
+        if self.admission.restricted:
+            return [self.mcp_url]
+        return [self.public_origin, self.mcp_url]
+
+    @property
+    def homes_dir(self) -> Path:
+        return self.homes_dir_override or self.data_dir / "homes"
+
+    @property
+    def room_streams_per_user(self) -> int:
+        return self.max_room_streams_per_user or max(1, self.max_rooms_per_user)
+
+    @property
+    def secure_cookies(self) -> bool:
+        return self.public_origin.startswith("https://")
+
+    @property
+    def oidc_base(self) -> str:
+        """The issuer as a URL to append paths to. `oidc_issuer` itself is kept exactly as
+        configured: it is compared byte for byte with a token's `iss`."""
+        return self.oidc_issuer.rstrip("/")
+
+    @property
+    def dial_url(self) -> str:
+        """Where the gateway's own relay sockets connect: inside the cluster when it can."""
+        return self.relay_internal_url or self.relay_public_url
+
+    @property
+    def dial_declaration(self) -> dict:
+        """The transport keys of a hosted home's declarations (nostr.toml, topics/*.toml):
+        dial the internal Service, prove NIP-42 to the relay's public URL."""
+        if self.relay_internal_url is None:
+            return {"relay": self.relay_public_url}
+        return {"relay": self.relay_internal_url, "relay_auth_url": self.relay_public_url,
+                "allow_cleartext": True}
+
+    # ------------------------------------------------------------------ loading
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
+        set_here = [name for name in FORBIDDEN_ENV if env.get(name)]
+        if set_here:
+            raise ConfigError(f"unset {', '.join(set_here)}: each hosted user's call names its own "
+                              "nostr-mailbox home, persona and session, and a process-wide value would "
+                              "act for every user")
+
+        def required(name: str) -> str:
+            value = env.get(name, "").strip()
+            if not value:
+                raise ConfigError(f"{name} is required")
+            return value
+
+        public_origin = _origin("PUBLIC_ORIGIN", required("PUBLIC_ORIGIN"))
+        relay_public = _relay_url("RELAY_PUBLIC_URL", required("RELAY_PUBLIC_URL"), public=True)
+        internal_raw = env.get("RELAY_INTERNAL_URL", "").strip()
+        relay_internal = _relay_url("RELAY_INTERNAL_URL", internal_raw, public=False) if internal_raw else None
+        issuer = required("OIDC_ISSUER")
+        _origin("OIDC_ISSUER", f"{urlsplit(issuer).scheme}://{urlsplit(issuer).netloc}")
+        if urlsplit(issuer).query or urlsplit(issuer).fragment:
+            raise ConfigError(f"OIDC_ISSUER must be the provider's issuer URL, got {issuer!r}")
+        auth_raw = env.get("OIDC_AUTH_ORIGIN", "").strip()
+        auth_origin = _origin("OIDC_AUTH_ORIGIN", auth_raw) if auth_raw else issuer.rstrip("/")
+        session_secret = required("SESSION_SECRET").encode("utf-8")
+        if len(session_secret) < SESSION_SECRET_MIN_BYTES:
+            raise ConfigError(f"SESSION_SECRET must be at least {SESSION_SECRET_MIN_BYTES} bytes "
+                              f"(it is {len(session_secret)}): an HMAC-SHA256 key shorter than the hash "
+                              "weakens it (RFC 2104 §3)")
+        kek = required("KEY_ENCRYPTION_KEY")
+        if not _HEX64.fullmatch(kek):
+            raise ConfigError("KEY_ENCRYPTION_KEY must be 64 hex characters (a 256-bit AES-GCM key)")
+        campaign = env.get("CAMPAIGN", "").strip() or cli.DEFAULT_PUBLIC_CAMPAIGN
+        try:
+            slug(campaign, "CAMPAIGN")
+        except ProfileError as exc:
+            raise ConfigError(str(exc)) from exc
+        data_dir = Path(env.get("DATA_DIR", "").strip() or "/data")
+        homes_dir = _homes_dir(env, data_dir)
+        return cls(
+            meta_keys=_meta_keys(env),
+            public_origin=public_origin,
+            relay_public_url=relay_public,
+            relay_internal_url=relay_internal,
+            oidc_issuer=issuer,
+            oidc_auth_origin=auth_origin,
+            oidc_client_id=required("OIDC_CLIENT_ID"),
+            oidc_client_secret=required("OIDC_CLIENT_SECRET"),
+            session_secret=session_secret,
+            key_encryption_key=bytes.fromhex(kek),
+            gateway_secret=_secret_key("GATEWAY_NSEC", required("GATEWAY_NSEC")),
+            data_dir=data_dir,
+            homes_dir_override=homes_dir if homes_dir != data_dir / "homes" else None,
+            max_daily_signups=_count(env, "MAX_DAILY_SIGNUPS", 200),
+            max_rooms_per_user=_count(env, "MAX_ROOMS_PER_USER", 5),
+            max_invites_per_user_day=_count(env, "MAX_INVITES_PER_USER_DAY", 20),
+            campaign=campaign,
+            relay_timeout_s=_seconds(env, "RELAY_TIMEOUT_SECONDS", DEFAULT_WAIT_S),
+            oauth_state_ttl_s=_seconds(env, "OIDC_STATE_TTL_SECONDS", DEFAULT_STATE_TTL_S),
+            mcp_sse_keepalive_s=_seconds(env, "MCP_SSE_KEEPALIVE_SECONDS", None),
+            room_stream_poll_s=_seconds(env, "ROOM_STREAM_POLL_SECONDS", DEFAULT_ROOM_STREAM_POLL_S),
+            room_stream_keepalive_s=_seconds(env, "ROOM_STREAM_KEEPALIVE_SECONDS", DEFAULT_ROOM_STREAM_KEEPALIVE_S),
+            admission=_admission(env),
+            max_room_streams_per_user=_positive_count(env, "MAX_ROOM_STREAMS_PER_USER", None),
+            max_mcp_sessions_per_user=_positive_count(env, "MAX_MCP_SESSIONS_PER_USER", None),
+            trusted_room_authorities=_pubkey_list(env, "TRUSTED_ROOM_AUTHORITIES"),
+        )

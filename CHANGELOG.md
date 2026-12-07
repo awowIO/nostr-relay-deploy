@@ -1,0 +1,24 @@
+# Changelog
+
+## 0.1.0
+
+- `hydrate.py` validates one TOML file per relay and renders Kubernetes (ncli StatefulSet behind
+  Traefik, or at a private address only) and Docker Compose (ncli and Caddy with TLS).
+- Named profiles render several relays from one checkout; `hydrate.py init` writes a starting
+  `relay.local.toml` for one target.
+- `--check-clean` holds operator values and recognizable secrets out of working files, the index,
+  reachable history and path names.
+- `relay.yaml` makes the relay invite-only: members mint single-use invites, run private NIP-29
+  groups, exchange recipient-only envelopes and store members-only Blossom blobs.
+- Caddy and Traefik share one edge filter for NIP-11, the WebSocket, Blossom and the console.
+- The Web Console (`kubernetes.web_console = true`) serves `/` and `/join/`: redeem an invite,
+  sign in with an `nsec` or NIP-07, mint room invites and read sealed mail in the tab.
+- Its Org viewer reads every topic a member key belongs to; its hosted workspace shows rooms, a
+  live conversation and an owner's Manage drawer where the signup gateway answers.
+- From-now history starts when an invite is created. Write-only invites require a CLI bearer link. The read-only role is advisory.
+- `[console]` sets the title, the landing tab, an optional request-access link and one optional
+  extra script, whose origins alone the SHA-256 Content-Security-Policy admits.
+- `gateway/` signs people in with an OpenID Connect provider and gives each a relay key, a private
+  room and a Hosted MCP endpoint, beside a Kubernetes relay.
+- Tests run nostr-mailbox's CLI and the console against the pinned ncli relay and nostr-mailbox's
+  LoopbackRelay, and the gateway against LoopbackRelay.

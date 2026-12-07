@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+httpx
+pyjwt[crypto]
+cryptography
+coincurve

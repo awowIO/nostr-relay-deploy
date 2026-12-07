@@ -1,0 +1,19 @@
+# The relay's address inside the cluster: {{ statefulset_name }}.{{ namespace }}.svc, port 5500.
+# Who may connect is the NetworkPolicy's decision (networkpolicy.yaml): Traefik, when the
+# relay has an IngressRoute, and the networks in `kubernetes.direct_sources`.
+#
+# With `kubernetes.external_ips`, kube-proxy also answers at each of those addresses on
+# port 5500, as plain ws:// and http:// (TLS is Traefik's, and Traefik is not in this
+# path). Each address must already reach a node: Kubernetes neither assigns nor routes it,
+# and no public address belongs here. externalTrafficPolicy Local: only the node running
+# the relay answers, so pin the relay to the node that holds the address
+# (`relay_node_selector`), and the relay's NetworkPolicy sees each client's own source
+# address instead of the node's, so `direct_sources` decides who connects. Kubernetes 1.36
+# deprecates externalIPs and warns on every apply; kube-proxy still implements them.
+apiVersion: v1
+kind: Service
+metadata: { name: {{ statefulset_name }}, namespace: {{ namespace }} }
+spec:
+  selector: { app: {{ app_label }} }
+  ports: [{ name: ws, port: 5500, targetPort: ws }]
+  {{ external_ips_block }}

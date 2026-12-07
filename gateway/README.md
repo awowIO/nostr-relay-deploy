@@ -1,0 +1,320 @@
+# Signup and Hosted MCP gateway
+
+A small service that runs beside the relay and lets a person join it without an invite. They
+sign in with your OpenID Connect provider (Ory Hydra, or any OIDC server with JWT access tokens),
+and the gateway:
+
+1. gives the account a relay key of its own, and enrolls that key with a single-use NIP-43
+   invite that the gateway's own member key mints;
+2. opens the account's first private room (`main`): a NIP-29 group the account's key created and
+   keeps, with an epoch-1 key and a self-addressed backup, made by nostr-mailbox's own
+   `topic create`, so `crosswire` opens it like any other room;
+3. serves nostr-mailbox's MCP tools for that account at `/mcp` (Streamable HTTP) and
+   `/tools/<tool>` (OpenAPI 3.1), for ChatGPT, Claude.ai and other remote MCP clients that sign in
+   with the same provider;
+4. mints single-use `crosswire join '<link>'` invites into the account's rooms, charged to the
+   account's own key and its daily quota, and lets a room's keeper admit, re-role and remove
+   members, cancel invites and decline join requests;
+5. serves each room's messages to the console, live, and posts into the room from the browser
+   as the account's own key with harness `web-console`, so the account's MCP and CLI agents read
+   the browser as a peer.
+
+The relay's console (`templates/console/`) asks `GET /api/me`. Where the gateway answers, it
+shows the signed-in account's rooms and a composer; where nothing answers, it shows the plain
+relay console.
+
+Nothing in this directory names an operator. Every domain, client and secret comes from the
+environment.
+
+## Configuration
+
+| Variable | Required | What it is |
+|---|---|---|
+| `PUBLIC_ORIGIN` | yes | The relay's public HTTPS origin, e.g. `https://relay.example.com`. The console, `/auth/*`, `/api/*` and `/mcp` are served here. Access tokens must name it, or it plus `/mcp`, in `aud`. A private gateway takes `<PUBLIC_ORIGIN>/mcp` alone. |
+| `RELAY_PUBLIC_URL` | yes | The relay's public WebSocket URL, e.g. `wss://relay.example.com`. Invite links name it, and so does every NIP-42 proof. |
+| `RELAY_INTERNAL_URL` | no | Where the gateway dials the relay inside the cluster, e.g. `ws://nostr-relay:5500`. If set, hosted homes dial it, with `allow_cleartext` and `relay_auth_url = RELAY_PUBLIC_URL`. Every token that leaves the gateway declares `RELAY_PUBLIC_URL` alone. |
+| `OIDC_ISSUER` | yes | The provider's issuer, compared byte for byte with `iss`. The gateway fetches the JWKS from `<issuer>/.well-known/jwks.json` and exchanges codes at `<issuer>/oauth2/token`. |
+| `OIDC_AUTH_ORIGIN` | no | The origin browsers are sent to (`<origin>/oauth2/auth`), when another host fronts the issuer. Defaults to the issuer. |
+| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | yes | The gateway's own confidential client (`client_secret_basic`). Its redirect URI is `<PUBLIC_ORIGIN>/auth/callback`. Its allowed audiences must include `<PUBLIC_ORIGIN>/mcp`, the one audience a browser sign-in asks for. |
+| `SESSION_SECRET` | yes | HMAC-SHA256 key for the browser cookies. At least 32 bytes (RFC 2104 §3). |
+| `KEY_ENCRYPTION_KEY` | yes | 64 hex characters: the AES-256-GCM key that seals account keys, campaign keys and room keyrings in the database. |
+| `GATEWAY_NSEC` | yes | An `nsec1…` (or 64-hex) key that is an enrolled relay member. It is used only to mint one invite per new account. The relay limits how fast one key can mint (`events_per_minute`), and that limit also caps signups per minute. |
+| `DATA_DIR` | no | Default `/data`. Holds `gateway.db` (SQLite, WAL), the per-account lock files and, unless `HOMES_DIR` is set, `homes/<digest>/`, one nostr-mailbox home per account. |
+| `HOMES_DIR` | no | An absolute path for the account homes instead of `DATA_DIR/homes`. Point it at a memory-backed tmpfs (a Kubernetes `emptyDir` with `medium: Memory`) so the homes' key files never reach the persistent volume or its backups. See [Storage and keys](#storage-and-keys). |
+| `MAX_DAILY_SIGNUPS` | no | New accounts per UTC day, default 200. When it is reached, a new account gets 429 and existing accounts still sign in. |
+| `MAX_ROOMS_PER_USER` | no | Rooms an account keeps, default 5. The first room counts. |
+| `MAX_INVITES_PER_USER_DAY` | no | CLI invites an account mints per UTC day, default 20. |
+| `MAX_ROOM_STREAMS_PER_USER` | no | Live room streams one account may hold open at once. Default: `MAX_ROOMS_PER_USER`, at least 1, so an account can watch every room it may keep at the same time. One more ends the account's oldest stream. |
+| `MAX_MCP_SESSIONS_PER_USER` | no | MCP sessions one account may hold open at once, and as many `GET /mcp` streams. Default: the size of the gateway's MCP thread pool (anyio's default limiter, 40 threads), the most MCP calls it can run at once. One more closes the account's least recently used session or oldest stream. The startup log states both caps. |
+| `CAMPAIGN` | no | The campaign each hosted home declares. Default `crosswire`, the same default as `crosswire setup`. |
+| `RELAY_TIMEOUT_SECONDS` | no | How long to wait for one relay answer. Defaults to nostr-mailbox's own wait. |
+| `OIDC_STATE_TTL_SECONDS` | no | How long a sign-in may take. Default 1800, Hydra's default `ttl.login_consent_request`. |
+| `MCP_SSE_KEEPALIVE_SECONDS` | no | If set, `GET /mcp` streams send a comment at this interval, for proxies that close idle streams. If unset, the stream sends nothing unasked, as nostr-mailbox's own server does. |
+| `ROOM_STREAM_POLL_SECONDS` | no | How often a room stream reads the room while the room's watch is down. The watch is one socket per streamed room that holds a REQ open on the relay, so a post from anywhere wakes the stream at once and a quiet room is not read at all. Default 30 seconds: nostr-mailbox's longest redial wait (`spool.RECONNECT_MAX_SECONDS`). On a private gateway, an open `GET /mcp` stream checks its admission at this interval too. |
+| `ROOM_STREAM_KEEPALIVE_SECONDS` | no | A room stream that has sent nothing for this long checks its session and sends a comment, so proxies that close idle connections keep it open. The room's watch pings its relay socket at the same interval. Default 15. |
+| `CROSSWIRE_META_KEYS` | no | nostr-mailbox's own: the only `meta` keys a post carries. The gateway sets it while it serves, to every key but `machine`, because nostr-mailbox would otherwise stamp each hosted post with the gateway's host name. Set it to narrow the keys further. A value that names `machine` stops the process. |
+| `ALLOWED_EMAIL_DOMAINS` | no | Makes the relay private (see [Private relays](#private-relays)). Domains, separated by commas or spaces, e.g. `example.com, example.org`. A person is admitted when the provider vouches for an address at one of them exactly. A subdomain is admitted only if it is listed too. Set but empty, the gateway does not start. |
+| `ALLOWED_EMAILS` | no | Makes the relay private. Whole addresses, e.g. `guest@example.org`, admitted on the same terms. Set either variable, or both. Set but empty, the gateway does not start. |
+| `TRUSTED_ROOM_AUTHORITIES` | no | Private gateways only: keeper keys (`npub1…` or 64 hex, separated by commas or spaces) whose signed grants are redeemed for rooms no account of this gateway created. Unset, a private gateway takes no such grant. Set but empty or malformed, the gateway does not start. |
+
+A value that is missing or malformed stops the process with a message naming it.
+
+The gateway refuses to start if `NOSTR_MAILBOX_TRUST`, `NOSTR_MAILBOX_IDENTITY`,
+`NOSTR_MAILBOX_SEAT`, `NOSTR_MAILBOX_HOME`, `CROSSWIRE_SESSION_ID`, `CROSSWIRE_HARNESS`, or a
+harness's own session variable (`CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`,
+`CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`) is set. Each one would apply to every account
+at once. A session variable would make every account's browser and MCP sessions one session, so
+none of them would read the others' posts as a peer's.
+
+### The provider
+
+- Register one confidential client for the gateway, with redirect URI
+  `<PUBLIC_ORIGIN>/auth/callback`, scopes `openid email profile`, and audience
+  `<PUBLIC_ORIGIN>/mcp`. A browser sign-in asks for that one audience alone, as `audience` and
+  as RFC 8707 `resource`: a provider that grants one audience per authorization refuses a
+  request that names two (`invalid_target`) at its consent step, and the person never comes
+  back.
+- Access tokens for `/mcp` and `/tools/*` must name `<PUBLIC_ORIGIN>`, `<PUBLIC_ORIGIN>/mcp`
+  or both in `aud`, and nothing else. A private gateway takes exactly `<PUBLIC_ORIGIN>/mcp`, the
+  resource its metadata advertises, and needs `iat`. A client that holds an origin-only grant
+  stops working when the gateway is made private.
+- Token times are checked with one second of leeway, the resolution of a JWT NumericDate. A
+  provider clock more than a second ahead is refused.
+- MCP clients register themselves through Dynamic Client Registration. They find the provider
+  through `/.well-known/oauth-protected-resource/mcp`, which the `WWW-Authenticate` header of
+  every 401 from `/mcp` points to. They need JWT access tokens whose `aud` names the gateway.
+- The browser session lasts as long as the ID token: `cw_session` expires at the ID token's
+  `exp`. After that, Sign in goes through the provider again, and with a live provider session
+  it comes straight back.
+
+### Room invites on a public gateway
+
+A public gateway (neither `ALLOWED_EMAIL_DOMAINS` nor `ALLOWED_EMAILS` set) redeems unsigned room
+invites, because an ordinary `crosswire` home mints unsigned ones, and so do its own homes. It
+also redeems keeper-signed grants, as a private gateway does.
+
+- **A room an account of this gateway created.** The gateway knows the room's keeper, so the
+  invite must name that account as its inviter, signed or not. An unsigned invite's declaration
+  becomes the joined room's, so it must name no other key as an operator, lead, reviewer or
+  invite authority. Anything else is refused with 400 `not_room_authority`, and nothing is
+  spent.
+- **A room made elsewhere (a keeper outside this gateway).** Nothing authenticates an unsigned
+  invite's inviter (`owner`) or its operators: the gateway takes them as the token declares
+  them, as nostr-mailbox's own `crosswire join` does on a laptop, and the member's key sync
+  takes the room's later epoch keys from them. The token is a bearer secret, so whoever handed it
+  to the member decided who the room's authorities are. The relay still checks the token's relay
+  code and group code, so a token made up without real codes is refused.
+- **To require signed grants everywhere,** run the gateway private.
+
+### Private relays
+
+Set `ALLOWED_EMAIL_DOMAINS`, `ALLOWED_EMAILS` or both, and the gateway admits only the people they
+list. With neither set, the gateway is public, and this section does not apply.
+
+- **Who is admitted.** A person whose token carries `email` and `email_verified: true` (the JSON
+  value true: `"true"` and `1` are refused), with the address listed in `ALLOWED_EMAILS` or its
+  domain listed in `ALLOWED_EMAIL_DOMAINS`. Domains match whole: `example.com` admits
+  `person@example.com`, not `person@sub.example.com`, `person@evil-example.com` or
+  `person@example.com.evil.test`. Case does not matter.
+- **What is refused.** A token with no email, an unverified email, or an address that cannot be
+  read strictly: anything beyond ASCII, more than one `@`, a quoted local part, an address
+  literal, a trailing dot. List an internationalized domain in its `xn--` form.
+- **Where it is checked.**
+  - At `/auth/callback`, before anything is provisioned. A refused person gets a 403 page that
+    says why. No key is made, no daily signup is used and no session is set. If the subject
+    already has an account, its recorded email is cleared, which ends the account's sessions
+    and refuses its bearers until a sign-in is admitted again.
+  - At every read of the session cookie: the session ID in SQLite and the address against the
+    current lists. Logout retires that browser's session. A refused login or a change of
+    admitted address retires every session of that subject. Room reads check again before
+    returning messages or sending a snapshot. An open stream checks again before every frame,
+    keepalives included, and ends with `signed_out` when its session loses access.
+  - At every bearer on `/mcp` and `/tools/*`. The access token must carry its own verified,
+    admitted email, equal to the account's recorded email, at the top level or under `ext`
+    (where Hydra puts the consent session's claims). `email` and `email_verified` are read from
+    the same place, and mirrored fields must agree. An account needs a completed private
+    browser sign-in before its bearer can use the relay. A refusal is a 403 `{error, message}`,
+    where `error` is `email_missing`, `email_unverified`, `email_malformed`, `not_admitted` or
+    `sign_in_required`.
+  - Against a revocation cutoff. When an account's admission is withdrawn, granted again or
+    moved to another address, the gateway records the time. A bearer whose `iat` is not past it
+    gets a 401 `invalid_token` challenge, so its client fetches a new token. `iat` is in whole
+    seconds and the provider's clock may run a second ahead, so a token counts as past the
+    cutoff from the first whole second after it plus one. An account with no admission record
+    gets its cutoff at its next admitted sign-in, so no bearer from before that sign-in is
+    taken. An MCP session belongs to the admission it was opened under: after a readmission its
+    id answers 404, and the client initializes again.
+- **Rooms take signed invites only.** A private gateway's homes declare nostr-mailbox's
+  `require_encryption`: a room's keys are taken only from the keys its declaration names, and a
+  room invite only as a grant its keeper signed (nostr-mailbox's corporate invites). The
+  console's and MCP's invites are grants signed by the minting account's own key, declaring the
+  public relay alone, so a laptop whose pinned declaration names the keeper takes them. A
+  member's home redeems a grant from the account of this gateway that created the room, or from
+  a key listed in `TRUSTED_ROOM_AUTHORITIES`, as nostr-mailbox decoded it (signature checked,
+  only the dial address changed), against a pin the gateway writes for that one join. The
+  joined room declares that keeper as its one operator and invite authority. The grant's
+  `expires_at` is checked again under the account's lock, right before redemption. Refusals are
+  400s, and nothing is reserved or spent: `invite_expired`, `signed_invite_required` for an
+  unsigned token, `not_room_authority` for a grant whose signer did not create the room here,
+  `unknown_room_authority` for a room no account here created and no trusted authority signed,
+  and `invalid_token` for a grant edited under its signature.
+- **What the provider must send.** `email` and `email_verified` in the ID token and, for MCP
+  clients, in the access token. With Hydra, the consent step sets both in the session's
+  `id_token` and `access_token` claims.
+- **What the gateway trusts.** The provider's `email_verified`. A provider that lets someone
+  register an address at a listed domain without proving they control it admits that person.
+  The issuer must establish ownership of the specific address, or receive equivalent assurance
+  from a trusted directory; in a multitenant federation, a directory ID alone gives none. These
+  lists govern gateway credentials. A redeemed CLI invite grants a separate relay membership,
+  with its own revocation.
+
+On private HTTPS gateways the browser cookies are `__Host-cw_oauth` and `__Host-cw_session`:
+`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`. The host prefix keeps sibling domains from
+setting either cookie.
+
+## Routes
+
+| Route | |
+|---|---|
+| `GET /healthz` | `{ok: true}` |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata for `<PUBLIC_ORIGIN>/mcp` |
+| `GET /auth/login` | 302 to the provider with PKCE S256, a single-use `state` bound to this browser by a cookie (`cw_oauth`: HttpOnly, SameSite=Lax, Secure on HTTPS, `Path=/auth`), a `nonce`, and one audience, `<PUBLIC_ORIGIN>/mcp` |
+| `GET /auth/callback` | Exchanges the code, checks the ID token (signature, `iss`, `aud`, `exp`, `nonce`), on a private relay checks the address, provisions the account, sets `cw_session` (HttpOnly, SameSite=Lax, Secure on HTTPS), and redirects to `/#relay`. A sign-in that cannot finish ends on a page that says why, with Try again and a link back to the console. The page runs no script and loads nothing. |
+| `POST /auth/logout` | Clears the session, then redirects to `/#relay`. |
+| `GET /auth/logout` | A page whose one button posts the sign-out; visiting it signs nobody out, so a cross-site link cannot end a session. It runs no script and loads nothing. It is the one answer sent with `Referrer-Policy: same-origin` (every other is `no-referrer`): under `no-referrer` a browser posts its form with `Origin: null`, which the same-origin check refuses. |
+| `GET /api/me` | The console's account panel: `{enabled, authenticated, relay_url, mcp_url}`, with `login_url` when signed out, and `logout_url`, `user`, `rooms` and `quotas` when signed in. Each room is `{slug, group_id, created_at, keeper, role, epoch, held_epochs}`: `keeper` says the account holds the room's keeper registry, `role` is `read-write`, `read-only` or `write-only`, `epoch` the newest epoch its ring holds (0 for none) and `held_epochs` all of them. |
+| `POST /api/rooms` `{slug}` | Creates a room. |
+| `POST /api/rooms/join` `{token}` | Joins a room from another keeper's invite: an `nm1_` token or a join link that carries one. The invite must be for this relay, with no blob server of its own, and for this gateway's `CAMPAIGN`; it must give the room's keys (`read-write` or `read-only`); its NIP-29 `group`, `keyring` and `topic` must be one topic id; and its grant must be well formed. Anything else is refused with 400 before anything is sent. A room whose group is `bus` is refused with 400 `reserved_room` (MCP's `channel=bus` is the account's own campaign bus). The room quota, and a room the account already keeps (409 `room_exists`), are checked before the invite is spent. The token reaches nostr-mailbox's `join` after `--`, so no text a person sends reaches a command line. An invite this gateway minted is held to its terms first: one its keeper cancelled is 410 `invite_cancelled`, and one minted for another email address is 403 `invite_email_mismatch` (the address is not said). When the room's keeper is an account of this gateway, the keeper's home admits the new member at once, in the invite's role and history (`topic approve`): the ncli relay keeps no record of a join that spent an invite's code, so nostr-mailbox's keeper would not learn of it by itself. If that admission fails, the join answers 502 `keeper_admission_failed`, the member keeps the room, and the keeper's next access read with `?sync=1` admits it. |
+| `GET /api/rooms/<slug>/messages?limit=` | The room's newest messages, decrypted, oldest first (default 50, 1 to 200): `{room, group_id, limit, total, messages, senders, rejected}`. Each message has `id`, `created_at`, `at_iso`, `pubkey`, `npub`, `mine`, `meta` (`harness`, `machine`, `session_id`), `kind`, `subject`, `body`, `urgency`, `action`, `to`, `reply_to` and `refs`. A post this gateway signed for a client elsewhere (the console, a hosted MCP or OpenAPI client) shows no `machine`. `senders` has one row per key and harness: `pubkey`, `npub`, `mine`, `harness`, `machines`, `sessions` (how many), `messages` and `message_count` (both how many messages it wrote in the room, not only on this page), `last_at` and `last_at_iso`. |
+| `GET /api/rooms/<slug>/stream?limit=` | The same feed as Server-Sent Events, under the same checks; every refusal is answered as JSON before the stream opens. `event: snapshot` carries the exact body of `GET /messages`, once at the start and again whenever it changes. A post through this gateway wakes the stream at once, and so does a post from anywhere else: the room's watch (`room_watch.py`) holds one NIP-42-authenticated REQ for the room open on the relay while any stream of the room is open. When its socket drops it is dialled again with backoff, and meanwhile the stream reads the room every `ROOM_STREAM_POLL_SECONDS`. A quiet stream sends `: keepalive` every `ROOM_STREAM_KEEPALIVE_SECONDS`. A failed read sends `event: error` (`{error, message}`) and ends the stream. Before each read and frame it checks its session: one that expired (or lost its admission) gets `event: error` `signed_out`, and the stream ends. One stream past `MAX_ROOM_STREAMS_PER_USER` ends the account's oldest with `event: error` `stream_replaced`. Headers: `Cache-Control: no-cache, no-store`, `X-Accel-Buffering: no`. Read it with `fetch()`: an `EventSource` cannot send the console's header, and is refused. |
+| `POST /api/rooms/<slug>/messages` `{body, to?, reply_to?, request_id?}` | Posts into the room as the account's key, harness `web-console`. `body` is at most 8 KiB of UTF-8 (413 over it), `to` names one recipient, `reply_to` is an id or its first 8+ hex digits, and `request_id` (32 hex) makes a retry post once. Answers 201 `{room, group_id, status, id, request_id, reply_to, to, harness, bytes_used_pct}`, or 200 for a duplicate. |
+| `POST /api/invites` `{room, role?, history?, target_email?}` | The room's keeper mints a single-use invite (403 `not_keeper` for a member): `{id, token, join_url, cli_command, relay_code, room, group_id, role, history, target_email, epochs_in_token, expires_in_s, expires_at, quotas}`. `role` is `read-write` (default), `read-only` or `write-only`. `history` is `from-now` (default: the room rotates first, and the token holds only the new epoch) or `all`; a `write-only` invite gives no key and takes no `history`. `target_email` makes this gateway redeem the invite only for the account recorded with that address. It does not bind the token: a CLI that holds it can still spend its code past this gateway, and the keeper then sees that key unconfirmed, hands it no later epoch, and can remove it. Send the link privately either way. Any other field is 400 `unknown_argument`, and nothing is minted. |
+| `GET /api/rooms/<slug>/access?sync=` | Who is in the room, read from the relay: `{room, group_id, keeper, role, epoch, held_epochs, members, invites, requests}`. Each member is `{pubkey, npub, role, keeper, self, confirmed, hosted, email, name}`: `keeper` marks the room's keeper, `self` this account, `hosted` an account of this gateway. Another account's `email` and `name` are said only on a private gateway; elsewhere they are null, and an account sees its own. The keeper also reads the keys the relay seats that it never admitted (`confirmed: false`, `role: null`), such as a CLI that redeemed an invite, the open `invites` (`{id, target_email, role, history, for, created_at, expires_at}`) and the waiting join `requests` (`{id, pubkey, npub, created_at, reason, hosted, email, name}`, `reason` being the requester's own words); a member reads both as empty lists. With `sync=1` the keeper's read first does the keeper's duty (nostr-mailbox's `topic sync`, and admitting members who redeemed its invites here); it reads the whole group and may write to the relay, so ask for it when a person opens the room's members, not on a timer. A `sync` value other than `0` or `1` is 400 `invalid_argument`. A key the relay no longer lets read the room gets 403 `not_a_member`. A plain read is answered from the account's last one for a few seconds; any change of a room through this gateway drops every kept list. |
+| `POST /api/rooms/<slug>/members/role` `{pubkey, role, history?}` | The keeper admits a join request or an unconfirmed key, or changes a member's role, with nostr-mailbox's `topic approve`. `pubkey` is hex or an npub. Unless `history` says otherwise, a new reader is handed the room from now on (it rotates first); a member who already reads every epoch keeps all. A member made `write-only` is rotated away from. A role the member already holds changes nothing (`changed: false`). 400 `own_role` for the keeper's own key, 404 `unknown_member` for a key that is neither a member nor waiting. Answers `{room, group_id, pubkey, npub, role, was, approved, changed, history, epoch, rotated_to?}`. |
+| `DELETE /api/rooms/<slug>/members/<pubkey>` | The keeper removes a member with `topic revoke`: the relay stops serving it the room, and the room rotates to an epoch it is never given (what it already held, it keeps). 400 `own_key` for the keeper itself, 404 for a key the room does not hold. Answers `{room, group_id, pubkey, npub, revoked, rotated_to, epoch}`. |
+| `POST /api/rooms/<slug>/requests/<id>/decline` `{}` | The keeper declines a waiting join request with a NIP-29 deletion of it (kind 9005), which `templates/shared/relay.yaml` lets a group's admins publish. Answers `{room, group_id, request_id, pubkey, npub, declined: true}`, and the request no longer waits. A relay that refuses the deletion is answered 422 `relay_refused` with the relay's words, and the request keeps waiting. 404 for an id that is no waiting request. |
+| `DELETE /api/rooms/<slug>/invites/<id>` | The keeper cancels an open invite: the console's record says cancelled and its redeem key leaves the keeper's ring, so this gateway refuses to redeem it (410) and nostr-mailbox's keeper vouches for no redemption of it. A cancelled token still holds the epoch keys it was minted with. 404 for an unknown id, 409 `invite_redeemed` for one already redeemed. Cancelling twice answers as the first time. |
+| `POST`, `GET`, `DELETE /mcp` | MCP over Streamable HTTP, JWT bearer only. A private relay answers 403 to a bearer it does not admit. A session lasts until `DELETE /mcp`, until the newest bearer that used it expires, or until its account opens one more than `MAX_MCP_SESSIONS_PER_USER` and it is the least recently used; then its id answers 404. A `GET /mcp` stream ends with the bearer that opened it, with its session, or when its account opens one stream more than the cap. |
+| `GET /openapi.json`, `POST /tools/<tool>` | The same tools as OpenAPI operations, under the same bearer checks. |
+
+A `POST` to `/api/*` or `/auth/logout`, a room's messages read (`GET` included) and a room's
+access read need either an `Origin` equal to `PUBLIC_ORIGIN`, or no `Origin` and an
+`X-Crosswire-Requested-With` header. A room route answers only for a room whose owner is the
+session's subject: a room of another account, a malformed name and no room at all get the same
+404. A route that changes who is in a room, or mints an invite into it, answers 403 `not_keeper`
+to a member.
+
+Each account has one room read in flight at a time per room, shared by concurrent readers, and
+one post in flight at a time; a second post meanwhile gets 429, and so does the relay's own
+per-key rate limit. Only a post that landed wakes a room's streams and drops its cached read: one
+through the console, `/mcp` or `/tools/mailbox_post` whose result is not an error, or a message
+from anywhere that the room's watch sees arrive.
+
+The MCP routes take only a bearer, never the cookie. They answer CORS from any origin: a
+preflight on `/mcp`, `/openapi.json`, `/tools/*` and `/.well-known/*` admits `Authorization`,
+`Content-Type`, `Accept`, `Mcp-Session-Id`, `MCP-Protocol-Version` and `Last-Event-ID`, and every
+answer exposes `Mcp-Session-Id` and `WWW-Authenticate`. The cookie routes answer no CORS.
+
+Remote clients get nostr-mailbox's tools as its own HTTP server offers them to a remote client,
+with no argument that names a file on the gateway and no `persona` argument (an account has one
+identity). An account's rooms are its channels. `mailbox_list` leaves out `bus`, the account's
+own campaign bus that nobody else reads; its `default_channel` is the group of the room `main`
+(or the account's first room), named by `default_room`, and each room's row carries its name as
+`room`. A channel left out, or named `bus`, is that room. A room's name (`main`, `#main`) is its
+group, and so is `mailbox_invite`'s `target` unless its scope is `org`; `#name` that names no
+room is refused with `unknown_channel`. An account with no room is served as nostr-mailbox serves
+a home. `mailbox_join` is `POST /api/rooms/join` under another name, with the same checks, quota
+and record; a token that names another relay or a blob server of its own is refused with
+`foreign_relay`.
+
+Every tool call runs under the account's lock, with its room keyrings checked before the call
+and sealed after it, and its bearer checked again once the lock is held (on a private gateway its
+admission, on a public one its expiry). A first bearer or browser sign-in that expired while it
+waited makes no key, membership or room. A `mailbox_watch` that waits runs in a copy of the home
+taken under the lock, in `HOMES_DIR/.waits/`, removed when the call ends (and at startup), so
+keys its session syncs are never saved over a rotation in the live home. The copy follows and
+keeps no symbolic link: a home that is a link, or holds one, refuses the poll with a logged 500
+`unsafe_home` before anything is written into it. A JSON-RPC batch inside a batch is refused with
+-32600 and runs nothing; the outer batch's other requests are answered.
+
+## Storage and keys
+
+- `gateway.db`: `users` (subject, email, name, pubkey, sealed nsec, sealed campaign key; on a
+  private relay, `email` is the address the account was last admitted with, or empty once a
+  sign-in is refused), `rooms` (sealed keyring, and for a joined room the keeper's sealed
+  declaration), `invites` (terms and timestamps, never the token), sign-ins in flight, and on a
+  private gateway admission revisions, revocation cutoffs and browser sessions. A room is one
+  account's membership of one group, unique per account and slug and per account and group, so
+  a room's keeper and a member who joined it can both be accounts of one gateway. A sealed value
+  is AES-256-GCM with a random 96-bit nonce, and its associated data names its purpose and
+  owner, so a value moved to another row does not open.
+- `HOMES_DIR/<digest>/` (default `DATA_DIR/homes/<digest>/`): the account's nostr-mailbox home,
+  laid out as `crosswire setup` lays it out. It holds the key and the keyrings in nostr-mailbox's
+  own 0600 files, because nostr-mailbox signs and decrypts from them. Anyone who can read those
+  files can act as the account, whatever `KEY_ENCRYPTION_KEY` is, so keep them off the persistent
+  volume: set `HOMES_DIR` to a memory-backed tmpfs. The database is the sealed copy, and the
+  gateway rebuilds a lost home from it on the account's next request: the key, the campaign
+  declaration, each room's declaration and each keyring. A room the account created declares the
+  account as its operator; a room it joined declares the keeper's operators and campaign, as the
+  invite gave them. Every room declaration a home holds must name one topic id as group and
+  keyring, this relay, `CAMPAIGN`, and no blob server or campaign key of its own; one that does
+  not is never recorded and is removed from the live home.
+- Moving an existing gateway to `HOMES_DIR` leaves the old `DATA_DIR/homes` in place. Its files,
+  and any volume backup taken while they were there, still hold usable keys: remove that
+  directory yourself, and decide what happens to old backups.
+- A room creation or join that fails gives its quota place back only when the relay is known to
+  hold nothing of it. After a timeout or a lost connection the place stays reserved and counted,
+  and creating the room again, or the keeper's next invite into it, resumes it.
+- Keyrings change in one order. A room read, a tool call, an invite, a join and a room creation
+  each run under the account's lock, reconcile the home's keyrings with the sealed copies first
+  and seal them afterwards. A ring that lacks an epoch, a key or a keeper registry revision the
+  sealed copy holds is an older ring saved over a newer one: it is not sealed, the sealed copy
+  is written back, and the event is logged as an error. A rotation is never rolled back to an
+  epoch a removed member still holds.
+- The per-account lock is a file lock in `DATA_DIR/locks`, so a browser tab and an MCP client
+  acting at the same moment never create two keys or two copies of a room.
+
+## Deployment
+
+Build the image as the Dockerfile header shows, run it as UID 65532 with a volume at `/data`
+(and `HOMES_DIR` on a memory-backed tmpfs), and route these paths of the relay's public host to
+its port 8080: `/auth/`, `/api/`, `/mcp`, `/openapi.json`, `/tools/` and
+`/.well-known/oauth-protected-resource`. `/healthz` answers health probes. The Kubernetes and
+Compose templates in this repository do not deploy the gateway or route to it; add the
+Deployment, Service and routes yourself.
+
+Run one process with one worker: MCP sessions and room streams live in the process that opened
+them. On SIGTERM uvicorn waits for open responses, so keep `--timeout-graceful-shutdown` (10 s
+in the image) below the pod's termination grace period. A console whose stream was cut
+reconnects.
+
+Both cookies are SameSite=Lax on purpose. The provider's redirect back to `/auth/callback` is a
+cross-site, top-level GET, which carries a Lax cookie and holds back a Strict one, so a Strict
+`cw_oauth` would end every sign-in as "started in another browser".
+
+If a perimeter gate (a forward-auth middleware) fronts the relay's host, the gate's own callback
+path needs a route on that host carrying the same middleware, and the gate must forward both
+gateway cookies, including the `__Host-` names on private HTTPS gateways.
+
+## Tests
+
+From the repository root:
+
+    NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/skills/nostr-mailbox \
+      uv run --no-project --python 3.12 --with-requirements gateway/requirements.txt \
+      --with pytest python -m pytest -q gateway/tests
+
+Real in these tests: the relay, nostr-mailbox's `LoopbackRelay` in the test process on loopback
+sockets (NIP-42, NIP-43, NIP-29 groups, NIP-59 gift wraps), switched as
+`templates/shared/relay.yaml` switches ncli; nostr-mailbox, inside the gateway and as a
+newcomer's own CLI in a subprocess; the SQLite file; the HTTP between the gateway and the
+provider; and a uvicorn server for the event streams.
+
+Stand-ins: the provider, which serves a JWKS and a token endpoint that checks the client secret,
+the redirect URI and PKCE, and whose consent step grants one audience per authorization and
+refuses two with `invalid_target`; and the browser, which keeps and sends cookies by RFC
+6265bis's SameSite rules as written.
+
+Not covered: a real Hydra (its login and consent screens and Dynamic Client Registration) and a
+real browser signing in across the provider's hosts. Run the gateway once against a real Hydra
+and a real browser before production.
