@@ -10,7 +10,7 @@ retry race leaves, so a reader has to keep the earliest. Every event the relay s
 recorded, with the two secret keys and the peer's keyring file (it holds its epochs only in
 that file, never in a gift wrap).
 
-    python3 tests/org_viewer_capture.py <nostr-mailbox checkout>/skills/nostr-mailbox \
+    python3 tests/org_viewer_capture.py <nostr-mailbox checkout>/src \
         > tests/fixtures/org-viewer-wire.json
 
 regenerates the recorded fixture; test_hydrate.py also runs `capture` on a fresh journal

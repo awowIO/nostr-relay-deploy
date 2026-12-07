@@ -3,7 +3,7 @@
 # nostr-mailbox package directory (the one holding nostr_mailbox/) as the `nostr-mailbox`
 # build context:
 #
-#   docker build --build-context nostr-mailbox=<nostr-mailbox checkout>/skills/nostr-mailbox \
+#   docker build --build-context nostr-mailbox=<nostr-mailbox checkout>/src \
 #     -t nostr-relay-gateway gateway/
 #
 # python:3.12-slim (3.12.16 on Debian trixie), pinned by its multi-arch index digest.

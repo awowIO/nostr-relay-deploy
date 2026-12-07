@@ -25,7 +25,7 @@ Chromium run across the provider's hosts is what witnesses them.
 
 Run from the repository root:
 
-    NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/skills/nostr-mailbox \\
+    NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/src \\
       uv run --no-project --python 3.12 --with-requirements gateway/requirements.txt \\
       --with pytest python -m pytest -q gateway/tests
 """

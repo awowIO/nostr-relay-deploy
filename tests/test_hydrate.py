@@ -30,7 +30,7 @@ syntax-checked by Node and its blocks run under Node, and its tokens are redeeme
 nostr-mailbox's CLI, but no browser runs it, so the NIP-07 signer, localStorage and a
 browser's CSP enforcement are not exercised). Without Docker the ncli witnesses are SKIPPED,
 and nothing else here proves agreement with ncli. Set
-NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/skills/nostr-mailbox to run the LoopbackRelay and
+NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/src to run the LoopbackRelay and
 nostr-mailbox CLI witnesses.
 """
 from __future__ import annotations
@@ -2071,7 +2071,7 @@ class Loopback:
 @pytest.fixture
 def loopback_relay():
     if not os.environ.get("NOSTR_MAILBOX_SRC"):
-        pytest.skip("set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/skills/nostr-mailbox: the loopback relay is "
+        pytest.skip("set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/src: the loopback relay is "
                     "nostr-mailbox's")
     sys.path.insert(0, os.environ["NOSTR_MAILBOX_SRC"])
     from nostr_mailbox.loopback import LoopbackRelay  # type: ignore[import-not-found]
@@ -2288,7 +2288,10 @@ def nostr_mailbox_cli(home: Path, *args: str) -> dict:
     """nostr-mailbox's own CLI, in a home of its own. `--home` also keeps `join` from
     installing plugins and tools on this machine, which it does for a default home, and
     `custody` keeps the home's keys out of this machine's Keychain."""
-    script = Path(os.environ["NOSTR_MAILBOX_SRC"]) / "scripts" / "nostr_mailbox.py"
+    src = Path(os.environ["NOSTR_MAILBOX_SRC"])
+    script = src.parent / "skills" / "nostr-mailbox" / "scripts" / "nostr_mailbox.py"
+    if not script.is_file():
+        script = src / "scripts" / "nostr_mailbox.py"
     done = subprocess.run([sys.executable, str(script), "--home", str(home), *args], capture_output=True,
                           text=True, env={**os.environ, **custody(home)}, check=False)
     if done.returncode != 0:
@@ -2297,7 +2300,7 @@ def nostr_mailbox_cli(home: Path, *args: str) -> dict:
 
 
 @pytest.mark.skipif(not os.environ.get("NOSTR_MAILBOX_SRC"),
-                    reason="set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/skills/nostr-mailbox to run "
+                    reason="set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/src to run "
                            "nostr-mailbox's own CLI against both relays")
 def test_a_nostr_mailbox_join_url_admits_a_newcomer(any_relay, page, tmp_path):
     """The operator's `setup` and `invite`, then a newcomer's `join '<join_url>'` and
@@ -3444,7 +3447,7 @@ console.log(JSON.stringify({ key: key, token: token, npub: npubOf(given.operator
 
 
 @pytest.mark.skipif(not os.environ.get("NOSTR_MAILBOX_SRC"),
-                    reason="set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/skills/nostr-mailbox to run its CLI on a "
+                    reason="set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/src to run its CLI on a "
                            "token the console mints")
 def test_tokens_the_console_mints_put_nostr_mailbox_seats_in_one_room(any_relay, page, tmp_path):
     """The console's Mint button, end to end with nothing faked on either side: a member's REQ
@@ -3875,7 +3878,7 @@ def _assert_reads_like_nostr_mailbox(seen: dict, wire: dict) -> None:
 
 
 @pytest.mark.skipif(not os.environ.get("NOSTR_MAILBOX_SRC"),
-                    reason="set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/skills/nostr-mailbox: its NIP-44 seals "
+                    reason="set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/src: its NIP-44 seals "
                            "the later-version payload the viewer must read")
 def test_the_org_viewer_reads_what_nostr_mailbox_wrote(page, tmp_path):
     """The Org viewer's engine, the console's own block run under Node, opens a recorded
@@ -3909,7 +3912,7 @@ def test_the_org_viewer_reads_what_nostr_mailbox_wrote(page, tmp_path):
 
 
 @pytest.mark.skipif(not os.environ.get("NOSTR_MAILBOX_SRC"),
-                    reason="set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/skills/nostr-mailbox to read a journal "
+                    reason="set NOSTR_MAILBOX_SRC=<nostr-mailbox checkout>/src to read a journal "
                            "that checkout writes now")
 def test_the_org_viewer_reads_a_journal_nostr_mailbox_writes_now(page, tmp_path):
     """The recorded fixture, written again by the nostr-mailbox checkout named, and read the

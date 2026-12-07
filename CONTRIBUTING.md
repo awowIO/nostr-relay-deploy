@@ -16,8 +16,8 @@ have a checkout, point the environment variable at its skill directory.
 
 ```bash
 git clone https://github.com/awowIO/nostr-mailbox.git ../nostr-mailbox && \
-  git -C ../nostr-mailbox checkout --detach 139578291c0bb0cabb78009ec40c8414ad1159f4
-export NOSTR_MAILBOX_SRC="$(cd ../nostr-mailbox/skills/nostr-mailbox && pwd)"
+  git -C ../nostr-mailbox checkout --detach cca0ad42e0f0c43254b8739a3ca0fe86f6d1f719
+export NOSTR_MAILBOX_SRC="$(cd ../nostr-mailbox/src && pwd)"
 ```
 
 Run the checks from the root of this repository.

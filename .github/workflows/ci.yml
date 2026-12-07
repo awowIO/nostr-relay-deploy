@@ -20,7 +20,7 @@ jobs:
       run:
         working-directory: deploy
     env:
-      NOSTR_MAILBOX_SRC: ${{ github.workspace }}/mailbox/skills/nostr-mailbox
+      NOSTR_MAILBOX_SRC: ${{ github.workspace }}/mailbox/src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: awowIO/nostr-mailbox
-          ref: 139578291c0bb0cabb78009ec40c8414ad1159f4
+          ref: cca0ad42e0f0c43254b8739a3ca0fe86f6d1f719
           path: mailbox
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
