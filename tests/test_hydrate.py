@@ -2546,7 +2546,7 @@ async function publishAs(secret, event) {
   const seen = {};
   // What an element holds, as nested [className, text, children…] lists: what a feed shows.
   const tree = (node) => [node.className || '', node.text === undefined ? '' : String(node.text), ...(node.children || []).map(tree)];
-  for (const [id, node] of elements) if (!id.startsWith('#new')) seen[id] = { text: node.textContent, value: node.value, hidden: node.hidden, className: node.className, attrs: node.attrs, dataset: node.dataset, ...(node.children.length ? { children: node.children.map(tree) } : {}) };
+  for (const [id, node] of elements) if (!id.startsWith('#new')) seen[id] = { text: node.textContent, value: node.value, hidden: node.hidden, disabled: node.disabled, className: node.className, attrs: node.attrs, dataset: node.dataset, ...(node.children.length ? { children: node.children.map(tree) } : {}) };
   process.stdout.write(JSON.stringify({ requests: requests, elements: seen }) + "\n", () => process.exit(0));
 })().catch((err) => { console.error(err); process.exit(1); });
 """
@@ -3092,10 +3092,13 @@ def test_the_manage_drawer_shows_a_room_s_access_and_its_owner_changes_it(page, 
         refusal["message"], "note bad")
     assert [r["value"] for r in refused["requests"] if "peek" in r] == ["read-write"]
     assert [r["url"] for r in refused["requests"] if "url" in r].count("/api/me") == 1, "a refused change changed nothing to read"
-    gone = {"error": "not_a_member", "message": "The relay no longer lets this account read #main."}
+    # No longer a member: said in the page's own words (the owner), not the gateway's (the keeper).
+    gone = {"error": "not_a_member", "message": "The relay no longer lets this account read or post in #main: its "
+            "keeper removed it, or has not admitted it yet.", "field": "room", "room": "main"}
     els = run_page(tmp_path, page, path="/", steps=[["click", "room-manage"]], replies={
         "/api/me": _kept(1), ROOM_ACCESS: [{"status": 403, "body": json.dumps(gone)}]})["elements"]
-    assert (els["manage-status"]["text"], els["manage-status"]["className"]) == (gone["message"], "note bad")
+    assert (els["manage-status"]["text"], els["manage-status"]["className"]) == (
+        "You no longer have access to #main. Its owner removed you, or has not approved you yet.", "note bad")
     assert els["manage-drawer"]["hidden"] is False and not els["manage-members"].get("children")
     assert els["manage-acl"]["text"] == "Owner", "what /api/me said, until the room answers"
     odd = run_page(tmp_path, page, path="/", steps=[["click", "room-manage"]], replies={"/api/me": _kept(1)})["elements"]
@@ -3302,6 +3305,63 @@ def test_refresh_is_put_away_while_the_room_streams_and_comes_back_when_it_does_
         steps=[["until", "room-live-text", "Live · updated"]])
     assert polled["elements"]["room-refresh"]["hidden"] is False
     assert ROOM_STREAM not in [r.get("url") for r in polled["requests"]]
+
+
+def test_a_room_the_account_was_removed_from_says_so_and_is_no_longer_followed(page, tmp_path):
+    """Once the relay no longer lets the account into the room in view (its owner removed it), the
+    gateway answers 403 not_a_member: as the stream's `error` event, on a read and on a post. The
+    page says so in its own words (the room's owner, never its keeper), stops following the room
+    (no stream opened again, nothing read again unasked), puts Send away and keeps what it showed
+    and what was being written. Refresh asks again: refused, nothing changes; answered, the room
+    is followed again on its stream."""
+    gone = {"error": "not_a_member", "field": "room", "room": "main",
+            "message": "The relay no longer lets this account read or post in #main: its keeper removed it, or has "
+                       "not admitted it yet."}
+    refused = {"status": 403, "body": json.dumps(gone)}
+    said = ("You no longer have access to #main. Its owner removed you, or has not approved you yet. "
+            "New messages will not appear here. Refresh checks again.")
+    peer = {"id": "c" * 64, "created_at": 1_800_000_000, "at_iso": "2027-01-15T08:00:00Z", "pubkey": PEER_HEX,
+            "npub": "npub1" + "q" * 58, "mine": False, "kind": "message", "subject": "", "meta": {"harness": "codex"},
+            "body": "before you left", "urgency": "fyi", "action": False, "to": [], "reply_to": None, "refs": []}
+    me = {"status": 200, "body": json.dumps(ACCOUNT_ME)}
+    snapshot = "event: snapshot\ndata: " + _room_answer(peer)["body"] + "\n\n"
+
+    # The open stream says not_a_member; Refresh is refused once, then answered.
+    ran = run_page(tmp_path, page, path="/", streams=True, replies={
+        "/api/me": [me], ROOM_FEED: [_room_answer(peer), refused, _room_answer(peer)],
+        ROOM_STREAM: [{"status": 200, "end": "first", "stream": [snapshot, "event: error\ndata: " + json.dumps(gone) + "\n\n"]},
+                      {"status": 200, "end": "second", "stream": [snapshot]}]}, steps=[
+        ["until", "room-live-text", "No access"], ["peek", "room-status"], ["peek", "room-refresh"], ["mark", "shut"],
+        ["click", "room-refresh"], ["peek", "room-live-text"], ["mark", "refused again"],
+        ["click", "room-refresh"], ["until", "room-live-text", "Live · streaming"]])
+    reads = [r.get("url") or r.get("mark") for r in ran["requests"] if r.get("url") in (ROOM_FEED, ROOM_STREAM) or "mark" in r]
+    assert reads == [ROOM_FEED, ROOM_STREAM, "shut", ROOM_FEED, "refused again", ROOM_FEED, ROOM_STREAM], \
+        "shut, the room is read again only when Refresh asks, and followed again once it answers"
+    peeks = {r["peek"]: r for r in ran["requests"] if "peek" in r}
+    assert peeks["room-status"]["text"] == said and peeks["room-refresh"]["hidden"] is False
+    assert peeks["room-live-text"]["text"] == "No access"
+    els = ran["elements"]
+    assert (els["room-status"]["text"], els["room-send"]["disabled"], els["room-refresh"]["hidden"]) == ("", False, True)
+    assert "before you left" in _texts(els["room-feed"]["children"][0])
+
+    # The first read is refused: no stream is opened, and Send is put away.
+    first = run_page(tmp_path, page, path="/", streams=True, replies={"/api/me": [me], ROOM_FEED: [refused]},
+                     steps=[["until", "room-live-text", "No access"]])
+    els = first["elements"]
+    assert (els["room-status"]["text"], els["room-status"]["className"]) == (said, "note bad")
+    assert (els["room-live"]["dataset"]["state"], els["room-send"]["disabled"], els["room-refresh"]["hidden"]) == (
+        "closed", True, False)
+    assert ROOM_STREAM not in [r.get("url") for r in first["requests"]]
+    assert _jargon(els) == [], "the page says owner, never the gateway's keeper"
+
+    # A post is refused: what was written stays, and the room is no longer read.
+    posted = run_page(tmp_path, page, path="/", replies={
+        "/api/me": [me], ROOM_FEED: [_room_answer(peer)], ROOM_POST: [refused]},
+        steps=[["until", "room-live-text", "Live"], ["set", "room-body", "still here?"], ["submit", "room-compose"],
+               ["until", "room-live-text", "No access"]])
+    els = posted["elements"]
+    assert (els["room-status"]["text"], els["room-body"]["value"], els["room-send"]["disabled"]) == (said, "still here?", True)
+    assert [r["url"] for r in posted["requests"] if r.get("url") in (ROOM_FEED, ROOM_POST)] == [ROOM_FEED, ROOM_POST]
 
 
 def test_console_admission_uses_the_authenticated_relay(any_relay, page, tmp_path):

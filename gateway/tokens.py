@@ -38,7 +38,8 @@ text the user sent. What `room_invite` takes:
 
 The token format is nostr-mailbox's own: these functions decode and encode it with
 `nostr_mailbox.cli`, so a rewritten token is byte-for-byte what nostr-mailbox would have
-minted with the public declaration."""
+minted with the public declaration. nostr-mailbox internals used here: `cli._decode_invite_token`,
+`cli._encode_invite_token`, `cli._token_from_link`, `cli._join_url` and `keyring._epochs`."""
 from __future__ import annotations
 
 import re

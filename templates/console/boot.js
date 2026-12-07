@@ -60,7 +60,7 @@ $('account-room-form').addEventListener('submit', accountAction(accountCreateRoo
 $('account-join-room-form').addEventListener('submit', accountAction(accountJoinRoom));
 $('account-signout').addEventListener('click', accountAction(accountSignOut));
 $('account-room').addEventListener('change', function () { roomSelect($('account-room').value); });
-$('room-refresh').addEventListener('click', roomAction(liveLoad));
+$('room-refresh').addEventListener('click', roomAction(liveRefresh));
 $('room-compose').addEventListener('submit', roomAction(liveSend));
 $('room-body').addEventListener('input', liveEdited);
 $('room-body').addEventListener('keydown', function (ev) {

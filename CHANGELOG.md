@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A member its keeper removed is told so: the room feed, a fresh stream and a post answer 403
+  `not_a_member` instead of 502, the removal wakes the room's streams so an open one ends with
+  `event: error` `not_a_member`, and the console stops reading that room and says so in plain words.
+
 ## 0.1.0
 
 - `hydrate.py` validates one TOML file per relay and renders Kubernetes (ncli StatefulSet behind

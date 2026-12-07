@@ -47,7 +47,6 @@ DAY_S = 24 * 60 * 60
 # A room this gateway made is the NIP-29 group `<slug>-<first OWNER_HEX hex of the owner's
 # pubkey>` (provisioning.Provisioner.group_id), as it has been since the first rooms table.
 OWNER_HEX = 12
-ORIGINS = ("created", "joined", "legacy")
 # The rooms table. `encrypted_declaration` is NULL for a room the account created (its
 # declaration is the account's own, with the account as operator) and holds the sealed topic
 # declaration of a room the account joined (the keeper's operators and campaign, as the
@@ -214,7 +213,7 @@ class Room:
     slug: str
     group_id: str
     created_at: int
-    origin: str = "created"         # ORIGINS: created here, joined from an invite, or legacy
+    origin: str = "created"         # "created" here, "joined" from an invite, or "legacy"
     pending: bool = False           # reserved against the quota; not landed in the home yet
     role: str | None = None         # the role its invite gave (None: created here, or not kept)
 

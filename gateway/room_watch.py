@@ -50,9 +50,9 @@ from collections.abc import Callable
 from nostr_mailbox import spool, ws
 from nostr_mailbox.errors import NostrError
 from nostr_mailbox.profile import Kind
-from nostr_mailbox.relay import RelayClient, RelayRejected
+from nostr_mailbox.relay import RelayClient
 
-from .provisioning import NOT_A_MEMBER
+from .provisioning import refused_membership
 from .store import User
 
 log = logging.getLogger("gateway")
@@ -181,7 +181,7 @@ class Lane:
                         rekey, self._rekey = self._rekey, False
                     if rekey:
                         continue
-                    if isinstance(exc, RelayRejected) and exc.prefix in NOT_A_MEMBER:
+                    if refused_membership(exc):
                         with self._lock:
                             self._refused.add(user.sub)
                         log.info("room %s: the relay refused the watch's key (%s); it moves to another account's",

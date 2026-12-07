@@ -20,10 +20,13 @@
                                                      with sync=1 first does its keeper's duty
     POST /api/rooms/<slug>/members/role {pubkey, role, history?}
                                                      the keeper admits a request or changes a role
-    DELETE /api/rooms/<slug>/members/<pubkey>        the keeper removes a member (the room rotates)
+    DELETE /api/rooms/<slug>/members/<pubkey>        the keeper removes a member (the room rotates, and
+                                                     its streams read it again)
     POST /api/rooms/<slug>/requests/<id>/decline     the keeper declines a join request
     DELETE /api/rooms/<slug>/invites/<id>            the keeper cancels an open invite
-    GET  /api/rooms/<slug>/messages?limit=           the newest messages of a room the user keeps
+    GET  /api/rooms/<slug>/messages?limit=           the newest messages of a room the user keeps (403
+                                                     not_a_member once the relay no longer lets its
+                                                     key in: its keeper removed it)
     GET  /api/rooms/<slug>/stream?limit=             the same, as Server-Sent Events: `snapshot`
                                                      at once, then again whenever it changes (a
                                                      post here, or the room's relay watch,
@@ -73,7 +76,10 @@ person only when the provider vouches for a listed address. It checks that at ea
   address: the revocation cutoff) is refused with 401, and an MCP session opened under an
   earlier admission is gone. A bearer never creates an account here: an account begins with a
   browser sign-in.
-A public gateway (neither variable set) checks none of this."""
+A public gateway (neither variable set) checks none of this.
+
+nostr-mailbox internals used here: `mcp_http._ARGUMENT_CODES` (which tool refusals are 400) and
+`mcp_http._media` (an Accept header's media types)."""
 from __future__ import annotations
 
 import asyncio
@@ -129,7 +135,7 @@ from .oidc import (
     pkce_pair,
     same_text,
 )
-from .provisioning import Provisioner, npub
+from .provisioning import Provisioner, not_a_member, npub, refused_membership
 from .room_watch import RoomWatch
 from .store import QuotaExceeded, Room, Sealer, Store, User
 
@@ -1064,6 +1070,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                      authorize=browser_authorize(request))
         finally:
             access_changed()
+        # The room changed: every stream of it reads it again now (`room_changed`, under "a room's
+        # live feed"), so the removed member's open stream says not_a_member at once.
+        room_changed(revoked["group_id"])
         if admission.restricted:
             await recheck(request)
         log.info("room %s: the keeper removed a member; the room rotated to epoch %s", revoked["group_id"],
@@ -1119,8 +1128,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ready.add(user.sub)
 
     def room_changed(group: str) -> None:
-        """The room changed (a post landed, or its watch saw a message arrive): every read of it
-        kept or under way is dropped, and its streams wake."""
+        """The room changed (a post landed, its watch saw a message arrive, or its keeper removed
+        a member): every read of it kept or under way is dropped, and its streams wake."""
         for entries in (reading, cached_journal):
             for key in list(entries):
                 if key[0] == group:
@@ -1180,6 +1189,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         the stream reads it every ROOM_STREAM_POLL_SECONDS. After ROOM_STREAM_KEEPALIVE_SECONDS
         with nothing sent, a `: keepalive` comment goes. A read that fails is logged and said
         in `event: error`, and the stream ends; the console reconnects or polls GET /messages.
+        A read the relay refuses because the account's key is no longer a member of the room (its
+        keeper removed it, which wakes the room's streams at once) says `not_a_member`, as GET
+        /messages answers it with 403, and the stream ends; the console stops reading the room.
         The stream ends when the client goes or the app shuts down. Before each frame it sends
         (snapshot or keepalive), and before and after each read, its session is checked again
         (on a public gateway, its cookie's expiry; on a private one, also its admission): one
@@ -1266,14 +1278,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         return
                     try:
                         read = reading_now.result()
-                    except (NostrError, OSError) as exc:
+                    except (ApiError, NostrError, OSError) as exc:
                         if await signed_in(request) is None:
                             yield signed_out
                             return
-                        log.error("%s %s: the room stream's read failed, so the stream ends: %s", request.method,
-                                  request.url.path, exc, exc_info=exc)
-                        relay = isinstance(exc, (RelayError, OSError))
-                        said = {"error": "relay_unavailable" if relay else "refused", "message": str(exc)}
+                        if isinstance(exc, ApiError):
+                            # The relay refused this account the room (not_a_member: its keeper
+                            # removed it): said as GET /messages says it, not as an outage.
+                            log.info("%s %s: the room stream ends: %s", request.method, request.url.path, exc.code)
+                            said = exc.payload()
+                        else:
+                            log.error("%s %s: the room stream's read failed, so the stream ends: %s", request.method,
+                                      request.url.path, exc, exc_info=exc)
+                            relay = isinstance(exc, (RelayError, OSError))
+                            said = {"error": "relay_unavailable" if relay else "refused", "message": str(exc)}
                         yield f"event: error\ndata: {_render(said)}\n\n".encode()
                         return
                     if slot.why is not None:
@@ -1303,9 +1321,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return _EventStream(frames(), done, slot=slot)
 
-    def post_refused(request: Request, exc: NostrError | OSError) -> JSONResponse:
+    def post_refused(request: Request, room: Room, exc: NostrError | OSError) -> JSONResponse:
         """A post nostr-mailbox or the relay refused, answered as /tools answers it, but a
-        body over nostr-mailbox's own event cap is 413 and the relay's rate limit 429."""
+        body over nostr-mailbox's own event cap is 413, the relay's rate limit 429, and its
+        refusal of a key that is no longer a member of the room 403 not_a_member, as the feed
+        answers it."""
+        if refused_membership(exc):
+            log.info("%s %s: the post was refused: not_a_member", request.method, request.url.path)
+            return JSONResponse(not_a_member(room).payload(), status_code=403, headers=NO_STORE)
         said = mcp.failure(exc)
         code = said["code"]
         if code == "message_too_large":
@@ -1340,7 +1363,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             posted = await blocking(bridge.post_from_console, user, room, **said,
                                     authorize=browser_authorize(request))
         except (NostrError, OSError) as exc:
-            return post_refused(request, exc)
+            return post_refused(request, room, exc)
         finally:
             posting.discard(user.sub)
         if landed(posted):

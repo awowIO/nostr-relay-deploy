@@ -196,19 +196,25 @@ function accountSecretsClear() {
   account.mintSeq += 1;
   if (account.minting) { account.minting.abort(); account.minting = null; }
 }
+// A refused write as the page throws it: the gateway's own words, and its code for the page to act on.
+function accountRefusal(res, data) {
+  var err = new Error((data && data.message) || ('The relay answered HTTP ' + res.status + '.'));
+  err.code = data && typeof data.error === 'string' ? data.error : '';
+  return err;
+}
 async function accountPost(path, body, signal) {
   var res = await fetch(path, { method: 'POST', credentials: 'same-origin', signal: signal,
     headers: { 'Content-Type': 'application/json', 'X-Crosswire-Requested-With': '1' }, body: JSON.stringify(body || {}) });
   var data = null;
   try { data = await res.json(); } catch (err) { data = null; }
-  if (!res.ok) throw new Error((data && data.message) || ('The relay answered HTTP ' + res.status + '.'));
+  if (!res.ok) throw accountRefusal(res, data);
   return data;
 }
 async function accountDelete(path) {
   var res = await fetch(path, { method: 'DELETE', credentials: 'same-origin', headers: { 'X-Crosswire-Requested-With': '1' } });
   var data = null;
   try { data = await res.json(); } catch (err) { data = null; }     // a DELETE may answer with no body at all
-  if (!res.ok) throw new Error((data && data.message) || ('The relay answered HTTP ' + res.status + '.'));
+  if (!res.ok) throw accountRefusal(res, data);
   return data;
 }
 // POST /api/invites, for either drawer: the answer, or null once the page let go of this mint
@@ -365,6 +371,7 @@ async function manageLoad(sync) {
   try { data = await res.json(); } catch (err) { data = null; }     // judged below: by its status, then its shape
   if (seq !== manage.seq) return;
   if (res.status === 401) { await accountProbe(); return; }         // the session ended: the sign-in card again
+  if (liveNoMember(res, data)) throw new Error(liveNoAccess(slug));
   if (!res.ok) throw new Error((data && data.message) || ('The room answered HTTP ' + res.status + '.'));
   if (!data || data.room !== slug || !Array.isArray(data.members)) throw new Error('The answer for #' + slug + ' was not its access list.');
   manage.data = data;
@@ -634,14 +641,34 @@ async function manageInvite() {
 // refused for good. The room is read only while the Dashboard is open and the page visible:
 // switching rooms, leaving the tab, hiding or leaving the page and signing out abort the
 // stream. A read that a newer one or another room overtook is dropped. The gateway reads
-// only a room this session keeps.
+// only a room this session keeps. Where the gateway answers 403 not_a_member (a read, the
+// stream, its `error` event or a post), the relay no longer lets this account into the room:
+// its owner removed it. Asking again would get the same answer, so the room in view (live.shut)
+// is neither streamed nor read on a timer, Send is put away and the page says so in its own
+// words, until Refresh asks again or another room or account comes into view. What the page
+// already shows stays.
 var LIVE_REFRESH_MS = 15000;          // the console API's fallback polling interval
 var LIVE_LIMIT = 50;                  // newest messages shown: nostr-mailbox's largest page
 var MESSAGE_MAX_BYTES = 8192;         // the gateway's cap on one body, in UTF-8 bytes
 var URGENCY_LEVELS = ['fyi', 'action', 'blocker'];
 var TICK = '\x60', FENCE = TICK + TICK + TICK;   // Markdown's code marks, written so this literal holds them
 var live = { room: null, data: null, drawn: '', timer: null, busy: false, seq: 0, replyTo: null, requestId: null, sending: false,
-             stream: null, streamless: '', totals: new Map(), stick: false };
+             stream: null, streamless: '', shut: '', totals: new Map(), stick: false };
+function liveNoMember(res, data) { return res.status === 403 && !!data && data.error === 'not_a_member'; }
+function liveNoAccess(slug) {
+  return 'You no longer have access to #' + slug + '. Its owner removed you, or has not approved you yet.';
+}
+// The relay no longer lets this account into the room in view: stop following it, and say so.
+function liveShut(slug) {
+  if (slug !== live.room) return;
+  live.shut = slug;
+  liveStreamStop();
+  clearTimeout(live.timer);
+  live.timer = null;
+  liveState('closed', 'No access');
+  roomStatus(liveNoAccess(slug) + ' New messages will not appear here. Refresh checks again.', 'bad');
+  liveComposer();
+}
 function liveOn() {
   return !!(account.room && account.me && account.me.authenticated === true && !$('relay').hidden &&
             document.visibilityState !== 'hidden');
@@ -667,6 +694,7 @@ function liveRoom() {
   }
   liveStreamStop();
   live.room = account.room;
+  live.shut = '';
   live.data = null;
   live.drawn = '';
   live.stick = true;                  // a room opens at its newest message
@@ -684,18 +712,29 @@ function liveWake() {
   clearTimeout(live.timer);
   live.timer = null;
   if (!liveOn()) { liveStreamStop(); return; }
-  if (!live.stream) liveTick();
+  if (!live.stream && live.shut !== live.room) liveTick();
 }
 async function liveTick() {
   clearTimeout(live.timer);
   live.timer = null;
   var read = false;
   try { await liveLoad(); read = true; } catch (err) { liveState('closed', 'Not refreshed: ' + (err && err.message ? err.message : String(err))); }
+  liveNext(read);
+}
+// After a read: follow the room on its stream where the page can, else read it again in LIVE_REFRESH_MS.
+function liveNext(read) {
   clearTimeout(live.timer);
   live.timer = null;
-  if (!liveOn() || live.stream) return;
+  if (!liveOn() || live.stream || live.shut === live.room) return;
   if (read && live.data && live.data.room === live.room && liveStreamable()) { liveFollow(live.room); return; }
   live.timer = setTimeout(liveTick, LIVE_REFRESH_MS);
+}
+// Refresh: the room read now. A room the page stopped following for want of access is asked again
+// only here, and once it answers it is followed again like any other.
+async function liveRefresh() {
+  var shut = !!live.room && live.shut === live.room;
+  await liveLoad();
+  if (shut && live.shut !== live.room) liveNext(true);
 }
 async function liveLoad() {
   var slug = live.room;
@@ -710,8 +749,10 @@ async function liveLoad() {
     try { data = await res.json(); } catch (err) { data = null; }
     if (seq !== live.seq || slug !== live.room) return;
     if (res.status === 401) { await accountProbe(); return; }     // the session ended: the sign-in card again
+    if (liveNoMember(res, data)) { liveShut(slug); return; }
     if (!res.ok) throw new Error((data && data.message) || ('The room answered HTTP ' + res.status + '.'));
     liveCheck(slug, data);
+    if (live.shut === slug) { live.shut = ''; roomStatus(''); liveComposer(); }   // let in again
     liveApply(data);
   } finally {
     if (seq === live.seq) live.busy = false;
@@ -754,6 +795,7 @@ async function liveFollow(slug) {
     if (!res.ok) {
       var refusal = null;
       try { refusal = await res.json(); } catch (err) { if (!(err instanceof SyntaxError)) throw err; }
+      if (liveNoMember(res, refusal)) { liveShut(slug); return; }
       forGood = res.status < 500;       // 400, 403, 404: asking again gets the same answer; 5xx may pass
       throw new Error((refusal && refusal.message) || ('the gateway answered HTTP ' + res.status));
     }
@@ -771,7 +813,7 @@ async function liveFollow(slug) {
     if (live.stream === ctl) live.stream = null;
     ctl.abort();                      // whatever ended the read, the connection goes with it
   }
-  if (live.stream || slug !== live.room) return;
+  if (live.stream || slug !== live.room || live.shut === slug) return;
   if (forGood) live.streamless = why;
   console.warn('Crosswire: the live stream for #' + slug + ' stopped (' + why + '); reading the room every ' +
     LIVE_REFRESH_MS / 1000 + ' s ' + (forGood ? 'from now on.' : 'until the stream opens again.'));
@@ -803,6 +845,7 @@ async function liveFrames(slug, reader) {
         var told = 'the gateway reported ' + ((said && (said.message || said.error)) || 'an error it did not describe');
         // A newer tab took this stream's place: streaming again would only end that one, so this tab reads.
         if (said && said.error === 'stream_replaced') throw liveBroken(told);
+        if (said && said.error === 'not_a_member') liveShut(slug);
         return told;
       }
     }
@@ -974,7 +1017,7 @@ function liveComposer() {
   var name = live.room ? '#' + live.room : 'your room', size = new TextEncoder().encode($('room-body').value).length;
   $('room-name').textContent = name;
   $('room-body').placeholder = 'Message ' + name + '…';
-  $('room-send').disabled = live.sending || !live.room;
+  $('room-send').disabled = live.sending || !live.room || live.shut === live.room;
   $('room-send').textContent = live.sending ? 'Sending…' : 'Send';
   $('room-compose-note').textContent = size ? size.toLocaleString() + ' of ' + MESSAGE_MAX_BYTES.toLocaleString() + ' bytes (' +
     Math.ceil(100 * size / MESSAGE_MAX_BYTES) + '%) · Ctrl or ⌘ + Enter sends' : 'Ctrl or ⌘ + Enter sends';
@@ -1002,7 +1045,7 @@ async function liveSend() {
     throw new Error('The message is ' + size.toLocaleString() + ' bytes, ' + Math.ceil(100 * size / MESSAGE_MAX_BYTES) +
       '% of the ' + MESSAGE_MAX_BYTES.toLocaleString() + '-byte cap. Shorten it, or post a link to where the text is kept.');
   }
-  if (live.sending) return;
+  if (live.sending || live.shut === slug) return;
   // The same key until this message lands: a send retried after a lost answer posts it once.
   if (!live.requestId) live.requestId = randomHex(16);
   var body = { body: text, request_id: live.requestId };
@@ -1014,6 +1057,10 @@ async function liveSend() {
   var sent;
   try {
     sent = await accountPost('/api/rooms/' + encodeURIComponent(slug) + '/messages', body);
+  } catch (err) {
+    if (!(err && err.code === 'not_a_member')) throw err;
+    liveShut(slug);                   // what was written stays in the composer
+    return;
   } finally {
     live.sending = false;
     liveComposer();

@@ -4157,6 +4157,60 @@ def test_a_keeper_admits_reroles_uninvites_and_removes_members_from_the_console(
     assert (shut.status_code, shut.json()["error"]) == (403, "not_a_member"), shut.text
 
 
+def test_a_member_its_keeper_removes_is_told_not_a_member_by_the_feed_its_stream_and_the_composer(make_gateway):
+    """Over a real uvicorn server, nothing faked but the OpenID provider: a member reads the room it
+    joined from its keeper's console invite and follows it on the room's stream, beside the keeper's
+    own stream. The keeper removes it in the console. The relay then refuses the member's key the
+    room (ncli's `restricted:`, as NcliRefusals answers it), and the gateway says that for what it
+    is, never as an outage: the member's open stream, woken by the removal itself (poll and
+    keepalive both outlast the test), sends `event: error` `not_a_member` and ends; a fresh GET
+    /messages, a fresh stream and a post are each 403 `not_a_member`, the stream's before it
+    opens. The keeper's stream goes on, and shows the keeper's next post."""
+    gw = make_gateway()
+    keeper, carol = new_sub(), new_sub()
+    invite = mint(gw, keeper)
+    keeper_session = gw.client.cookies.get("cw_session")
+    browser_as(gw, None)
+    assert gw.sign_in(carol).status_code == 302
+    carol_session = gw.client.cookies.get("cw_session")
+    assert join(gw, {"token": invite["join_url"]}).status_code == 201
+    group = gw.store.room(keeper, "main").group_id
+    slug, carol_key = gw.store.room_by_group(carol, group).slug, gw.store.user(carol).pubkey
+    wait = gw.settings.relay_timeout_s
+    app = create_app(Settings.from_env({**gw.env, "ROOM_STREAM_POLL_SECONDS": str(4 * wait),
+                                        "ROOM_STREAM_KEEPALIVE_SECONDS": str(4 * wait)}))
+
+    def signed(session: str) -> dict:
+        return {**CONSOLE, "Cookie": f"cw_session={session}"}
+
+    with served(app) as base, httpx.Client(base_url=base, timeout=wait) as http:
+        assert http.post("/api/rooms/main/messages", json={"body": "before"},
+                         headers=signed(keeper_session)).status_code == 201
+        read = http.get(f"/api/rooms/{slug}/messages", headers=signed(carol_session))
+        assert [m["body"] for m in read.json()["messages"]] == ["before"], read.text
+        with room_stream(http, f"/api/rooms/{slug}/stream", carol_session) as theirs, \
+                room_stream(http, "/api/rooms/main/stream", keeper_session) as own:
+            member, kept = Frames(theirs), Frames(own)
+            assert member.event()[0][0] == kept.event()[0][0] == "snapshot"
+            removed = http.request("DELETE", f"/api/rooms/main/members/{carol_key}", headers=signed(keeper_session))
+            assert removed.status_code == 200, removed.text
+            (event, said, _), _ = member.event()
+            assert (event, said["error"], said["room"]) == ("error", "not_a_member", slug), said
+            assert member.next() is None, "the member's stream ends"
+            assert http.post("/api/rooms/main/messages", json={"body": "after"},
+                             headers=signed(keeper_session)).status_code == 201
+            (event, body, _), _ = kept.event()
+            assert (event, {m["body"] for m in body["messages"]}) == ("snapshot", {"before", "after"})
+        for answer in (http.get(f"/api/rooms/{slug}/messages", headers=signed(carol_session)),
+                       http.get(f"/api/rooms/{slug}/stream", headers=signed(carol_session)),
+                       http.post(f"/api/rooms/{slug}/messages", json={"body": "still here?"},
+                                 headers=signed(carol_session))):
+            assert answer.headers["content-type"] == "application/json", answer.request.url
+            assert (answer.status_code, answer.json()["error"], answer.json()["room"]) == (
+                403, "not_a_member", slug), (answer.request.method, answer.request.url, answer.text)
+        until_unwatched(app, "the streams still watch the room after their clients went")
+
+
 def test_a_rooms_access_list_is_read_once_for_requests_together_and_kept_until_the_room_changes(
         make_gateway, monkeypatch):
     """GET /access over a real uvicorn server. Requests of one account that come while its read is

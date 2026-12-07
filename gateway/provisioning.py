@@ -109,8 +109,9 @@ removes it.
 nostr-mailbox internals this module relies on (one place to look when nostr-mailbox moves):
 `cli.build_parser`, `cli._from_environment`, `cli._write_trust_file`, `cli._register_org`,
 `cli._mapping`, `cli._as_topic`, `cli._decode_invite_token`, `cli._redeem_invite` (with a decoded
-grant and a pin, as `relay join` calls it), `cli._org_path`, `cli.read_org`, `cli._write_org`, the
-`read` command's output (`Message.to_dict`), and the file layout of `identity` and `keyring`."""
+grant and a pin, as `relay join` calls it), `cli._join_url`, `cli._org_path`, `cli.read_org`,
+`cli._write_org`, the `read` command's output (`Message.to_dict`), and the file layout of
+`identity` and `keyring`."""
 from __future__ import annotations
 
 import argparse
@@ -256,6 +257,19 @@ class _Parser(argparse.ArgumentParser):
 
 def npub(pubkey: str) -> str:
     return bech32.encode(bech32.NPUB, bytes.fromhex(pubkey))
+
+
+def refused_membership(exc: BaseException) -> bool:
+    """Whether `exc` is the relay refusing a key that is not (or no longer) a member: ncli's
+    `restricted:` for a NIP-29 group's read or post, `auth-required:` for the relay itself."""
+    return isinstance(exc, RelayRejected) and exc.prefix in NOT_A_MEMBER
+
+
+def not_a_member(room: Room) -> ApiError:
+    """What a room route answers once the relay refuses the account's key `room`
+    (`refused_membership`): 403, a fact about the account, never an outage."""
+    return ApiError("not_a_member", f"The relay no longer lets this account read or post in #{room.slug}: its keeper "
+                    "removed it, or has not admitted it yet.", status=403, field="room", room=room.slug)
 
 
 def _ring_facts(text: str) -> tuple[dict, int | None] | None:
@@ -1242,12 +1256,17 @@ class Provisioner:
         are listed beside them (`rejected`), never dropped unseen. Reading writes nothing but
         what nostr-mailbox itself updates (a keyring its key sync completes), so it runs under
         the user's lock like every other ring change, and the ring is reconciled before and
-        sealed after."""
+        sealed after. A key the relay no longer lets read the room (a member its keeper
+        removed) is 403 not_a_member, as `_topic` answers it."""
         home = self.home_of(user.sub)
         with self.locked(user.sub):
             self.snapshot(user)
             try:
                 return self._cli(home, "--topic", room.group_id, "read", "bus")
+            except RelayRejected as exc:
+                if not refused_membership(exc):
+                    raise
+                raise not_a_member(room) from exc
             finally:
                 self.snapshot(user)
 
@@ -1413,10 +1432,9 @@ class Provisioner:
             with self._client(self.signer(user)) as client:
                 yield Topic(client, room.group_id, operators=trust.operator_pubkeys)
         except RelayRejected as exc:
-            if exc.prefix not in NOT_A_MEMBER:
+            if not refused_membership(exc):
                 raise
-            raise ApiError("not_a_member", f"The relay no longer lets this account read #{room.slug}: its keeper "
-                           "removed it, or has not admitted it yet.", status=403, field="room", room=room.slug) from exc
+            raise not_a_member(room) from exc
 
     def _seated(self, topic: Topic) -> frozenset[str]:
         """The keys the relay itself lists as members of the group (its newest 39002, signed by
