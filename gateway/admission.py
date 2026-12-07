@@ -38,7 +38,7 @@ DOMAIN_MAX, LOCAL_MAX, ADDRESS_MAX = 253, 64, 254
 DOMAINS_ENV, EMAILS_ENV = "ALLOWED_EMAIL_DOMAINS", "ALLOWED_EMAILS"
 
 
-def _domain(text: str) -> str:
+def dns_name(text: str) -> str:
     """`text` as a domain, lowercased, or ValueError naming what is wrong with it."""
     if not text.isascii():
         raise ValueError("is not ASCII (write an internationalized domain in its xn-- form)")
@@ -61,7 +61,7 @@ def parse_address(text: str) -> tuple[str, str]:
     if len(local) > LOCAL_MAX or not LOCAL_PART.fullmatch(local):
         raise ValueError("has a local part that is not a plain, unquoted dot-atom")
     try:
-        domain = _domain(domain)
+        domain = dns_name(domain)
     except ValueError as exc:
         raise ValueError(f"has a domain that {exc}") from exc
     address = f"{local.lower()}@{domain}"
@@ -84,7 +84,7 @@ def parse_domains(raw: str) -> frozenset[str]:
     domains = set()
     for item in _entries(DOMAINS_ENV, raw):
         try:
-            domains.add(_domain(item))
+            domains.add(dns_name(item))
         except ValueError as exc:
             raise ValueError(f"{DOMAINS_ENV}: {item!r} {exc}. List bare domains such as example.com, with no "
                              "@, *. or trailing dot. A listed domain admits that domain alone, not its "

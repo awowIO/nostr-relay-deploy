@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The gateway answers only the origins it serves: a `Host` naming any other is 421 before any
+  route runs, and each request's Origin check, RFC 9728 metadata, bearer audience, sign-in and
+  session belong to its own origin. `LEGACY_PUBLIC_ORIGINS` keeps an old host answering while
+  clients move off it. `TENANT_WIRE_DOMAIN` makes a gateway one company's
+  `<company>-wire.<domain>` host, with its canonical NIP-42 URL, and requires it to be private.
+  `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY` and `TENANT_CONTAINER_ID` require a tenant
+  edge's signed attestation, checked against the company's access policy, on every request.
 - A member its keeper removed is told so: the room feed, a fresh stream and a post answer 403
   `not_a_member` instead of 502, the removal wakes the room's streams so an open one ends with
   `event: error` `not_a_member`, and the console stops reading that room and says so in plain words.

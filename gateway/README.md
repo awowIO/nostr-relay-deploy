@@ -30,8 +30,8 @@ environment.
 
 | Variable | Required | What it is |
 |---|---|---|
-| `PUBLIC_ORIGIN` | yes | The relay's public HTTPS origin, e.g. `https://relay.example.com`. The console, `/auth/*`, `/api/*` and `/mcp` are served here. Access tokens must name it, or it plus `/mcp`, in `aud`. A private gateway takes `<PUBLIC_ORIGIN>/mcp` alone. |
-| `RELAY_PUBLIC_URL` | yes | The relay's public WebSocket URL, e.g. `wss://relay.example.com`. Invite links name it, and so does every NIP-42 proof. |
+| `PUBLIC_ORIGIN` | yes | The relay's public HTTPS origin, e.g. `https://relay.example.com`. The console, `/auth/*`, `/api/*` and `/mcp` are served here, and a request whose `Host` names another host is answered 421 (see [Origins, company hosts and the tenant edge](#origins-company-hosts-and-the-tenant-edge)). Access tokens must name it, or it plus `/mcp`, in `aud`. A private gateway takes `<PUBLIC_ORIGIN>/mcp` alone. Everything the gateway hands out (the console's `mcp_url`, join links) names this origin. |
+| `RELAY_PUBLIC_URL` | yes | The relay's public WebSocket URL, e.g. `wss://relay.example.com`. Invite links name it, and so does every NIP-42 proof. It must be the URL the relay takes NIP-42 proofs for: ncli's `NCLI_NIP11_URL`, byte for byte. |
 | `RELAY_INTERNAL_URL` | no | Where the gateway dials the relay inside the cluster, e.g. `ws://nostr-relay:5500`. If set, hosted homes dial it, with `allow_cleartext` and `relay_auth_url = RELAY_PUBLIC_URL`. Every token that leaves the gateway declares `RELAY_PUBLIC_URL` alone. |
 | `OIDC_ISSUER` | yes | The provider's issuer, compared byte for byte with `iss`. The gateway fetches the JWKS from `<issuer>/.well-known/jwks.json` and exchanges codes at `<issuer>/oauth2/token`. |
 | `OIDC_AUTH_ORIGIN` | no | The origin browsers are sent to (`<origin>/oauth2/auth`), when another host fronts the issuer. Defaults to the issuer. |
@@ -55,6 +55,9 @@ environment.
 | `CROSSWIRE_META_KEYS` | no | nostr-mailbox's own: the only `meta` keys a post carries. The gateway sets it while it serves, to every key but `machine`, because nostr-mailbox would otherwise stamp each hosted post with the gateway's host name. Set it to narrow the keys further. A value that names `machine` stops the process. |
 | `ALLOWED_EMAIL_DOMAINS` | no | Makes the relay private (see [Private relays](#private-relays)). Domains, separated by commas or spaces, e.g. `example.com, example.org`. A person is admitted when the provider vouches for an address at one of them exactly. A subdomain is admitted only if it is listed too. Set but empty, the gateway does not start. |
 | `ALLOWED_EMAILS` | no | Makes the relay private. Whole addresses, e.g. `guest@example.org`, admitted on the same terms. Set either variable, or both. Set but empty, the gateway does not start. |
+| `LEGACY_PUBLIC_ORIGINS` | no | Origins the gateway also answers on while clients move off them, separated by commas or spaces, e.g. a shared host the company used before it had its own. Each one is a whole front door of its own (see [Origins, company hosts and the tenant edge](#origins-company-hosts-and-the-tenant-edge)). None may share a host and port with `PUBLIC_ORIGIN` or with another. Set but empty, the gateway does not start. |
+| `TENANT_WIRE_DOMAIN` | no | Makes the gateway one company's Crosswire host: the parent of the per-company hosts, e.g. `app.example.com`. `PUBLIC_ORIGIN` must then be `https://<company>-wire.<TENANT_WIRE_DOMAIN>`, `RELAY_PUBLIC_URL` exactly `wss://<company>-wire.<TENANT_WIRE_DOMAIN>`, and the gateway private. Set but empty, the gateway does not start. |
+| `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY`, `TENANT_CONTAINER_ID` | no, but all three or none | Behind a tenant edge: the edge's Ed25519 public keys (64 hex each, separated by commas or spaces, more than one while it rotates), the company's access policy (`sso`, `sso+network` or `private`) and the company container this gateway serves. Every request but `/healthz` must then carry the edge's attestation (see [The tenant edge's attestation](#the-tenant-edges-attestation)). One or two of them set, the gateway does not start. |
 | `TRUSTED_ROOM_AUTHORITIES` | no | Private gateways only: keeper keys (`npub1…` or 64 hex, separated by commas or spaces) whose signed grants are redeemed for rooms no account of this gateway created. Unset, a private gateway takes no such grant. Set but empty or malformed, the gateway does not start. |
 
 A value that is missing or malformed stops the process with a message naming it.
@@ -70,7 +73,8 @@ none of them would read the others' posts as a peer's.
 
 - Register one confidential client for the gateway, with redirect URI
   `<PUBLIC_ORIGIN>/auth/callback`, scopes `openid email profile`, and audience
-  `<PUBLIC_ORIGIN>/mcp`. A browser sign-in asks for that one audience alone, as `audience` and
+  `<PUBLIC_ORIGIN>/mcp`. With `LEGACY_PUBLIC_ORIGINS`, register `<origin>/auth/callback` and
+  `<origin>/mcp` for each of them too: a sign-in returns to the origin it started at. A browser sign-in asks for that one audience alone, as `audience` and
   as RFC 8707 `resource`: a provider that grants one audience per authorization refuses a
   request that names two (`invalid_target`) at its consent step, and the person never comes
   back.
@@ -172,12 +176,87 @@ On private HTTPS gateways the browser cookies are `__Host-cw_oauth` and `__Host-
 `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`. The host prefix keeps sibling domains from
 setting either cookie.
 
+### Origins, company hosts and the tenant edge
+
+- **Every request names one origin the gateway serves.** Its `Host` header (HTTP/2's
+  `:authority`) must name the host and port of `PUBLIC_ORIGIN` or of one of
+  `LEGACY_PUBLIC_ORIGINS`, in any case, with the scheme's default port spelled out or left out.
+  Anything else is answered `421` `misdirected_request` before any route runs. That includes a
+  second `Host` header, a trailing dot, userinfo and a path. A connection a client reuses for
+  another host under one wildcard certificate (HTTP/2 coalescing) reaches nothing. So does a
+  host a proxy routes here by mistake. `GET /healthz` alone answers on any `Host`, because the
+  kubelet probes the pod at its own address. The proxy in front must pass the client's `Host` on
+  unchanged, which Traefik and Caddy do by default.
+- **The request then acts for that origin alone.** Its `Origin` check takes that origin, so a page
+  of the gateway's other origin is another site. Its RFC 9728 metadata, OpenAPI `servers` and
+  `WWW-Authenticate` name that origin's `/mcp`. A bearer must name that origin (or its `/mcp`;
+  on a private gateway its `/mcp` alone), so a token for another served origin is a `401`
+  challenge. A sign-in started there asks for that origin's `/mcp` and returns to its
+  `/auth/callback`. Its session cookie holds at that origin alone. A session from before
+  sessions named their origin counts as `PUBLIC_ORIGIN`'s.
+- **A company's own Crosswire host.** With `TENANT_WIRE_DOMAIN` set, the gateway serves one
+  company. Its `PUBLIC_ORIGIN` is `https://<company>-wire.<TENANT_WIRE_DOMAIN>`: one DNS label,
+  lowercase, with no port. The single-label wildcard certificate for `*.<TENANT_WIRE_DOMAIN>`
+  covers it beside the company's workspace host `<company>.<TENANT_WIRE_DOMAIN>`. Its
+  `RELAY_PUBLIC_URL` is exactly `wss://` on that host, with no port, path or trailing slash.
+  The gateway must be private, and `ALLOWED_EMAIL_DOMAINS` / `ALLOWED_EMAILS` list that
+  company's own domains and people: every company signs in with the same provider, so a public
+  tenant gateway would give anyone an account on this company's relay. A company slug that
+  ends in `-wire` is refused, because its workspace host would be another company's Crosswire
+  host. Whoever hands out slugs must reserve that suffix. No legacy origin may sit under
+  `TENANT_WIRE_DOMAIN`, where every host is some company's.
+- **The relay checks NIP-42, not the gateway.** ncli takes proofs for the one URL it knows itself
+  by (`NCLI_NIP11_URL`). The gateway signs its hosted homes' proofs for `RELAY_PUBLIC_URL`, and
+  every invite and token it hands out names that URL. The two must be the same URL. A company's
+  relay is its own ncli StatefulSet, with its own store and
+  `NCLI_NIP11_URL = wss://<company>-wire.<TENANT_WIRE_DOMAIN>`, routed on that host for the
+  WebSocket and Blossom paths, beside this gateway's routes. If the two URLs differ, a sign-in
+  fails with 502 and no account joins the relay.
+- **Moving a relay to a company host.** One relay takes one NIP-42 URL, so its `NCLI_NIP11_URL`
+  and the gateway's `RELAY_PUBLIC_URL` move together. Members' CLI homes then sign the new URL:
+  set `relay_auth_url = "wss://<company>-wire.<TENANT_WIRE_DOMAIN>"` in their declarations. They
+  may keep dialling the old host while it still routes to the relay. Put the old origin in
+  `LEGACY_PUBLIC_ORIGINS` so MCP clients and browsers that know it keep working. An invite
+  minted before the move names the old relay URL and is refused as `foreign_relay`; mint it
+  again.
+
+### The tenant edge's attestation
+
+With `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY` and `TENANT_CONTAINER_ID` set, the edge
+that enforces the company's access policy also signs each request it forwards. The gateway checks
+that signature again, so a request that bypassed the edge, or that the edge routed to the wrong
+company, is refused here too. Every request but `GET /healthz` must carry exactly one
+`X-Ingress-Attestation` header, a JWT signed with one of the listed Ed25519 keys (`alg: EdDSA`),
+whose claims are:
+
+| Claim | Must be |
+|---|---|
+| `aud` | The origin the edge routed the request to, as one string, equal to the request's own origin. |
+| `exp`, `iat` | Present and current, with one second of leeway. The edge sets the lifetime; one request is enough. |
+| `container_id` | `TENANT_CONTAINER_ID`. |
+| `transport` | How the request reached the edge, and one the policy admits: `public` (public :443), `network` (public :443 from an allowlisted source network or with a managed client certificate), `privatelink` or `tailscale`. |
+| `tenant_id`, `policy_version` | Present. They are logged with every refusal. |
+
+| `TENANT_ACCESS_POLICY` | Admits |
+|---|---|
+| `sso` | `public`, `network`, `privatelink`, `tailscale` |
+| `sso+network` | `network`, `privatelink`, `tailscale` |
+| `private` | `privatelink`, `tailscale` |
+
+A refusal is a 403 `{error, message}` before any route runs. `error` is `ingress_unattested` (no
+header, two, a signature by no listed key, a wrong `aud`, an expired token or a missing claim),
+`wrong_container` or `transport_not_permitted`. The `Host` is checked first, so a misdirected
+request is 421 whatever it carries. The edge must strip any `X-Ingress-Attestation` a client
+sends. This check never runs in report-only mode, so while the edge runs a tightened policy in
+report-only mode, keep `TENANT_ACCESS_POLICY` at the policy still enforced. Change it when
+enforcement starts. With none of the three set, the header is ignored.
+
 ## Routes
 
 | Route | |
 |---|---|
 | `GET /healthz` | `{ok: true}` |
-| `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata for `<PUBLIC_ORIGIN>/mcp` |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata for `<origin>/mcp` of the origin asked |
 | `GET /auth/login` | 302 to the provider with PKCE S256, a single-use `state` bound to this browser by a cookie (`cw_oauth`: HttpOnly, SameSite=Lax, Secure on HTTPS, `Path=/auth`), a `nonce`, and one audience, `<PUBLIC_ORIGIN>/mcp` |
 | `GET /auth/callback` | Exchanges the code, checks the ID token (signature, `iss`, `aud`, `exp`, `nonce`), on a private relay checks the address, provisions the account, sets `cw_session` (HttpOnly, SameSite=Lax, Secure on HTTPS), and redirects to `/#relay`. A sign-in that cannot finish ends on a page that says why, with Try again and a link back to the console. The page runs no script and loads nothing. |
 | `POST /auth/logout` | Clears the session, then redirects to `/#relay`. |
@@ -198,7 +277,7 @@ setting either cookie.
 | `GET /openapi.json`, `POST /tools/<tool>` | The same tools as OpenAPI operations, under the same bearer checks. |
 
 A `POST` to `/api/*` or `/auth/logout`, a room's messages read (`GET` included) and a room's
-access read need either an `Origin` equal to `PUBLIC_ORIGIN`, or no `Origin` and an
+access read need either an `Origin` equal to the request's own origin, or no `Origin` and an
 `X-Crosswire-Requested-With` header. A room route answers only for a room whose owner is the
 session's subject: a room of another account, a malformed name and no room at all get the same
 404. A route that changes who is in a room, or mints an invite into it, answers 403 `not_keeper`
@@ -279,7 +358,8 @@ keeps no symbolic link: a home that is a link, or holds one, refuses the poll wi
 Build the image as the Dockerfile header shows, run it as UID 65532 with a volume at `/data`
 (and `HOMES_DIR` on a memory-backed tmpfs), and route these paths of the relay's public host to
 its port 8080: `/auth/`, `/api/`, `/mcp`, `/openapi.json`, `/tools/` and
-`/.well-known/oauth-protected-resource`. `/healthz` answers health probes. The Kubernetes and
+`/.well-known/oauth-protected-resource`, passing the client's `Host` on unchanged. Route those
+of each `LEGACY_PUBLIC_ORIGINS` host too. `/healthz` answers health probes on any `Host`. The Kubernetes and
 Compose templates in this repository do not deploy the gateway or route to it; add the
 Deployment, Service and routes yourself.
 

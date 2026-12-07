@@ -1,19 +1,22 @@
 """Sign-in with the operator's OpenID Connect provider (Ory Hydra or any OIDC server).
 
 Browser: `authorize_url` sends the person to `<OIDC_AUTH_ORIGIN>/oauth2/auth` with PKCE S256,
-a single-use `state`, a `nonce` and one audience, PUBLIC_ORIGIN/mcp; `exchange_code` trades the code at
-`<OIDC_ISSUER>/oauth2/token` (client_secret_basic); `Verifier.id_token` checks the ID token
-against the provider's JWKS. MCP and OpenAPI clients: `Verifier.access_token` checks a JWT
-bearer the same way, for this gateway's audience. The gateway then keeps its own signed
-session cookie (`SessionCodec`); it never sees a password.
+a single-use `state`, a `nonce` and one audience, `<origin>/mcp`, where `<origin>` is the served
+origin the sign-in started at (PUBLIC_ORIGIN, or a legacy one: gateway/perimeter.py), and its
+redirect URI `<origin>/auth/callback`; `exchange_code` trades the code at
+`<OIDC_ISSUER>/oauth2/token` (client_secret_basic) with that same redirect URI;
+`Verifier.id_token` checks the ID token against the provider's JWKS. MCP and OpenAPI clients:
+`Verifier.access_token` checks a JWT bearer the same way, for the audience of the origin it was
+presented at. The gateway then keeps its own signed session cookie (`SessionCodec`); it never
+sees a password.
 
 What is checked on every JWT: the signature by a key of `<OIDC_ISSUER>/.well-known/jwks.json`
 (found by `kid`), `iss` equal to OIDC_ISSUER byte for byte, `exp` (and `nbf`/`iat` when
 present, within one NumericDate tick: CLOCK_LEEWAY_S), `sub` present, and `aud`: the client id
-for an ID token; for an access token PUBLIC_ORIGIN or PUBLIC_ORIGIN/mcp, and nothing else, and on a
-private gateway PUBLIC_ORIGIN/mcp alone, with `iat` required (its revocation cutoff reads it). A JWKS
-that cannot be fetched is an outage, not a bad token: it propagates as
-`PyJWKClientConnectionError` and is never answered with a 401.
+for an ID token; for an access token `<origin>` or `<origin>/mcp` of the origin it was
+presented at, and nothing else, and on a private gateway `<origin>/mcp` alone, with `iat`
+required (its revocation cutoff reads it). A JWKS that cannot be fetched is an outage, not a
+bad token: it propagates as `PyJWKClientConnectionError` and is never answered with a 401.
 
 `email` and `email_verified` are read as a pair, from the same set of claims: the top level, or
 for an access token that names no email at the top level, Hydra's `ext`. A verified flag in one
@@ -74,28 +77,30 @@ def pkce_pair() -> tuple[str, str]:
     return verifier, _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
 
 
-def authorize_url(settings: Settings, *, state: str, nonce: str, challenge: str) -> str:
-    """The provider's authorization endpoint at its branded origin. It asks for exactly one
-    audience, PUBLIC_ORIGIN/mcp: Hydra's `audience` and RFC 8707's `resource` name the same
-    resource, the one the RFC 9728 metadata advertises. An issuer that grants one audience per
-    authorization refuses a request naming two at its consent step (400 `invalid_target`), and
-    the person never comes back. The gateway reads only the ID token of this sign-in; the
+def authorize_url(settings: Settings, *, origin: str, state: str, nonce: str, challenge: str) -> str:
+    """The provider's authorization endpoint at its branded origin, for a sign-in started at
+    `origin`. It asks for exactly one audience, `<origin>/mcp`: Hydra's `audience` and RFC
+    8707's `resource` name the same resource, the one that origin's RFC 9728 metadata
+    advertises. An issuer that grants one audience per authorization refuses a request naming
+    two at its consent step (400 `invalid_target`), and the person never comes back. The gateway reads only the ID token of this sign-in; the
     access token beside it is one `Verifier.access_token` would admit at /mcp."""
     query = urlencode({
         "response_type": "code", "client_id": settings.oidc_client_id,
-        "redirect_uri": settings.redirect_uri, "scope": BROWSER_SCOPE, "state": state, "nonce": nonce,
+        "redirect_uri": settings.redirect_uri_at(origin), "scope": BROWSER_SCOPE, "state": state, "nonce": nonce,
         "code_challenge": challenge, "code_challenge_method": "S256",
-        "audience": settings.mcp_url, "resource": settings.mcp_url})
+        "audience": settings.mcp_url_at(origin), "resource": settings.mcp_url_at(origin)})
     return f"{settings.oidc_auth_origin.rstrip('/')}/oauth2/auth?{query}"
 
 
-async def exchange_code(settings: Settings, client: httpx.AsyncClient, *, code: str, verifier: str) -> dict:
-    """The provider's token response for `code`. The client authenticates with HTTP Basic,
+async def exchange_code(settings: Settings, client: httpx.AsyncClient, *, origin: str, code: str,
+                        verifier: str) -> dict:
+    """The provider's token response for `code`, from a sign-in whose callback came back to
+    `origin` (its redirect URI, RFC 6749 §4.1.3). The client authenticates with HTTP Basic,
     each part form-encoded first (RFC 6749 §2.3.1)."""
     response = await client.post(
         f"{settings.oidc_base}/oauth2/token",
         auth=(quote(settings.oidc_client_id, safe=""), quote(settings.oidc_client_secret, safe="")),
-        data={"grant_type": "authorization_code", "code": code, "redirect_uri": settings.redirect_uri,
+        data={"grant_type": "authorization_code", "code": code, "redirect_uri": settings.redirect_uri_at(origin),
               "code_verifier": verifier},
         headers={"Accept": "application/json"})
     try:
@@ -173,16 +178,19 @@ class Verifier:
         return Claims(sub=claims["sub"], email=email, name=_text(claims.get("name")),
                       expires_at=int(claims["exp"]), email_verified=verified)
 
-    def access_token(self, token: str) -> Claims:
-        """A bearer for /mcp or /tools: its `aud` names this gateway (PUBLIC_ORIGIN, its /mcp,
-        or both; a private gateway: its /mcp alone) and nothing else. A token that also names another resource was granted for
-        that one too, and is refused here: admitting it would let a grant made to any of the
-        issuer's resources be replayed against this one. Hydra puts the consent session's
+    def access_token(self, token: str, *, origin: str) -> Claims:
+        """A bearer for /mcp or /tools presented at the served `origin`: its `aud` names that
+        origin (the origin, its /mcp, or both; a private gateway: its /mcp alone) and nothing
+        else, so a token for another of this gateway's origins is refused too. A token that
+        also names another resource was granted for that one too, and is refused here:
+        admitting it would let a grant made to any of the issuer's resources be replayed
+        against this one. Hydra puts the consent session's
         claims under `ext` unless they are mirrored to the top level."""
-        claims = self._decode(token, audience=self.settings.audiences,
+        audiences = self.settings.audiences_at(origin)
+        claims = self._decode(token, audience=audiences,
                               required=["iat"] if self.settings.admission.restricted else [])
         named = claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
-        foreign = [aud for aud in named if aud not in self.settings.audiences]
+        foreign = [aud for aud in named if aud not in audiences]
         if foreign:
             raise jwt.InvalidAudienceError(f"the token is also for {', '.join(map(str, foreign))}: a token for "
                                            "this gateway names it alone")
