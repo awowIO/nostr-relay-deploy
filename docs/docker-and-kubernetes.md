@@ -84,8 +84,8 @@ repository root unless a step names another directory.
    dropping a socket.
 
    The console needs `[console]` in the configuration. `title` names its header and page
-   (`""` shows `relay_name`), and `landing` is the tab a bare address opens (`"viewer"` or
-   `"relay"`). `request_access_url` (`""` for none) shows a visitor without an invite where
+   (`""` shows `relay_name`), and `landing` is the tab a bare address opens (`"viewer"`,
+   `"relay"` or `"switchboard"`). `request_access_url` (`""` for none) shows a visitor without an invite where
    to ask for one: an `https://` URL or a `mailto:` address. `extra_script` (`{}` for none)
    loads one more script, `{ src = "https://…", origins = [...], frame_origins = [...] }`.
    Its `origins` must include the origin of `src`, and they are added to the policy's script,

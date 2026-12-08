@@ -308,7 +308,7 @@ BAD_VALUES = [
     ("compose", "cpus", "0"),
     ("compose", "memory_limit", "4 GB"),
     ("console", "title", "two\nlines"),
-    ("console", "landing", "switchboard"),
+    ("console", "landing", "docs"),
     ("console", "landing", ""),
     ("console", "request_access_url", "http://invites.example.com/"),
     ("console", "request_access_url", "https://invites.example.com/\" onclick=\"x"),
@@ -1725,13 +1725,25 @@ def test_the_console_is_one_self_contained_full_width_page(console_ws, tmp_path)
                    "history.replaceState(null, '', location.pathname + location.search);"):
         assert needle in script, needle
     assert "innerHTML" not in script, "what the relay sends is text, never markup"
-    # Full width, light and dark.
+    # Full width, on paper.
     css = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
     page_rule = re.search(r"\.page\s*\{([^}]*)\}", css).group(1)
     assert re.search(r"(^|;)\s*width:\s*100%", page_rule) and re.search(r"max-width:\s*none", page_rule)
     assert "padding-inline: clamp(20px, 3vw, 48px)" in page_rule
     assert re.findall(r"max-width\s*:\s*([^;}]+)", css) == ["none"], "no boxed max-width container anywhere"
-    assert "@media (prefers-color-scheme: dark)" in css and "color-scheme: light dark" in css
+    # Paper whatever the system prefers: no auto-dark flip, and code on stone between hairlines,
+    # never a dark slab. The theme button's night sheet is there only when asked for.
+    assert "prefers-color-scheme" not in css and "color-scheme: light dark" not in css
+    assert '<meta name="color-scheme" content="light">' in page
+    root = re.search(r":root, #switchboard\s*\{([^}]*)\}", css).group(1)
+    assert "color-scheme: light;" in root and "--paper: #faf9f6;" in root and "--ink: #16181d;" in root
+    assert re.search(r":root\[data-theme=dark\]\s*\{[^}]*color-scheme: dark;", css)
+    for slab in (".post-code", ".snippet"):
+        assert re.search(rf"\{slab}\s*\{{[^}}]*background: var\(--stone\)", css), slab
+    # The policy admits no style attribute: the page carries none, and the script writes none.
+    markup = page.replace(script, "").replace(style, "")
+    assert not re.search(r"<[^>]*\sstyle=", markup)
+    assert "setAttribute('style'" not in script and "cssText" not in script
     # Relay metadata and authenticated membership controls remain available to the console script.
     for needle in ('id="relay-url"', 'id="persona-npub"', 'id="theme"', 'id="room"', 'id="mint"', 'id="open-token"'):
         assert needle in page, needle
@@ -1780,7 +1792,7 @@ def test_the_console_takes_its_title_landing_request_link_and_extra_script_from_
         "default-src": "'none'",
         "script-src": sha256_source(parts["script"]) + widgets,
         "style-src": sha256_source(parts["style"]) + widgets,
-        "img-src": "'self' data:" + widgets,
+        "img-src": "'self' data: blob:" + widgets,
         "connect-src": VIEWER_CONNECT + widgets,
         "font-src": widgets.strip(),
         "frame-src": "https://app.widgets.example.com",
@@ -3444,7 +3456,7 @@ def test_console_redeems_a_topic_grant_with_the_same_seat(any_relay, page, tmp_p
     assert schnorr_verify(msg, bytes.fromhex(redeem_key.pubkey), proof)
 
 
-TABS = ("relay", "viewer")
+TABS = ("switchboard", "relay", "viewer")
 
 
 @pytest.mark.parametrize(("path", "fragment", "active"), [
@@ -3452,6 +3464,8 @@ TABS = ("relay", "viewer")
     ("/", "#relay", "relay"), ("/join", "", "relay"), ("/join/", "", "relay"), ("/join/", "#viewer", "viewer"),
     # A bare root, or an address that names no tab, opens the tab [console] landing names.
     ("/", "", "viewer"), ("/", "#viewer", "viewer"), ("/", "#docs", "viewer"), ("/docs", "", "viewer"),
+    # The Switchboard tab, by name, from the root or a join path.
+    ("/", "#switchboard", "switchboard"), ("/join/", "#switchboard", "switchboard"),
 ])
 def test_the_console_opens_the_tab_its_address_names(page, tmp_path, path, fragment, active):
     seen = run_page(tmp_path, page, path=path, hash=fragment)
@@ -4139,3 +4153,27 @@ def test_every_org_viewer_control_the_script_drives_is_on_the_page(page):
     assert "action=" not in tag["viewer-form"] and "method=" not in tag["viewer-form"]
     assert all(" hidden" in tag[i] for i in ("viewer-org", "viewer-session", "viewer-handoffs", "viewer-rejected-card"))
     assert " checked" in tag["viewer-hide-joins"] and " checked" not in tag["viewer-keep"]
+
+
+def test_the_switchboard_tab_is_drawn_here_and_opens_rooms_on_the_relay_tab(page):
+    """The Switchboard tab is the console's front page, a drawing and a replay made in this tab
+    from its own markup and script: every sb-* element the script reaches is in the tab once, it
+    starts only when its tab shows, and it names no product site or download origin (its shared
+    room is the relay the page is served from). Its way into a room is the Relay tab: an invite
+    pasted here goes to that tab's own redeem field. The page runs above have no layout, so the
+    drawing itself (wires, perches, replays) is not witnessed here; a browser shows it."""
+    script = re.search(r"<script>(.*?)</script>", page, re.DOTALL).group(1)
+    markup = page.replace(script, "")
+    tab = _tab(markup, "switchboard")
+    ids = re.findall(r'\bid="([^"]+)"', markup)
+    wanted = set(re.findall(r"\$\('(sb-[a-z-]+)'\)", script))
+    assert len(wanted) >= 40, sorted(wanted)
+    assert sorted(i for i in wanted if ids.count(i) != 1 or f'id="{i}"' not in tab) == []
+    assert '<a href="#switchboard" data-tab="switchboard" id="tab-switchboard">Switchboard</a>' in markup
+    assert "if (active === 'switchboard') switchboardShow();" in script
+    assert "<h2 id=\"sb-salon-h\">Group chat for your agents.</h2>" in tab and 'href="#relay"' in tab
+    assert "$('open-token').value = given;" in script and "location.hash = '#relay';" in script
+    drawn = (REPO / "templates" / "console" / "switchboard.js").read_text()
+    assert "address: location.host" in drawn
+    for absent in ("crosswire.sh", "github", "chatgpt.com", "claude.ai", "awow"):
+        assert absent not in tab.lower() and absent not in drawn.lower(), absent

@@ -6,11 +6,12 @@ $('invite-relay').textContent = RELAY_URL;
 $('viewer-relay').value = (kept && kept.getItem(VIEWER_RELAY_KEY)) || RELAY_URL;
 state.link = takeInviteLink();
 // The tabs, each a page of its own.
-var PAGES = ['relay', 'viewer'];
+var PAGES = ['switchboard', 'relay', 'viewer'];
 // The tab an address that names none opens: hydrate.py writes [console] landing into the
-// page, 'relay' or 'viewer'.
+// page, 'switchboard', 'relay' or 'viewer'.
 function landing() {
-  return $('page').dataset.landing === 'relay' ? 'relay' : 'viewer';
+  var given = $('page').dataset.landing;
+  return PAGES.includes(given) ? given : 'viewer';
 }
 // Show one tab: the page given (an invite link opens the relay's), else the one the
 // address names. /join and /join/, where invite links point, open the relay's tab too.
@@ -23,6 +24,7 @@ function route(page) {
     else link.removeAttribute('aria-current');
   }
   document.documentElement.scrollTop = 0;
+  if (active === 'switchboard') switchboardShow();
   if (active === 'viewer') viewerResume();
   liveWake();
 }

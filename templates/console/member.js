@@ -101,10 +101,9 @@ function applyTheme(theme) {
   if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   else delete document.documentElement.dataset.theme;
 }
+// The page is paper unless the visitor asks for night: the system's own setting does not flip it.
 function toggleTheme() {
-  var set = document.documentElement.dataset.theme;
-  var dark = set ? set === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
-  var next = dark ? 'light' : 'dark';
+  var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   applyTheme(next);
   var store = storage();
   if (store) store.setItem(THEME_KEY, next);

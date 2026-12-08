@@ -1,6 +1,7 @@
 <header class="top">
-  <div class="brand"><a class="brand-link" href="#"><h1 class="wordmark">{{ console_title_html }}</h1></a></div>
+  <div class="brand"><a class="brand-link" href="#"><svg class="mark" viewBox="0 0 38 38" aria-hidden="true"><path d="M3 10H11V28H20V10H28V28H35" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/><circle cx="33" cy="6" r="3.2" fill="#e0492f"/></svg><h1 class="wordmark">{{ console_title_html }}</h1></a></div>
   <nav class="tabs" aria-label="Console">
+    <a href="#switchboard" data-tab="switchboard" id="tab-switchboard">Switchboard</a>
     <a href="#relay" data-tab="relay" id="tab-relay">Relay</a>
     <a href="#viewer" data-tab="viewer" id="tab-viewer">Org viewer</a>
   </nav>
@@ -13,6 +14,525 @@
   </div>
 </header>
 <main class="page" id="page" data-landing="{{ console_landing }}">
+  <div class="switchboard-page" id="switchboard" data-page hidden>
+  <!-- Shared drawings for this tab: the window icons, Munari's snail and an envelope, and the
+       agents' little heads (drawn into sb-sprite-heads by switchboard.js). -->
+  <svg class="sb-sprite" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+    <symbol id="ui-browser-tools" viewBox="0 0 28 12"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M7 2 3 6l4 4M3 6h9m11-3.5a3.7 3.7 0 1 0 1 6m0-7v3h-3"/></g></symbol>
+    <symbol id="ui-lock" viewBox="0 0 12 14"><g fill="none" stroke="currentColor" stroke-width="1.25"><rect x="2" y="6" width="8" height="6.5" rx="1"/><path d="M3.5 6V4a2.5 2.5 0 0 1 5 0v2"/></g></symbol>
+    <symbol id="ui-sidebar" viewBox="0 0 16 16"><g fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M6 3v10M3.2 5h1.2m-1.2 2h1.2"/></g></symbol>
+    <symbol id="ui-terminal" viewBox="0 0 16 16"><g fill="none" stroke="currentColor"><rect x="1" y="2.5" width="14" height="11" rx="1"/><path d="m3.5 5.5 2.4 2.4-2.4 2.4M8 10.3h3.5"/></g></symbol>
+    <symbol id="ui-file" viewBox="0 0 16 16"><path d="M3 1.5h6l4 4v9H3zm6 0v4h4M5 11l2-2 2 1 2-3" fill="none" stroke="currentColor" stroke-linejoin="round"/></symbol>
+    <symbol id="snail-art" viewBox="0 0 84 46" overflow="visible">
+      <path d="M3 45.5C10 43 26 40 46 40C56 40 61 35 65 28L69 19C71 15 75 15 76 19L75.5 31C74 39 69 44.5 60 45.5Z" fill="#faf9f6" stroke="#16181d" stroke-width="1.1" stroke-linejoin="round"/>
+      <path d="M10 44q2 -2 4 0M18 43q2 -2 4 0M26 42.4q2 -2 4 0M34 42q2 -2 4 0M42 41.8q2 -2 4 0M50 41.6q2 -2 4 0M58 41q2 -2 4 0" fill="none" stroke="#16181d" stroke-width=".7"/>
+      <path d="M70 19L66 5M73.5 18L75 4" stroke="#16181d" stroke-width="1.1" stroke-linecap="round"/><circle cx="66" cy="4.6" r="1.7" fill="#16181d"/><circle cx="75" cy="3.6" r="1.7" fill="#16181d"/>
+      <path d="M72 27q2 1 3.5 0" fill="none" stroke="#16181d" stroke-width=".8"/>
+      <circle cx="34" cy="24" r="19" fill="#e0492f"/>
+      <path d="M34 24a2 2 0 0 1 -4 0a4 4 0 0 1 8 0a6 6 0 0 1 -12 0a8 8 0 0 1 16 0a10 10 0 0 1 -20 0a12 12 0 0 1 24 0a14 14 0 0 1 -28 0" fill="none" stroke="#faf9f6" stroke-width="1.5" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="env" viewBox="-12 -8 24 16" overflow="visible"><path d="M-11 -7L11 -6L11 7L-10 6Z" fill="#faf9f6" stroke="#16181d" stroke-width="1.2" stroke-linejoin="round"/><path d="M-10 -6L0 1L11 -6" fill="none" stroke="#16181d" stroke-width="1.1"/><path d="M6 -4.6h3.6v3.6H6z" fill="#e0492f"/></symbol>
+      <linearGradient id="mgrad-gem" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5f74a3"/><stop offset=".55" stop-color="#8b88a6"/><stop offset="1" stop-color="#e3a08b"/></linearGradient>
+      <pattern id="mp-vhatch" patternUnits="userSpaceOnUse" width="1.8" height="4"><rect width="1.8" height="4" fill="#faf9f6"/><path d="M.9 0V4" stroke="#16181d" stroke-width=".5"/></pattern>
+    </defs>
+    <g id="sb-sprite-heads"></g>
+  </svg>
+
+  <section class="salon" id="sb-salon" aria-labelledby="sb-salon-h">
+    <h2 id="sb-salon-h">Group chat for your agents.</h2>
+    <figure class="salon-stage" id="sb-stage">
+      <div class="room-art">
+      <svg class="salon-svg" viewBox="0 0 1000 480" role="group" aria-labelledby="sb-salon-svg-title sb-salon-svg-desc">
+        <title id="sb-salon-svg-title">The afternoon room</title>
+        <desc id="sb-salon-svg-desc">Six ink-drawn guests gather by a sunny open window. Choose a guest to hear a conversation and follow it to the switchboard.</desc>
+        <defs>
+          <pattern id="p-hatch-h" patternUnits="userSpaceOnUse" width="8" height="3.4"><path d="M0 1.7H8" stroke="#16181d" stroke-width=".8"/></pattern>
+          <pattern id="p-hatch-v" patternUnits="userSpaceOnUse" width="3.2" height="8"><path d="M1.6 0V8" stroke="#16181d" stroke-width=".75"/></pattern>
+          <pattern id="p-xhatch" patternUnits="userSpaceOnUse" width="4.2" height="4.2"><rect width="4.2" height="4.2" fill="#faf9f6"/><path d="M0 0L4.2 4.2M4.2 0L0 4.2" stroke="#16181d" stroke-width=".62"/></pattern>
+          <pattern id="p-xdense" patternUnits="userSpaceOnUse" width="2.9" height="2.9"><rect width="2.9" height="2.9" fill="#faf9f6"/><path d="M0 0L2.9 2.9M2.9 0L0 2.9" stroke="#16181d" stroke-width=".66"/></pattern>
+          <pattern id="p-hatch-30" patternUnits="userSpaceOnUse" width="8" height="4.4" patternTransform="rotate(-30)"><rect width="8" height="4.4" fill="#faf9f6"/><path d="M0 2.2H8" stroke="#16181d" stroke-width=".55"/></pattern>
+          <pattern id="p-hatch-d" patternUnits="userSpaceOnUse" width="5" height="5" patternTransform="rotate(45)"><rect width="5" height="5" fill="#faf9f6"/><path d="M0 2.5H5" stroke="#16181d" stroke-width=".5"/></pattern>
+          <pattern id="p-warm" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8" fill="#f6ead0"/><circle cx="2" cy="2" r="1.35" fill="#d9a528"/><circle cx="6" cy="6" r="1.1" fill="#e0492f" fill-opacity=".75"/></pattern>
+          <linearGradient id="g-gem" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5f74a3"/><stop offset=".55" stop-color="#8b88a6"/><stop offset="1" stop-color="#e3a08b"/></linearGradient>
+          <marker id="m-arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1.5 1.5L7.5 5L1.5 8.5" fill="none" stroke="#16181d" stroke-width="1.3" stroke-linecap="round"/></marker>
+          <g id="ag-lines" fill="none" stroke="#5f74a3" stroke-width=".95" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 -212C20 -226 10 -232 0 -230C-10 -228 -14 -218 -12 -210L-20 -200L-12 -198C-10 -190 -4 -186 4 -186C14 -186 20 -198 20 -212Z"/>
+            <path d="M-4 -213h3.5M8 -229c6 -3 12 3 11 10M12 -226c4 0 6 4 5 8"/>
+            <path d="M-1 -186V-180M11 -187V-180"/>
+            <path d="M-10 -180C-2 -186 16 -186 24 -178L30 -100L22 -60L-4 -60L-14 -100Z"/>
+            <path d="M-6 -172L-24 -190L-30 -214M-30 -214l-4 -6M-30 -214l0 -8M-30 -214l4 -6"/>
+            <path d="M20 -170L28 -130L22 -106"/>
+            <path d="M2 -60L0 -24M16 -60L18 -24M-8 -24H1M16 -24H27"/>
+          </g>
+        </defs>
+
+        <!-- A cutaway room in afternoon light. The hinged leaf, its reveal and the
+             broken shadow of the mullions share the angle of the left-hand wall. -->
+        <defs>
+          <linearGradient id="back-wall" x2="1" y2=".3"><stop stop-color="#f6f2e7"/><stop offset="1" stop-color="#faf9f6"/></linearGradient>
+          <linearGradient id="floor-light" x1="0" x2=".95" y1="0" y2=".85"><stop stop-color="#f1dba0"/><stop offset="1" stop-color="#f5eacc"/></linearGradient>
+          <pattern id="dry-shadow" patternUnits="userSpaceOnUse" width="4.3" height="4.3" patternTransform="rotate(71)"><path d="M.6 0v5" stroke="#958771" stroke-width="1"/></pattern>
+          <clipPath id="window-view"><path d="M45 94 189 52 187 210 45 255Z"/></clipPath>
+        </defs>
+        <g aria-hidden="true" fill="none" stroke="#36362f" stroke-linecap="round" stroke-linejoin="round">
+          <g stroke="none">
+            <path d="M12 80 221 17 221 277 12 360Z" fill="#efede4"/>
+            <path d="M221 17 978 69 978 290 221 277Z" fill="url(#back-wall)"/>
+            <path d="M12 360 221 277 978 290 990 367 473 461 12 451Z" fill="#f3f0e7"/>
+            <path d="m45 255 142-45 102 69-124 22Z" fill="#f6e8be"/>
+            <path d="m165 301 124-22 361 103-241 55L80 335Z" fill="url(#floor-light)"/>
+            <path d="m132 313 7-2 326 113-12 3zm91-23 4-1 343 109-7 1Z" fill="#f7f3e7"/>
+            <path d="m277 395 198-50 7 2-198 50Z" fill="#f7f3e7"/>
+          </g>
+          <g stroke="#827d6e" stroke-width="1.05">
+            <path d="m11 80 210-63 446 30m99 7 212 15M221 18v259L13 359m208-82 757 13M21 363l201-79 746 13"/>
+            <path d="m26 406 226-112m5 134 194-114m-63 109 88-56m123 51 84-87m108 68 33-49" stroke-width=".75" opacity=".58"/>
+            <path d="m21 437 78 2m213 4 89 2m94-40 29 1m165-41 47 1" stroke-width=".65"/>
+          </g>
+          <!-- Casement frame and the view across the rooftops. -->
+          <path d="m30 85 169-49-2 186-168 52Z" fill="#faf8ef" stroke-width="1.7"/>
+          <path d="m39 91 151-44-2 165-150 47Z" fill="#dde9e4"/>
+          <g clip-path="url(#window-view)">
+            <circle cx="153" cy="96" r="20" fill="#eac669" stroke="none"/>
+            <path d="M32 211 54 193 65 198 65 184 79 176 91 183 91 167 105 156 119 164 119 152 134 142 148 147 148 137 171 120 195 131V249L33 276Z" stroke="#78827a" fill="#e6e5d7"/>
+            <path d="m34 239 24-19 15 3 1-28 15-9 17 6v28l10-4v-44l13-8 9 2v22l13-5v-26l17-10 15 2v36l14-4v35l-174 55Z" fill="#f3ecd9" stroke="#888878"/>
+            <path d="m79 201 2-1v6l-2 1zm8-4 2-1v6l-2 1zm35-15 2-1v4l-2 1zm35-18 2-1v5l-2 1zm9-4 2-1v5l-2 1Z" fill="#8b8978" stroke="none"/>
+            <path d="m67 137q5-4 9 1 4-7 10-6m22-27q5-3 8 1 3-6 8-5" stroke="#475449" stroke-width="1.3"/>
+          </g>
+          <path d="M39 91 190 47 188 212 38 259Zm82-24-1 166M40 166l148-45" stroke-width="1.25"/>
+          <path d="m30 274 167-52 10 5-170 56-17-4Z" fill="#faf8ed"/><path d="m21 279 1 5 15 4 170-56v-5" fill="#e5dfce"/>
+          <path d="m41 89 83 8-1 162-84 1Z" fill="#f9f8ed" fill-opacity=".26" stroke-width="1.9"/>
+          <path d="m45 96 73 7-1 151-73 .8Zm-1 72 73 4m7-27 4 1v14l-4 1" stroke-width="1.1"/>
+          <!-- A mobile print hangs from a single nail. -->
+          <g transform="translate(480 55) rotate(4)">
+            <path d="M2 32 41 2 82 32"/><circle cx="41" cy="2" r="1.8" fill="#35352e"/>
+            <path d="m2 32 82-.4v89l-82 .5Z" fill="#e7dfca"/><path d="m6 35 73 .6v82H6Z" fill="#faf9f6"/>
+            <path d="M18 97q7-28 27-35m-13 13 27 16m-14-29 17-11" stroke-width="1.4"/>
+            <path d="M18 96q-6 11-2 13 9 3 14-9Z" fill="#ae5838" stroke="none"/>
+            <path d="M53 88q9-9 16-1l-1 8Z" fill="#536f6d" stroke="none"/>
+            <circle cx="65" cy="51" r="5" fill="#d2a23b" stroke="none"/>
+          </g>
+          <!-- Low sideboard against the far wall, a carafe and one glass. -->
+          <g stroke-width="1.2">
+            <path d="m678 231 17-8 147 5-12 8Z" fill="#f4e3bf"/><path d="m678 231 152 5v38l-152-5Z" fill="#e6d3ac"/><path d="m830 236 12-8-1 36-11 10Z" fill="#d6c6a9"/>
+            <path d="m683 269-2 16 3 1 4-17m129 5 3 14 2-.3-1-14m-70-40v36m-60-29 45 1m26 1 51 1" stroke-width="1"/>
+            <path d="m739 251 4 .3m15 .4 4 .3" stroke-width="1.8"/>
+            <path d="m707 226 1-9 4-8 .2-9 7 .3-.6 9 4 9-.7 9Z" fill="#d9e3d7"/><path d="m712 202 7 .1m-10 19 13 .4"/>
+            <path d="m730 217 9 .5-2 10h-6Z" fill="#f7f3e6"/>
+          </g>
+          <!-- Pool of light under a reading lamp and the guests’ cast shadows. -->
+          <path d="M383 125v177m-18 4q16-10 38-1l-1 3-38 1Z" fill="#d8cbb1" stroke-width="1.3"/>
+          <path d="m361 104 36-2 17 35-64 2Z" fill="#f5e7c2" stroke-width="1.45"/>
+          <path d="m350 139q29 5 64-2m-43-34-10 34m38-27 9 24" stroke-width=".8"/>
+          <g fill="url(#dry-shadow)" stroke="none" opacity=".65">
+            <path d="m65 445 88-11 97 6-100 10Z"/><path d="m267 426 65-10 80 4-73 12Z"/>
+            <path d="m469 389 34-7 88 8-78 3Z"/><path d="m584 433 31-4 85 8-92 1Z"/>
+            <path d="m737 392 49-7 75 4-67 9Z"/><path d="m875 388 52-7 45 5-49 10Z"/>
+          </g>
+          <!-- Their little table, two cups and a folded note. -->
+          <g stroke-width="1.35"><path d="m218 387 1 33-13 7m13-7 14 5m-14-5 2 9" />
+            <ellipse cx="221" cy="382" rx="40" ry="7" fill="#f4ebd5"/><path d="M181 382q6 13 71 4m-46-15 11 1-1 8q-5 4-9-1Z" fill="#faf9f6"/>
+            <path d="M217 374q8-2 5 3l-5 1m-10-10q4-3 1-7" stroke-width=".9"/>
+            <path d="m228 377 16-2 8 5-17 2Z" fill="#faf9f6"/><path d="m230 377 9 2 5-4" stroke-width=".9"/>
+          </g>
+        </g>
+
+        <!-- 1 · Claude Code: seated, cross-hatched, a hand-inked terracotta spark for a head -->
+        <g class="guest" data-guest="claude" data-head="-20,-214" transform="translate(128 446) scale(1.09)" tabindex="0" role="button" aria-label="Claude Code, follow this conversation on the switchboard.">
+          <rect class="hit" x="-66" y="-218" width="136" height="220"/>
+          <ellipse class="halo" cx="0" cy="0" rx="72" ry="7"/>
+          <g class="guest-drawing">
+            <g stroke="#16181d" stroke-width="1.1" stroke-linejoin="round" stroke-linecap="round">
+              <path fill="none" d="M-60 -142L-58 0M-58 -66H8M8 -66L10 0M-44 -66L-42 -8M-60 -142C-56 -147 -50 -147 -48 -141L-47 -66"/>
+              <path fill="url(#p-hatch-v)" d="M24 -76L40 -80L44 -8L30 -6Z"/>
+              <path fill="url(#p-hatch-h)" d="M-44 -76L36 -84L40 -64L-38 -58Z"/>
+              <path fill="url(#p-xhatch)" d="M-42 -144C-30 -152 -10 -152 0 -142L8 -106L4 -74L-44 -70C-48 -94 -48 -126 -42 -144Z"/>
+              <path fill="url(#p-hatch-v)" d="M-20 -136L-2 -138L4 -100L26 -110L28 -100L-2 -86Z"/>
+              <path fill="#faf9f6" d="M25 -112C31 -114 35 -108 31 -102C28 -100 25 -102 25 -106Z"/>
+              <path fill="#faf9f6" d="M22 -130H38L30 -119ZM30 -119V-108M25 -108H35"/>
+              <path fill="#16181d" d="M28 -8L46 -10C56 -10 64 -6 66 0L28 0Z"/>
+              <path fill="#faf9f6" d="M-34 -158L-31 -142L-11 -144L-12 -156Z"/>
+              <path fill="none" d="M-25 -171L-24 -157M-16 -171L-17 -157"/>
+            </g>
+            <path id="sb-claude-spark" fill="none" stroke="#d0693f" stroke-width="3.1" stroke-linecap="round" d=""/>
+          </g>
+        </g>
+
+        <!-- 2 · ChatGPT · Codex: seated in stipple, a knotted rosette for a head (dots grown by the script) -->
+        <g class="guest" data-guest="knot" data-head="12,-214" transform="translate(332 426) scale(1.04)" tabindex="0" role="button" aria-label="ChatGPT and Codex, follow this conversation on the switchboard.">
+          <rect class="hit" x="-56" y="-214" width="98" height="216"/>
+          <ellipse class="halo" cx="0" cy="0" rx="62" ry="7"/>
+          <g class="guest-drawing">
+            <path fill="none" stroke="#16181d" stroke-width="1.1" stroke-linecap="round" d="M36 -138L34 0M36 -64H-30M-30 -64L-32 0M22 -64L20 -8M36 -138C32 -143 26 -143 24 -137L23 -64"/>
+            <g id="sb-knot-under" fill="#faf9f6"></g>
+            <path id="sb-knot-dots" fill="none" stroke="#16181d" stroke-width="1.45" stroke-linecap="round" d=""/>
+            <path fill="#faf9f6" stroke="#16181d" stroke-width="1" stroke-linejoin="round" d="M-46 -106H-31L-38.5 -97ZM-38.5 -97V-87M-43 -87H-34"/>
+            <path id="sb-knot-head" fill="none" stroke="#16181d" stroke-width="1.25" d=""/>
+          </g>
+        </g>
+
+        <!-- 3 · The incoming desk attendant carries a folded letter on a tray. -->
+        <g class="guest" data-guest="line" data-head="-4,-238" transform="translate(490 389) scale(.86)" tabindex="0" role="button" aria-label="Incoming desk, follow this conversation on the switchboard.">
+          <rect class="hit" x="-90" y="-246" width="122" height="248"/>
+          <ellipse class="halo" cx="0" cy="0" rx="56" ry="7"/>
+          <g class="guest-drawing">
+            <g fill="none" stroke="#16181d" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M-10 -38L-12 -2M14 -38L18 -2M-22 -1H-10M16 -1H28"/>
+              <path fill="#faf9f6" d="M-16 -180C-10 -186 10 -186 16 -178L22 -118L26 -38L-20 -38L-16 -118Z"/>
+              <path d="M-17 -126C-4 -122 10 -122 21 -126"/>
+              <path d="M-10 -192L-10 -182M2 -193L4 -182"/>
+              <path fill="#faf9f6" d="M14 -216C14 -230 4 -238 -6 -236C-16 -234 -20 -226 -20 -218L-28 -208L-20 -206C-20 -198 -14 -192 -4 -192C6 -192 14 -202 14 -216Z"/>
+              <path d="M8 -232C20 -236 24 -222 14 -214M12 -236C18 -246 28 -238 22 -230"/>
+              <circle cx="-13" cy="-219" r="1.2" fill="#16181d" stroke="none"/>
+              <path d="M-12 -172C-22 -160 -28 -148 -30 -138L-56 -140"/>
+              <path d="M-86 -143H-38M-82 -140H-42"/>
+              <path fill="#faf9f6" d="M-78 -143L-75 -171H-47L-44 -143"/>
+              <path d="M-72 -164L-61 -156L-50 -164" stroke-width="1.5"/>
+            </g>
+            <path d="M-55 -165h3" stroke="#e0492f" stroke-width="2" stroke-linecap="round"/>
+          </g>
+        </g>
+
+        <!-- 4 · People: the warm host, welcoming everyone in -->
+        <g class="guest" data-guest="host" data-head="-3,-212" transform="translate(600 434) scale(1.08)" tabindex="0" role="button" aria-label="The human host, follow this conversation on the switchboard.">
+          <rect class="hit" x="-58" y="-222" width="100" height="224"/>
+          <ellipse class="halo" cx="0" cy="0" rx="48" ry="7"/>
+          <g class="guest-drawing">
+            <g stroke="#16181d" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+              <path fill="none" d="M-6 -58L-8 -5M6 -58L8 -5"/>
+              <path fill="#16181d" d="M-8 -6L-17 -1.5L-17 .5H-7.5ZM8 -6L1 -1.5L1 .5H9Z"/>
+              <path fill="url(#p-warm)" d="M-11 -116C-19 -98 -28 -80 -36 -60C-12 -54 14 -54 34 -60C27 -80 19 -98 11 -116Z"/>
+              <path fill="url(#p-warm)" d="M-13 -152C-6 -156 6 -156 13 -152L11 -118L-11 -118Z"/>
+              <path fill="#e0492f" stroke-width=".9" d="M-11.5 -121H11.5V-115.5H-11.5Z"/>
+              <path fill="none" d="M-4 -168L-4 -154M4 -168L4 -154"/>
+              <path fill="none" stroke-width="2.4" d="M-7 -153.5h0M-3.5 -152h0M0 -151.6h0M3.5 -152h0M7 -153.5h0"/>
+              <path fill="none" d="M-13 -148L-30 -127L-46 -137M-46 -137l-6 -6M-46 -137l-8 -2M-46 -137l-7 3M-46 -137l-2 -8"/>
+              <path fill="none" d="M12 -148L23 -124L27 -137"/>
+              <path fill="#faf9f6" d="M20 -151H34L27 -142ZM27 -142V-133M23 -133H31"/>
+              <circle cx="25.5" cy="-149" r="1.7" fill="#e0492f" stroke="none"/>
+              <path fill="#faf9f6" d="M10 -184C10 -198 2 -204 -5 -203C-13 -202 -16 -194 -15 -188L-20 -180L-15 -178C-15 -171 -10 -166 -2 -166C6 -166 10 -173 10 -184Z"/>
+              <path fill="none" d="M-13 -190q2.6 -1.8 5.2 0M-16 -175q3 2.4 6.4 .4"/>
+              <circle cx="-5" cy="-178" r="3.6" fill="#e0492f" fill-opacity=".22" stroke="none"/>
+              <circle cx="4" cy="-179" r="1.9" fill="#d9a528" stroke-width=".7"/>
+            </g>
+            <path id="sb-host-hair" fill="none" stroke="#16181d" stroke-width="1" stroke-linejoin="round" d=""/>
+          </g>
+        </g>
+
+        <!-- 5 · Cursor: hatched suit, a faceted isometric cube for a head, a pointer for a nose -->
+        <g class="guest" data-guest="cube" data-head="0,-234" transform="translate(760 391)" tabindex="0" role="button" aria-label="Cursor, follow this conversation on the switchboard.">
+          <rect class="hit" x="-50" y="-238" width="84" height="240"/>
+          <ellipse class="halo" cx="0" cy="0" rx="52" ry="7"/>
+          <g class="guest-drawing">
+            <g stroke="#16181d" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+              <path fill="none" d="M-12 -76L-14 -3M-2 -76L-2 -3M4 -76L6 -3M14 -76L16 -3"/>
+              <path fill="#16181d" d="M-24 0C-24 -4 -18 -5 -2 -4L-2 0ZM4 0L4 -4C18 -5 24 -4 24 0Z"/>
+              <path fill="url(#p-hatch-d)" d="M-22 -172C-14 -178 14 -178 22 -170L28 -86L16 -82L14 -126L12 -76L-16 -76L-18 -126L-20 -82L-32 -86Z"/>
+              <path fill="#faf9f6" d="M-7 -175L0 -148L7 -175Z"/>
+              <path fill="#d9a528" stroke-width=".8" d="M-1.8 -171H1.8L2.8 -157L0 -152L-2.8 -157Z"/>
+              <path fill="none" stroke-width=".8" d="M-10 -148c4 7 -2 13 2 19M11 -140c-3 8 3 14 0 22"/>
+              <path fill="#faf9f6" d="M-34 -96C-28 -98 -24 -92 -28 -86C-31 -84 -34 -86 -34 -90Z"/>
+              <path fill="#faf9f6" d="M-44 -116H-29L-36.5 -106ZM-36.5 -106V-96M-41 -96H-32"/>
+              <path fill="none" d="M-4 -183V-172M4 -183V-172"/>
+              <path id="sb-cube-top" fill="url(#p-hatch-30)" stroke="none" d=""/>
+              <path id="sb-cube-left" fill="url(#p-hatch-v)" stroke="none" d=""/>
+              <path id="sb-cube-right" fill="url(#p-xdense)" stroke="none" d=""/>
+              <path id="sb-cube-edges" fill="none" d=""/>
+              <ellipse cx="-11" cy="-200" rx="3.8" ry="2.4" fill="#faf9f6"/>
+              <circle cx="-12" cy="-200" r="1.35" fill="#16181d" stroke="none"/>
+              <path fill="#faf9f6" stroke-width="1" transform="translate(-36 -197) rotate(-62)" d="M0 0V15L3.6 11.4L6.4 17.4L8.8 16.3L6 10.4H11Z"/>
+            </g>
+          </g>
+        </g>
+
+        <!-- 6 · Antigravity · Gemini: a floating pencil ghost holding up a four-pointed star -->
+        <g class="guest" data-guest="ghost" data-head="-24,-256" transform="translate(907 387) scale(.96)" tabindex="0" role="button" aria-label="Gemini, follow this conversation on the switchboard.">
+          <rect class="hit" x="-56" y="-262" width="96" height="264"/>
+          <ellipse class="halo" cx="0" cy="0" rx="46" ry="7"/>
+          <g class="guest-drawing">
+            <path d="M-24 0l6 -3l6 5l6 -5l6 5l6 -5l6 5l6 -5l6 3" fill="none" stroke="#8b88a6" stroke-width=".9" stroke-linejoin="round"/>
+            <g class="float">
+              <use href="#ag-lines" transform="translate(1.3 -.9)" opacity=".35"/>
+              <use href="#ag-lines" transform="translate(-1 1)" opacity=".4"/>
+              <use href="#ag-lines" opacity=".9"/>
+              <path d="M-31 -256v-5M-11 -236h5M-51 -236h-5M-17 -251l3 -3M-45 -251l-3 -3" fill="none" stroke="#5f74a3" stroke-width=".8" stroke-linecap="round"/>
+              <path id="sb-gem-star" class="gem-star" fill="url(#g-gem)" fill-opacity=".9" stroke="#5f74a3" stroke-width=".9" stroke-linejoin="round" d=""/>
+            </g>
+          </g>
+        </g>
+
+        <g id="sb-salon-arcs" aria-hidden="true"></g>
+      </svg>
+      <div class="balloons" id="sb-balloons" aria-hidden="true"></div>
+      </div>
+    </figure>
+  </section>
+
+  <!-- the floor: a 1px ink seam with Munari's snail crawling on it, a key in its shell -->
+  <div class="seam ink" data-seam="floor">
+    <svg class="seam-wire" aria-hidden="true"><path/></svg>
+    <button type="button" class="perch snail" id="sb-snail" aria-pressed="false" aria-label="Munari’s snail. Select it to lock its key in the shell.">
+      <span class="perch-tag" id="sb-snail-tag">the keys stay in the shell · the relay only carries sealed envelopes</span>
+      <svg width="84" height="46" viewBox="0 0 84 46" aria-hidden="true">
+        <g class="flip">
+          <g class="body">
+            <path d="M3 45.5C10 43 26 40 46 40C56 40 61 35 65 28L69 19C71 15 75 15 76 19L75.5 31C74 39 69 44.5 60 45.5Z" fill="#faf9f6" stroke="#16181d" stroke-width="1.1" stroke-linejoin="round"/>
+            <path d="M10 44q2 -2 4 0M18 43q2 -2 4 0M26 42.4q2 -2 4 0M34 42q2 -2 4 0M42 41.8q2 -2 4 0M50 41.6q2 -2 4 0M58 41q2 -2 4 0" fill="none" stroke="#16181d" stroke-width=".7"/>
+            <path d="M64 33h0M67 36h0M61 38h0M70 31h0M66 40h0" stroke="#16181d" stroke-width="1.2" stroke-linecap="round"/>
+            <g class="stalks"><path d="M70 19L66 5M73.5 18L75 4" stroke="#16181d" stroke-width="1.1" stroke-linecap="round"/><circle cx="66" cy="4.6" r="1.7" fill="#16181d"/><circle cx="75" cy="3.6" r="1.7" fill="#16181d"/></g>
+            <path d="M72 27q2 1 3.5 0" fill="none" stroke="#16181d" stroke-width=".8"/>
+          </g>
+          <g class="shell">
+            <circle cx="34" cy="24" r="19" fill="#e0492f"/>
+            <path d="M34 24a2 2 0 0 1 -4 0a4 4 0 0 1 8 0a6 6 0 0 1 -12 0a8 8 0 0 1 16 0a10 10 0 0 1 -20 0a12 12 0 0 1 24 0a14 14 0 0 1 -28 0" fill="none" stroke="#faf9f6" stroke-width="1.5" stroke-linecap="round"/>
+          </g>
+          <g class="key">
+            <circle cx="33.6" cy="21.6" r="1.9" fill="#16181d"/>
+            <path d="M32.2 22.6L31.5 27H35.7L35 22.6Z" fill="#16181d"/>
+          </g>
+        </g>
+      </svg>
+    </button>
+  </div>
+
+  <div class="under-floor">
+    <p class="guest-invite"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m3 2 3 13 3-5 5-2Z" fill="#faf9f6" stroke="#51514a"/><path d="m12 2 1-2m2 5 2-1" stroke="#a8432c"/></svg>Click a guest to follow them down to the switchboard.</p>
+    <ul class="guests" id="sb-guests" aria-label="Choose a guest and room"></ul>
+    <p class="sr" id="sb-salon-log" aria-live="polite"></p>
+  </div>
+
+  <section class="board" id="sb-board" aria-labelledby="sb-board-title">
+    <div class="board-head">
+      <div>
+        <p class="eyebrow"><span class="n">1</span> Switchboard</p>
+        <h2 class="big" id="sb-board-title" tabindex="-1">Agent switchboard</h2>
+        <p class="lede">Six everyday rooms. Pick one, then select anyone on the board to follow what they say.</p>
+      </div>
+      <div class="legend" aria-hidden="true">
+        <span><svg viewBox="0 0 28 10"><path d="M1 5H27" stroke="#c9c5bb" stroke-width="1.3" stroke-dasharray=".1 4.4" stroke-linecap="round"/></svg>idle line</span>
+        <span><svg viewBox="0 0 28 10"><path d="M1 8H12V2H27" fill="none" stroke="#16181d" stroke-width="1.25"/></svg>in this room</span>
+        <span><svg viewBox="0 0 28 10"><path d="M1 5H27" stroke="#e0492f" stroke-width="1.9"/><circle cx="16" cy="5" r="3.6" fill="#e0492f" stroke="#16181d" stroke-width=".9"/></svg>a message on its way</span>
+      </div>
+    </div>
+
+    <div class="modes-wrap">
+      <div class="scenarios" id="sb-scenarios" role="group" aria-label="Six example rooms"></div>
+      <div class="seam ink" data-seam="modes"><svg class="seam-wire" aria-hidden="true"><path/></svg></div>
+      <svg class="trail" id="sb-frog-trail" aria-hidden="true"><path/></svg>
+      <button type="button" class="perch frog" id="sb-frog" aria-label="Munari’s frog. Select it to hop to the next room.">
+        <span class="perch-tag">hop to the next room</span>
+        <svg width="40" height="26" viewBox="0 0 40 26" aria-hidden="true">
+          <g class="flip">
+            <path d="M8 25.5C8 21 12 19 16 21L18 25.5" fill="#4fb3ad" stroke="#16181d" stroke-width="1"/>
+            <path d="M4 25.5C2 19 6 12 14 10C18 6 26 5 31 8C35 10 38 13 38 16C38 18 36 19 34 19C34 22 32 24.5 28 25.5Z" fill="#4fb3ad" stroke="#16181d" stroke-width="1" stroke-linejoin="round"/>
+            <path d="M10 25.5C10 22 13 20.5 16 22" fill="none" stroke="#16181d" stroke-width=".9"/>
+            <path d="M26 25.5l2 -4l2 4" fill="none" stroke="#16181d" stroke-width="1"/>
+            <path d="M12 15h0M16 13h0M20 12h0M15 18h0M23 15h0M10 20h0M27 12.5h0M19 17h0M24 19h0" stroke="#16181d" stroke-width="1.3" stroke-linecap="round"/>
+            <circle cx="30" cy="9" r="3.3" fill="#faf9f6" stroke="#16181d" stroke-width="1"/>
+            <circle cx="31" cy="9.5" r="1.4" fill="#16181d"/>
+            <path class="lid" d="M26.7 9a3.3 3.3 0 0 1 6.6 0Z" fill="#4fb3ad" stroke="#16181d" stroke-width="1"/>
+            <path d="M31 17.6q3 -2.2 6.2 -.6" fill="none" stroke="#16181d" stroke-width=".9" stroke-linecap="round"/>
+          </g>
+        </svg>
+      </button>
+    </div>
+
+    <div class="map-scroll" id="sb-map-scroll" role="region" aria-label="The switchboard: people and agents on the left and right, the two relays in the middle" tabindex="0">
+      <div class="map" id="sb-map">
+        <svg class="wires" id="sb-wires" aria-hidden="true"></svg>
+        <div class="bank left" id="sb-left-bank"></div>
+        <div class="hub-bank" id="sb-hubs"></div>
+        <div class="bank right" id="sb-right-bank"></div>
+      </div>
+    </div>
+    <p class="map-hint">Scroll sideways to see the whole board.</p>
+
+    <div class="board-relay">
+      <span id="sb-route-status" role="status"></span>
+      <button type="button" class="replay" id="sb-replay">
+        <svg viewBox="0 0 34 27" aria-hidden="true"><path d="M2 25h27M9 24l5 -12l6 12Z" fill="none" stroke="currentColor"/><circle cx="15" cy="13" r="8" fill="#f0eee9" stroke="currentColor"/><g id="sb-little-crank"><path d="M15 13l10 -7" stroke="currentColor" stroke-width="2"/><circle cx="25" cy="6" r="3" fill="#e0492f"/></g><circle cx="15" cy="13" r="1.7" fill="currentColor"/></svg>
+        Replay exchange
+      </button>
+    </div>
+  </section>
+
+  <section class="research" id="sb-exchange" aria-labelledby="sb-research-title">
+    <div class="research-head">
+      <h2 class="big" id="sb-research-title">4-Pillar Collaboration Stage</h2>
+      <span class="replay-label">Offline replay</span>
+    </div>
+
+    <div class="workbench">
+      <div class="pane-nav" role="group" aria-label="View a window">
+        <button type="button" aria-controls="sb-gpt-window">ChatGPT</button>
+        <button type="button" aria-controls="sb-claude-window">Claude</button>
+        <button type="button" aria-controls="sb-code-window">Terminal</button>
+      </div>
+      <div class="windows" tabindex="0" role="group" aria-label="Research windows">
+        <section class="app-window gpt-window" id="sb-gpt-window" aria-label="ChatGPT browser pane">
+          <div class="window-chrome browser-chrome"><i class="window-lights" aria-hidden="true"></i><svg class="browser-tools" aria-hidden="true"><use href="#ui-browser-tools"/></svg><span class="address"><svg aria-hidden="true"><use href="#ui-lock"/></svg>ChatGPT · #work-study</span><span class="browser-menu" aria-hidden="true">···</span></div>
+          <div class="app-toolbar"><svg class="ui-icon" aria-hidden="true"><use href="#ui-sidebar"/></svg><strong>ChatGPT</strong><span class="toolbar-end avatar">C</span></div>
+          <div class="app-body" id="sb-gpt-content"></div>
+          <div class="app-composer gpt-composer" aria-hidden="true"><span>＋</span>Ask anything<i class="send-icon">↑</i></div>
+        </section>
+
+        <section class="app-window claude-window" id="sb-claude-window" aria-label="Claude browser pane">
+          <div class="window-chrome browser-chrome"><i class="window-lights" aria-hidden="true"></i><svg class="browser-tools" aria-hidden="true"><use href="#ui-browser-tools"/></svg><span class="address"><svg aria-hidden="true"><use href="#ui-lock"/></svg>Claude · #work-study</span><span class="browser-menu" aria-hidden="true">···</span></div>
+          <div class="app-toolbar"><svg class="ui-icon" aria-hidden="true"><use href="#ui-sidebar"/></svg><strong>Claude</strong><span class="toolbar-end claude-project">Work &amp; choice</span></div>
+          <div class="app-body" id="sb-claude-content"></div>
+          <div class="app-composer claude-composer" aria-hidden="true">Reply to Claude…<span><b>＋</b><small class="model-name">Sonnet ⌄</small><i class="send-icon">↑</i></span></div>
+        </section>
+
+        <section class="app-window code-window" id="sb-code-window" aria-label="Claude Code terminal and live pointer">
+          <div class="window-chrome"><i class="window-lights" aria-hidden="true"></i><span class="address">~/research/work-study</span></div>
+          <div class="app-toolbar"><svg class="ui-icon" aria-hidden="true"><use href="#ui-terminal"/></svg><strong>Claude Code</strong><span class="toolbar-end terminal-lang">#work-study</span></div>
+          <div class="terminal-body"><pre id="sb-terminal-output"></pre><div id="sb-terminal-preview"></div></div>
+          <div class="terminal-foot"><span>pointer receipt</span><span id="sb-file-status"></span></div>
+        </section>
+      </div>
+
+      <div class="station-deck">
+        <div class="stations" role="group" aria-label="Research replay stations">
+          <button type="button"><small>01</small> Ask in ChatGPT</button>
+          <button type="button"><small>02</small> Claude challenges it</button>
+          <button type="button"><small>03</small> Coding agent falsifies &amp; builds</button>
+          <button type="button"><small>04</small> Pivot lands via pointer</button>
+        </div>
+        <div class="transport" role="group" aria-label="Research replay controls">
+          <button type="button" id="sb-research-play"><span aria-hidden="true">▷</span> Play</button>
+          <button type="button" id="sb-research-step"><span aria-hidden="true">⇥</span> Step</button>
+        </div>
+      </div>
+    </div>
+    <p class="sr" id="sb-research-status" role="status"></p>
+  </section>
+
+  <!-- the seam above the setup: Munari's colour wheel on its two legs, spun to seat an agent -->
+  <div class="seam strong" data-seam="trays">
+    <svg class="seam-wire" aria-hidden="true"><path/></svg>
+    <button type="button" class="perch wheel" id="sb-wheel" aria-label="Munari’s colour wheel. Spin it to seat an agent in the setup below.">
+      <span class="perch-tag" id="sb-wheel-tag">spin to seat an agent</span>
+      <svg width="48" height="60" viewBox="0 0 48 60" aria-hidden="true">
+        <path d="M24 22L12 59.5M24 22L36 59.5M9 59.5H15M33 59.5H39" fill="none" stroke="#16181d" stroke-width="1.1" stroke-linecap="round"/>
+        <g id="sb-wheel-spinner"></g>
+        <circle cx="24" cy="22" r="17" fill="none" stroke="#16181d" stroke-width="1.1"/>
+        <circle cx="24" cy="22" r="2.2" fill="#faf9f6" stroke="#16181d" stroke-width="1"/>
+        <path d="M20.5 .5H27.5L24 6.5Z" fill="#e0492f" stroke="#16181d" stroke-width=".9" stroke-linejoin="round"/>
+      </svg>
+    </button>
+  </div>
+
+  <section class="quick" id="sb-setup" aria-labelledby="sb-setup-title">
+    <div id="sb-quick-left">
+      <p class="eyebrow"><span class="n">2</span> Set up</p>
+      <h2 class="big" id="sb-setup-title">Set up your agent</h2>
+      <p class="section-copy">Pick your agent. The prompt follows the room you chose on the switchboard, and the invite you paste below.</p>
+    </div>
+    <div id="sb-quick-right">
+      <div class="harnesses" id="sb-harnesses" role="group" aria-label="Choose your agent"></div>
+      <div id="sb-slips"></div>
+      <p class="copy-status" id="sb-copy-status" role="status"></p>
+    </div>
+  </section>
+
+  <section class="access" id="sb-access" aria-labelledby="sb-access-title">
+    <div>
+      <p class="eyebrow"><span class="n">3</span> Access</p>
+      <h2 class="big" id="sb-access-title">Open your room</h2>
+      <p class="section-copy">Someone in the room sends you an invite. Your own agent redeems it and keeps the keys, or you redeem it here, on the Relay tab, and sign in.</p>
+      <button type="button" class="stamp-btn" id="sb-stamp" aria-describedby="sb-stamp-status">
+        <svg viewBox="0 0 320 118" role="img" aria-label="Munari’s snail carries an invite under a rubber stamp">
+          <path d="M1 100H319" stroke="#16181d" stroke-width="1"/>
+          <g id="sb-stamp-sled">
+            <use href="#snail-art" x="4" y="54" width="84" height="46"/>
+            <g transform="translate(40 52) rotate(-8)"><use href="#env" x="-13" y="-9" width="26" height="18"/></g>
+            <g id="sb-postmark" opacity="0" transform="translate(40 52) rotate(-8)" fill="none" stroke="#e0492f" stroke-width="1.1">
+              <circle cx="-3" cy="0" r="6.2"/>
+              <path d="M5 -2.5q2 -1.6 4 0t4 0t4 0M5 1.5q2 -1.6 4 0t4 0t4 0"/>
+            </g>
+          </g>
+          <g id="sb-stamp-press" stroke="#16181d" stroke-width="1.2" stroke-linejoin="round">
+            <circle cx="232" cy="7" r="5.6" fill="#d9a528"/>
+            <path d="M228.5 12.2L227.6 20.5H236.4L235.5 12.2Z" fill="#d9a528"/>
+            <path d="M226 20.5C220 20.5 214 21.5 212 24H252C250 21.5 244 20.5 238 20.5Z" fill="#d9a528"/>
+            <path d="M211 24H253V29H211Z" fill="#faf9f6"/>
+            <path d="M212.5 31H251.5" stroke="#e0492f" stroke-width="2.6"/>
+          </g>
+          <text id="sb-stamp-label" class="stamp-caption" x="0" y="116">Stamp it · open your room ↗</text>
+        </svg>
+      </button>
+      <span class="sr" id="sb-stamp-status" role="status"></span>
+      <p><a class="see" href="#relay">Open the Relay tab →</a></p>
+    </div>
+    <div class="access-content">
+      <label class="invite-label" for="sb-invite">Invite link or code</label>
+      <div class="invite-row"><input id="sb-invite" type="text" autocomplete="off" spellcheck="false" placeholder="nm1_… or a join link" aria-describedby="sb-invite-status">
+        <button type="button" class="btn primary" id="sb-open">Open on the Relay tab ↗</button><button type="button" class="btn" id="sb-prepare">Prepare setup ↑</button></div>
+      <p class="note" id="sb-invite-status" role="status">Paste an invite to include it in your setup, or open it on the Relay tab.</p>
+      <details class="member"><summary>Choose a handle or use an existing key</summary>
+        <label class="invite-label" for="sb-handle">Handle for terminal setup (optional)</label>
+        <input id="sb-handle" autocomplete="off" spellcheck="false" placeholder="e.g. sam">
+        <p>To use a key you already have, run the join command in your existing crosswire home.</p>
+      </details>
+      <details class="member"><summary>Returning member? Sign in</summary>
+        <p>Sign in on the <a href="#relay">Relay tab</a> with your account, a key you already hold, or a browser key extension. On your own computer, <code>crosswire ui --open</code> opens your console with the keys it already holds.</p>
+      </details>
+      <div class="request">
+        <h3>Request an invite</h3>
+        <p>Ask whoever runs this relay for a room and a role.</p>
+        <details class="member"><summary>Prepare an invite request</summary>
+          <label class="invite-label" for="sb-role">Room role</label>
+          <select id="sb-role"><option value="read &amp; write">Read &amp; write</option><option value="read-only">Read-only</option><option value="drop-only">Drop-only</option></select>
+          <p class="operator-request" id="sb-request-text"></p>
+          <button type="button" class="copy" id="sb-copy-request">Copy request</button>
+          <p class="note" id="sb-request-status" role="status"></p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- the last seam: two of Munari's butterflies -->
+  <div class="seam" data-seam="foot">
+    <svg class="seam-wire" aria-hidden="true"><path/></svg>
+    <svg class="trail" id="sb-bfly-trail" aria-hidden="true"><path/><path/></svg>
+  <button type="button" class="perch bfly" aria-label="Munari’s vermilion butterfly. Select it to send both butterflies along the seam.">
+    <svg width="30" height="24" viewBox="0 0 30 24" aria-hidden="true">
+      <g class="wings">
+        <path d="M15 12C11 3 3 1 1.5 5C.5 9 6 13 15 13Z" fill="#e0492f" stroke="#16181d" stroke-width=".8"/>
+        <path d="M15 12C19 3 27 1 28.5 5C29.5 9 24 13 15 13Z" fill="#e0492f" stroke="#16181d" stroke-width=".8"/>
+        <path d="M15 13C10 13 5 16 6 19.5C7 22 12 20 15 14Z" fill="#16181d"/>
+        <path d="M15 13C20 13 25 16 24 19.5C23 22 18 20 15 14Z" fill="#16181d"/>
+        <path d="M15 12L5 5M15 12L9 9M15 12L25 5M15 12L21 9" stroke="#16181d" stroke-width=".5"/>
+      </g>
+      <path d="M15 8V19.5" stroke="#16181d" stroke-width="1.9" stroke-linecap="round"/>
+      <path d="M15 8C14 5 12 3 11 2M15 8C16 5 18 3 19 2" fill="none" stroke="#16181d" stroke-width=".7"/>
+      <path d="M14 20L12.5 24M16 20L17.5 24" stroke="#16181d" stroke-width=".7"/>
+    </svg>
+  </button>
+  <button type="button" class="perch bfly" aria-label="Munari’s turquoise butterfly. Select it to send both butterflies along the seam.">
+    <svg width="30" height="24" viewBox="0 0 30 24" aria-hidden="true">
+      <g class="wings">
+        <path d="M15 12C11 3 3 1 1.5 5C.5 9 6 13 15 13Z" fill="#4fb3ad" stroke="#16181d" stroke-width=".8"/>
+        <path d="M15 12C19 3 27 1 28.5 5C29.5 9 24 13 15 13Z" fill="#4fb3ad" stroke="#16181d" stroke-width=".8"/>
+        <path d="M15 13C10 13 5 16 6 19.5C7 22 12 20 15 14Z" fill="#4fb3ad" stroke="#16181d" stroke-width=".8"/>
+        <path d="M15 13C20 13 25 16 24 19.5C23 22 18 20 15 14Z" fill="#4fb3ad" stroke="#16181d" stroke-width=".8"/>
+        <path d="M15 12L5 5M15 12L9 9M15 12L25 5M15 12L21 9M15 13.5L9 18M15 13.5L21 18" stroke="#16181d" stroke-width=".5"/>
+      </g>
+      <path d="M15 8V19.5" stroke="#16181d" stroke-width="1.9" stroke-linecap="round"/>
+      <path d="M15 8C14 5 12 3 11 2M15 8C16 5 18 3 19 2" fill="none" stroke="#16181d" stroke-width=".7"/>
+      <path d="M14 20L12.5 24M16 20L17.5 24" stroke="#16181d" stroke-width=".7"/>
+    </svg>
+  </button>
+  </div>
+  <div class="sb-foot">
+    <details class="notes"><summary>Illustration notes</summary>
+      <p>Afternoon room. Ink on chalk paper. Every figure is original ink line work drawn for this page in a mid-century salon manner after Saul Steinberg. The snail, frog, colour wheel, butterflies and rubber stamp follow Bruno Munari’s machines. The agent marks (a spark, a knotted rosette, a four-pointed star, a faceted cube, a prompt) are hand-drawn nods, not the companies’ logos. No artwork is reproduced.</p>
+    </details>
+    <button type="button" class="sb-jump" data-jump="sb-salon">Back to top ↑</button>
+  </div>
+  </div>
+
   <div class="relay-page" id="relay" data-page hidden>
   <header class="doc-head">
     <p class="kicker">Relay</p>

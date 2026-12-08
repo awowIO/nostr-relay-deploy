@@ -61,7 +61,7 @@ memory_limit = "4G"                    # relay container memory limit
 # The Web Console (kubernetes.web_console = true): its header, the tab it opens on, and what it
 # offers a visitor without an invite.
 title = ""                             # header and page title; "" shows relay_name
-landing = "viewer"                     # the tab a bare address opens: "viewer" (Org viewer) or "relay"
+landing = "viewer"                     # the tab a bare address opens: "viewer" (Org viewer), "relay" or "switchboard"
 request_access_url = ""                # optional https:// or mailto: link shown as "Need an invite?"; "" shows none
 extra_script = {}                      # optional { src = "https://…/x.js", origins = ["https://…"], frame_origins = [] }:
                                        # one more script, and the origins the page's policy admits for it

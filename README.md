@@ -56,7 +56,8 @@ relay from the visitor's browser and keeps every key in the tab.
 `[console]` is the page's only seam. `title` names the header and the page (empty shows
 `relay_name`), `landing` picks the tab a bare address opens, `request_access_url` adds a
 "Need an invite?" link, and `extra_script` loads one more script whose origins, and no
-others, the page's Content-Security-Policy admits. The page's own script and style are
+others, the page's Content-Security-Policy admits (with the `blob:` images such a script
+draws). The page's own script and style are
 admitted by SHA-256, which `hydrate.py` computes when it assembles `templates/console/`.
 
 ## A public relay beside a private one
