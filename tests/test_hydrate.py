@@ -1680,8 +1680,20 @@ def test_the_test_signer_reproduces_the_bip340_vectors(secret, pubkey, aux, msg,
     assert not schnorr_verify(bytes.fromhex(msg), bytes.fromhex(pubkey), bytes.fromhex(flipped))
 
 
-# The project's own source, the one place the page links away from itself.
+# The project's own source, the AWOW product family, and the two artist homage references.
 SOURCE_LINKS = ("https://github.com/awowIO/crosswire", "https://github.com/awowIO/nostr-relay-deploy")
+AWOW_LINKS = (
+    "https://awow.io",
+    "https://thisbit.ai",
+    "https://maywe.email",
+    "https://jobflux.io",
+    "https://sums.to",
+    "https://weights.fyi",
+    "https://rattle.fyi",
+    "https://zyxio.xyz",
+)
+ARTIST_LINKS = ("https://saulsteinbergfoundation.org", "https://www.munart.org")
+ALLOWED_EXTERNAL_LINKS = (*SOURCE_LINKS, *AWOW_LINKS, *ARTIST_LINKS)
 
 
 def console_page(console_ws: Path) -> tuple[str, dict[str, str]]:
@@ -1714,11 +1726,11 @@ def test_the_console_is_one_self_contained_full_width_page(console_ws, tmp_path)
     assert {"charset": "utf-8"} in metas
     assert any(a.get("name") == "viewport" and "width=device-width" in a.get("content", "") for a in metas)
     assert "http://" not in page.replace('xmlns="http://www.w3.org/2000/svg"', "")
-    # The only addresses elsewhere are the project's own source: links a visitor follows into a
-    # new tab, and the commands on the Self-hosting tab that fetch it. Nothing loads from anywhere.
-    assert set(re.findall(r"https://[^\s'\"<>]+", page)) == {*SOURCE_LINKS, f"{SOURCE_LINKS[1]}.git"}
+    # The only external addresses are the project's source, AWOW's product links, and the two
+    # artist references: every link opens in a new tab with noopener, and nothing loads remotely.
+    assert set(re.findall(r"https://[^\s'\"<>]+", page)) == {*ALLOWED_EXTERNAL_LINKS, f"{SOURCE_LINKS[1]}.git"}
     links = [a for t, a in parsed.tags if t == "a" and "//" in a.get("href", "")]
-    assert {a["href"] for a in links} == set(SOURCE_LINKS)
+    assert {a["href"] for a in links} == set(ALLOWED_EXTERNAL_LINKS)
     assert all((a.get("target"), a.get("rel")) == ("_blank", "noopener noreferrer") for a in links)
     assert [a.get("src") for t, a in parsed.tags if t in ("script", "link", "img", "iframe") and
             (a.get("src") or a.get("href"))] == [], "nothing loaded from anywhere"
@@ -1748,13 +1760,13 @@ def test_the_console_is_one_self_contained_full_width_page(console_ws, tmp_path)
     assert re.search(r"(^|;)\s*width:\s*100%", page_rule) and re.search(r"max-width:\s*none", page_rule)
     assert "padding-inline: clamp(20px, 3vw, 48px)" in page_rule
     assert re.findall(r"max-width\s*:\s*([^;}]+)", css) == ["none"], "no boxed max-width container anywhere"
-    # Paper whatever the system prefers: no auto-dark flip, and code on stone between hairlines,
-    # never a dark slab. The theme button's night sheet is there only when asked for.
+    # Always bright chalk paper across every tab: no dark theme or auto-dark flip, and code on
+    # stone between hairlines, never a dark slab.
     assert "prefers-color-scheme" not in css and "color-scheme: light dark" not in css
+    assert "color-scheme: dark" not in css and "data-theme=dark" not in css
     assert '<meta name="color-scheme" content="light">' in page
-    root = re.search(r":root, #switchboard\s*\{([^}]*)\}", css).group(1)
+    root = re.search(r":root\s*\{([^}]*)\}", css).group(1)
     assert "color-scheme: light;" in root and "--paper: #faf9f6;" in root and "--ink: #16181d;" in root
-    assert re.search(r":root\[data-theme=dark\]\s*\{[^}]*color-scheme: dark;", css)
     for slab in (".post-code", ".snippet"):
         assert re.search(rf"\{slab}\s*\{{[^}}]*background: var\(--stone\)", css), slab
     # The policy admits no style attribute: the page carries none, and the script writes none.
@@ -1762,7 +1774,7 @@ def test_the_console_is_one_self_contained_full_width_page(console_ws, tmp_path)
     assert not re.search(r"<[^>]*\sstyle=", markup)
     assert "setAttribute('style'" not in script and "cssText" not in script
     # Relay metadata and authenticated membership controls remain available to the console script.
-    for needle in ('id="relay-url"', 'id="persona-npub"', 'id="theme"', 'id="room"', 'id="mint"', 'id="open-token"'):
+    for needle in ('id="relay-url"', 'id="persona-npub"', 'id="room"', 'id="mint"', 'id="open-token"'):
         assert needle in page, needle
     assert "$('relay-url').textContent = RELAY_URL;" in script
     ids = set(re.findall(r'\bid="([^"]+)"', page))
@@ -3493,7 +3505,7 @@ TABS = ("switchboard", "relay", "viewer", "docs", "architecture", "about")
 def test_the_console_opens_the_tab_its_address_names(page, tmp_path, path, fragment, active):
     seen = run_page(tmp_path, page, path=path, hash=fragment)
     assert [tab for tab in TABS if not seen["elements"][tab]["hidden"]] == [active]
-    assert seen["elements"]["tab-relay"]["text"] == "Hosted relay", "until an account signs in (then Dashboard)"
+    assert seen["elements"]["tab-relay"]["text"] == "Rooms", "until an account signs in (then Dashboard)"
     assert not any("replaceState" in request for request in seen["requests"])
     assert seen["elements"]["workspace"]["hidden"]
 
@@ -4217,11 +4229,12 @@ def test_the_reading_tabs_name_this_relay_and_the_targets_this_repository_render
     markup = page.replace(script, "")
     nav = re.search(r'<nav class="tabs"[^>]*>(.*?)</nav>', markup, re.DOTALL).group(1)
     assert re.findall(r'<a href="#([a-z]+)" data-tab="\1" id="tab-\1">([^<]+)</a>', nav) == [
-        ("switchboard", "Switchboard"), ("relay", "Hosted relay"), ("viewer", "Org viewer"),
+        ("switchboard", "Switchboard"), ("relay", "Rooms"), ("viewer", "Org viewer"),
         ("docs", "How it works"), ("architecture", "Self-hosting"), ("about", "About")]
     assert hydrate.TARGETS == ("kubernetes", "compose")
     right = re.search(r'<div class="header-right">(.*?)</header>', markup, re.DOTALL).group(1)
-    assert right.index('id="header-account"') < right.index(f'href="{SOURCE_LINKS[0]}"') < right.index('id="theme"')
+    assert right.index('id="header-account"') < right.index(f'href="{SOURCE_LINKS[0]}"')
+    assert 'id="theme"' not in right
     tabs = {name: _tab(markup, name) for name in ("docs", "architecture", "about")}
     reading = "".join(tabs.values())
     for stale in ("cloudflare", "worker", "durable object", "wrangler", "github pages", "cf_ncli_shim", "--exec",
@@ -4246,9 +4259,12 @@ def test_the_reading_tabs_name_this_relay_and_the_targets_this_repository_render
     assert [a for a in into if a.get("data-scenario", "product") not in rooms
             or f'id="{a.get("data-jump", "sb-board")}"' not in switchboard] == []
     assert "a[href=\"#switchboard\"]:is([data-scenario], [data-jump])" in script
-    # About: the source, and where Crosswire sits among AWOW's products.
-    for repo in SOURCE_LINKS:
-        assert f'<a href="{repo}" target="_blank" rel="noopener noreferrer">' in tabs["about"]
-    assert re.findall(r'<span class="family-name">([^<]+)</span>', tabs["about"]) == [
-        "awow.io", "Crosswire", "thisbit.ai", "rattle.fyi", "weights.fyi", "sums.to", "maywe.email", "zyxio.xyz"]
-    assert '<li class="here"><span class="family-name">Crosswire</span>' in tabs["about"]
+    # About: the source, AWOW's full product family with links, and honest visual homage.
+    for repo in (*SOURCE_LINKS, *AWOW_LINKS, *ARTIST_LINKS):
+        assert f'href="{repo}" target="_blank" rel="noopener noreferrer"' in tabs["about"], repo
+    assert re.findall(r'class="family-name"[^>]*>([^<]+)<', tabs["about"]) == [
+        "awow.io", "Crosswire", "thisbit.ai", "maywe.email", "jobflux.io",
+        "sums.to", "weights.fyi", "rattle.fyi", "zyxio.xyz"]
+    assert '<li class="here"><div class="family-head"><span class="family-name">Crosswire</span>' in tabs["about"]
+    assert "hand-drawn" not in markup.lower() and "drawn by hand" not in markup.lower()
+    assert 'class="swatches"' not in markup

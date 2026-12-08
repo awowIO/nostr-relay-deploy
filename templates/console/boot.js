@@ -1,6 +1,7 @@
 // Boot: the page's settings, the tab the address names, and every control's handler.
 var kept = storage();
-applyTheme(kept && kept.getItem(THEME_KEY));
+if (kept) kept.removeItem(THEME_KEY);
+delete document.documentElement.dataset.theme;
 $('relay-url').textContent = RELAY_URL;
 $('invite-relay').textContent = RELAY_URL;
 $('viewer-relay').value = (kept && kept.getItem(VIEWER_RELAY_KEY)) || RELAY_URL;
@@ -64,7 +65,6 @@ $('open-token').addEventListener('input', () => {
   state.link = given ? pastedInvite(given) : null;
   render();
 });
-$('theme').addEventListener('click', action(toggleTheme));
 $('join-topic').addEventListener('click', action(async () => { await joinTopic(); await loadGroups(); }));
 copyButton($('topic-copy'), 'topic-keys');
 copyButton($('local-copy'), 'local-command');

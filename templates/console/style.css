@@ -1,8 +1,7 @@
 /* The relay console, ink on chalk paper: one paper, one ink, hairline rules, and a few spot
-   colours kept for marks (a live dot, a role, a harness), never for surfaces. Paper is the
-   page's own light, whatever the system prefers; the theme button opens a night sheet on
-   request, and the Switchboard tab, a drawing, stays on paper in either. */
-:root, #switchboard {
+   colours kept for marks (a live dot, a role, a harness), never for surfaces. Always bright
+   chalk paper on every tab, whatever the system prefers. */
+:root {
   color-scheme: light;
   --paper: #faf9f6; --stone: #f0eee9; --panel: #faf9f6; --hover: #ebe8e1;
   --ink: #16181d; --ink-2: #2a2d35; --muted: #5b5e66; --quiet: #76736b;
@@ -12,24 +11,11 @@
   --ochre: #d9a528; --ochre-ink: #85600f; --ochre-wash: #f6ead0;
   --violet: #8b88a6; --violet-ink: #5f5c7c; --pencil: #5f74a3; --pencil-ink: #46598a;
   --terracotta: #d0693f; --terracotta-ink: #a44c2a;
-}
-:root {
   --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
   --sans: Archivo, -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --gutter: clamp(20px, 3vw, 48px);
   --top-h: 61px;
-}
-:root[data-theme=dark] {
-  color-scheme: dark;
-  --paper: #15171b; --stone: #1c1f24; --panel: #15171b; --hover: #252930;
-  --ink: #ece8df; --ink-2: #d8d3c8; --muted: #a29d92; --quiet: #8b867c;
-  --rule: #2a2e35; --rule-strong: #3e434b; --pin: #6b6a64;
-  --vermilion: #ef6a50; --vermilion-ink: #f08a73; --redwash: #3a221c;
-  --turq: #4fb3ad; --turq-wash: #17312f; --teal-ink: #7fcfc8;
-  --ochre: #d9a528; --ochre-ink: #e0b85a; --ochre-wash: #3a2f17;
-  --violet: #a4a1c0; --violet-ink: #b8b5d2; --pencil: #93a6d1; --pencil-ink: #a9b9dd;
-  --terracotta: #e08a62; --terracotta-ink: #e8a07e;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; }
@@ -91,12 +77,8 @@ code { background: var(--stone); padding: .05em .3em; }
 .hdr-account:hover { border-color: var(--ink); color: var(--ink); background: var(--stone); }
 .hdr-account .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--turq); box-shadow: 0 0 0 1px var(--ink); }
 .hdr-account #header-account-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-#theme, .hdr-icon { display: grid; place-items: center; flex: none; width: 30px; height: 30px; padding: 0; background: transparent; border: 0; color: var(--muted); }
-#theme:hover, .hdr-icon:hover { background: var(--stone); color: var(--ink); }
-#theme .moon { display: none; }
-#theme .sun { display: block; }
-:root[data-theme=dark] #theme .moon { display: block; }
-:root[data-theme=dark] #theme .sun { display: none; }
+.hdr-icon { display: grid; place-items: center; flex: none; width: 30px; height: 30px; padding: 0; background: transparent; border: 0; color: var(--muted); }
+.hdr-icon:hover { background: var(--stone); color: var(--ink); }
 #persona-npub { font-size: 11px; color: var(--muted); }
 
 /* ── The page: full width, a fluid gutter, and the tabs one after another ─────────────── */
@@ -521,37 +503,37 @@ button.chip:hover { background: var(--hover); color: var(--ink); }
 .next { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 0 clamp(20px, 3vw, 44px); padding-top: clamp(28px, 3.5vw, 48px); }
 .next a { display: grid; gap: 6px; padding: 16px 0 18px; border-top: 1px solid var(--ink); color: var(--ink); text-decoration: none; font: 400 clamp(19px, 1.6vw, 24px)/1.25 var(--serif); letter-spacing: -.015em; }
 .next a:hover { color: var(--vermilion-ink); border-top-color: var(--vermilion); }
-/* About: the two repositories, the palette, and where Crosswire sits in AWOW. */
+/* About: the AWOW family, open source repositories, and visual homage. */
 .repos { display: grid; margin: 0; padding: 0; list-style: none; }
 .repos li { display: grid; gap: 6px; padding: 16px 0 18px; border-top: 1px solid var(--rule); }
 .repos a { display: inline-flex; align-items: center; justify-self: start; gap: 10px; color: var(--ink); text-decoration: none; font: 400 clamp(20px, 1.8vw, 26px)/1.2 var(--serif); letter-spacing: -.02em; }
 .repos a:hover { color: var(--vermilion-ink); }
 .repos p { color: var(--ink-2); font-size: 14px; line-height: 1.6; }
-.swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr)); gap: 12px 20px; margin: 4px 0 0; padding: 0; list-style: none; }
-.swatches li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 10px; }
-.swatches .sw { grid-row: span 2; inline-size: 30px; block-size: 30px; border: 1px solid #16181d; }
-.swatches span { font-size: 13px; color: var(--ink); }
-.swatches code { justify-self: start; padding: 0; background: transparent; color: var(--muted); font-size: 11px; }
-.sw.paper { background: #faf9f6; }
-.sw.stone { background: #f0eee9; }
-.sw.ink { background: #16181d; }
-.sw.vermilion { background: #e0492f; }
-.sw.turq { background: #4fb3ad; }
-.sw.ochre { background: #d9a528; }
-.sw.pencil { background: #5f74a3; }
-/* AWOW above, a wire down to the row of its products, each on a socket; Crosswire's is lit. */
-.family-tree { display: grid; justify-items: start; margin-top: 10px; }
-.family-root { position: relative; padding-bottom: 26px; }
-.family-root::after { content: ""; position: absolute; left: 3px; bottom: 0; block-size: 22px; border-left: 1px solid var(--ink); }
-.family-name { font: 400 clamp(20px, 1.8vw, 26px)/1.2 var(--serif); letter-spacing: -.02em; color: var(--ink); }
-.family-root .family-name { font-size: clamp(24px, 2.2vw, 31px); }
-.family-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr)); inline-size: 100%; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--ink); }
-.family-row li { position: relative; display: grid; align-content: start; gap: 4px; padding: 18px 12px 18px 0; border-bottom: 1px solid var(--rule); }
+.tribute { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.tribute li { display: grid; gap: 6px; padding: 14px 0 16px; border-top: 1px solid var(--rule); }
+.tribute strong { font: 400 clamp(18px, 1.5vw, 22px)/1.25 var(--serif); letter-spacing: -.015em; color: var(--ink); }
+.tribute .tribute-years { margin-left: 8px; color: var(--quiet); font: 400 11.5px/1.4 var(--mono); }
+.tribute p { color: var(--ink-2); font-size: 14px; line-height: 1.6; }
+/* AWOW above its product groups, each on a socket; Crosswire's is lit. */
+.family-tree { display: grid; gap: 22px; margin-top: 8px; }
+.family-root { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 20px; padding-bottom: 4px; }
+.family-root a { color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--rule-strong); }
+.family-root a:hover { color: var(--vermilion-ink); border-bottom-color: currentColor; }
+.family-root .family-name { font: 400 clamp(24px, 2.2vw, 31px)/1.15 var(--serif); letter-spacing: -.02em; }
+.family-root .family-desc { color: var(--muted); font-size: 14px; }
+.family-group { display: grid; gap: 10px; }
+.family-group h4 { margin: 0; }
+.family-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 0 clamp(18px, 2.4vw, 36px); inline-size: 100%; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--ink); }
+.family-row li { position: relative; display: grid; align-content: start; gap: 6px; padding: 18px 0 20px; border-bottom: 1px solid var(--rule); }
 .family-row li::before { content: ""; position: absolute; left: 0; top: -4px; inline-size: 7px; block-size: 7px; border: 1px solid var(--pin); border-radius: 50%; background: var(--paper); }
 .family-row li.here::before { border-color: var(--ink); background: var(--vermilion); }
 .family-row li.here .label { color: var(--vermilion-ink); }
-.family-row .family-name { font: 400 19px/1.25 var(--mono); letter-spacing: -.01em; }
-.family-row li.here .family-name { font: 400 clamp(20px, 1.8vw, 26px)/1.2 var(--serif); }
+.family-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.family-row .family-name { font: 500 15.5px/1.3 var(--mono); letter-spacing: -.01em; color: var(--ink); }
+.family-row li.here .family-name { font: 400 clamp(20px, 1.7vw, 24px)/1.15 var(--serif); letter-spacing: -.02em; }
+.family-row a.family-name { text-decoration: none; border-bottom: 1px solid transparent; }
+.family-row a.family-name:hover { color: var(--vermilion-ink); border-bottom-color: currentColor; }
+.family-row p { color: var(--muted); font-size: 13px; line-height: 1.5; }
 
 /* ── Switchboard tab: the front page, a drawing on paper ───────────────────────────────
    Ink line work after Saul Steinberg; machines after Bruno Munari. The seams are 1px rules

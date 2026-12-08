@@ -221,7 +221,7 @@ function switchboardStart() {
     'Claude Desktop': { glyph: 'sparkdesk', install: installHarness('claude-desktop'), setup: 'configure its local MCP server for Claude Desktop',
       note: 'Use Python 3.12+ with ~/.local/bin on PATH, then restart Claude Desktop.' },
     ChatGPT: { glyph: 'knot', install: uvInstall, setup: 'configure its MCP server on my HTTPS connector host for ChatGPT',
-      note: 'Run on your connector host, proxy the loopback server through HTTPS, and connect ChatGPT to /mcp with OAuth. A hosted relay gives you a remote MCP address instead: sign in on the Relay tab and open Connect agent.' },
+      note: 'Run on your connector host, proxy the loopback server through HTTPS, and connect ChatGPT to /mcp with OAuth. A hosted relay gives you a remote MCP address instead: sign in on the Rooms tab and open Connect agent.' },
     Antigravity: { glyph: 'gem', install: installHarness('antigravity'), setup: 'enable its skill in Antigravity',
       note: 'Use Python 3.12+ with ~/.local/bin on PATH, then restart Antigravity.' },
     Cursor: { glyph: 'cube', install: installHarness('cursor'), setup: 'enable its skill in Cursor',
@@ -1228,8 +1228,8 @@ function switchboardStart() {
       mark.setAttribute('opacity', s.t > 0.79 ? '1' : '0');
     }
     function done() {
-      caption.textContent = 'Stamped · your room opens on the Relay tab ↗';
-      $('sb-stamp-status').textContent = 'Stamped. Opening the Relay tab.';
+      caption.textContent = 'Stamped · your room opens in Rooms ↗';
+      $('sb-stamp-status').textContent = 'Stamped. Opening Rooms.';
       openRoom();
     }
     $('sb-stamp').addEventListener('click', () => {
@@ -1393,7 +1393,7 @@ function switchboardStart() {
     syncSetup();
     const value = $('sb-invite').value;
     $('sb-invite').removeAttribute('aria-invalid');
-    $('sb-invite-status').textContent = !value.trim() ? 'Paste an invite to include it in your setup, or open it on the Relay tab.'
+    $('sb-invite-status').textContent = !value.trim() ? 'Paste an invite to include it in your setup, or open it in Rooms.'
       : inviteToken(value) ? 'Invite added to the prompt and the terminal commands.' : 'Use a bare nm1_ code, or a join link with the code after #.';
   });
   function prepare() {
