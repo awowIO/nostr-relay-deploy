@@ -1,5 +1,6 @@
 <header class="top">
   <div class="brand"><a class="brand-link" href="#"><svg class="mark" viewBox="0 0 38 38" aria-hidden="true"><path d="M3 10H11V28H20V10H28V28H35" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/><circle cx="33" cy="6" r="3.2" fill="#e0492f"/></svg><h1 class="wordmark">{{ console_title_html }}</h1></a></div>
+  <!-- raw-keys -->
   <nav class="tabs" aria-label="Console">
     <a href="#switchboard" data-tab="switchboard" id="tab-switchboard">Switchboard</a>
     <a href="#relay" data-tab="relay" id="tab-relay">Rooms</a>
@@ -9,15 +10,20 @@
     <a href="#managed" data-tab="managed" id="tab-managed">Managed</a>
     <a href="#about" data-tab="about" id="tab-about">About</a>
   </nav>
+  <!-- /raw-keys -->
   <div class="header-right">
     <a id="header-signin" class="hdr-auth" href="/auth/login" hidden>Sign in</a>
     <a id="header-account" class="hdr-account" href="#relay" hidden><span class="dot" aria-hidden="true"></span><span id="header-account-label"></span></a>
+    <!-- raw-keys -->
     <span id="persona-npub" class="mono" hidden title="The authenticated public key">not signed in</span>
     <button id="signout" type="button" hidden>Sign out</button>
     <a class="hdr-icon" href="https://github.com/awowIO/crosswire" target="_blank" rel="noopener noreferrer" aria-label="Crosswire on GitHub" title="Crosswire on GitHub"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><symbol id="gh-mark" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></symbol><use href="#gh-mark"/></svg></a>
+    <!-- /raw-keys -->
   </div>
 </header>
-<main class="page" id="page" data-landing="{{ console_landing }}">
+<main class="page" id="page" data-landing="{{ console_landing }}" data-base="{{ console_base }}"
+      data-relay="{{ console_relay_url }}" data-principal="{{ console_principal_url }}">
+  <!-- raw-keys -->
   <div class="switchboard-page" id="switchboard" data-page hidden>
   <!-- Shared drawings for this tab: the window icons, Munari's snail and an envelope, and the
        agents' little heads (drawn into sb-sprite-heads by switchboard.js). -->
@@ -536,13 +542,16 @@
     <button type="button" class="sb-jump" data-jump="sb-salon">Back to top ↑</button>
   </div>
   </div>
+  <!-- /raw-keys -->
 
   <div class="relay-page" id="relay" data-page hidden>
+  <!-- raw-keys -->
   <header class="doc-head">
     <p class="kicker">Rooms</p>
     <h2 id="relay-title">Open or join a room</h2>
     <p class="lede">Sign in for a private encrypted room on this relay, or redeem an invite link from a member. Want all traffic and rosters on your own infrastructure? <a href="#architecture">Self-host your own relay →</a></p>
   </header>
+  <!-- /raw-keys -->
   <section id="account" aria-labelledby="account-title" hidden>
     <aside class="ws-rail" aria-label="Workspace">
       <div class="ws-me">
@@ -678,6 +687,7 @@
     </div>
   </section>
   <section id="admission" aria-label="Relay invitations">
+    <!-- raw-keys -->
     <div class="invite-slot" id="invited-card">
       <h3 id="invited-title"><label for="open-token">Have an invite link?</label></h3>
       <form id="open-form"><input type="text" id="open-token" required autocomplete="off" spellcheck="false" placeholder="Paste your invite link or code" aria-describedby="open-help">
@@ -705,6 +715,7 @@
       </details>
       <p class="note" id="whoami" role="status"></p>
     </div>
+    <!-- /raw-keys -->
     <div class="invite-slot" id="account-card" hidden>
       <h3 id="account-card-title">Sign in to get your private room &amp; Hosted MCP</h3>
       <p class="account-lede">One sign-in gives you a relay key, a private encrypted room and a Hosted MCP address for ChatGPT and Claude.ai. Nothing to install.</p>
@@ -713,6 +724,7 @@
     {{ request_access_block }}
   </section>
 
+  <!-- raw-keys -->
   <details class="card backup" id="backup" open hidden>
     <summary>Back up your browser key</summary>
     <p>Save this secret in your password manager. You need it to sign in after closing the tab.</p>
@@ -839,9 +851,11 @@
   </div>
 
   </div>
+  <!-- /raw-keys -->
 
   </div>
 
+  <!-- raw-keys -->
   <div class="viewer-page" id="viewer" data-page hidden>
   <header class="doc-head">
     <p class="kicker">Org viewer</p>
@@ -1675,6 +1689,7 @@ crosswire invite --kubectl</code></pre>
   </article>
   <p class="viewer-inspect"><a class="see" href="#viewer">Inspect a self-hosted relay with a raw key →</a>
     <span class="note">The Org viewer signs in to a relay you run with a member’s key and reads its rooms in this tab.</span></p>
+  <!-- /raw-keys -->
   <footer><div class="footer-facts"><span id="relay-name">Relay console</span><span id="relay-url" hidden></span>
     <span id="relay-state" hidden></span><span id="relay-dot" hidden></span><span id="gate-state" hidden></span><span id="relay-software"></span></div></footer>
 </main>

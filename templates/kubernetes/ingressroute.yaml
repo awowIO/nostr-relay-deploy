@@ -1,7 +1,8 @@
 # The whole public surface, and nothing else: the Caddyfile of the compose target carries
-# the same routes, and a test holds the two together.
+# the same routes, and a test holds the two together. <root> is `/`, or `relay_path` when
+# relay.local.toml sets one (below).
 #
-#   GET, HEAD  /                   WebSocket upgrade, NIP-11 (Accept: application/nostr+json),
+#   GET, HEAD  <root>              WebSocket upgrade, NIP-11 (Accept: application/nostr+json),
 #                                  or the relay's page for a browser (relay.yaml `homepage`)
 #   PUT  /upload  /media/upload    signed, members-only Blossom upload
 #   GET, HEAD  /<sha256>[.ext]  /media/<sha256>[.ext]   signed, members-only download
@@ -9,6 +10,11 @@
 # Everything else never reaches the relay: its admin listener, query and metrics
 # surfaces, DELETE on a blob, any other method or path. Without the Web Console, `/` is
 # one route: the relay tells a WebSocket, a NIP-11 client and a browser apart.
+#
+# Every blob download leaves with `Cache-Control: private, no-store` (the Middleware below)
+# in place of the relay's own `public, max-age=31536000, immutable`: a blob is for members
+# only, and that header would let a shared cache keep one and hand it to anyone (RFC 9111
+# section 3.5). GET and HEAD, whole or partial, at either address.
 #
 # With `kubernetes.web_console = true`, `/` splits: a WebSocket upgrade, and any Accept
 # that names application/nostr+json, reach the relay; a browser at the root, the join paths
@@ -21,6 +27,18 @@
 # answers 404 itself, and Traefik serves no page of its own. The link then works with
 # `nostr-mailbox join '<link>'`, which reads the token from the link.
 #
+# With `relay_path` (say `/wire`), the relay lives under that path of a host it shares, and
+# every route above sits under it: `/wire` is its root, `/wire/upload` and `/wire/<sha256>` its
+# Blossom paths. ncli answers at its own root paths only, so each route takes the path off
+# before the request reaches it: `/wire` arrives as `/` (Middleware nostr-relay-path-root),
+# `/wire/upload` as `/upload` (nostr-relay-path-strip). Matches are whole segments: `/wire/`
+# and `/wirex` are not the root. At `/wire` only a WebSocket upgrade and a NIP-11 request
+# reach the relay, never a browser's page load. With the Web Console, the hosted page answers
+# a browser at `/wire`, `/wire/`, `/wire/join` and `/wire/join/` (served as `/`, `/join` and
+# `/join/`); it has no tabs, so `/wire/docs`, `/wire/managed` and `/wire/about` stay shut.
+# Nothing here routes the rest of the host, `/` included; whatever else routes it
+# answers there.
+#
 # Rendered only with `kubernetes.ingress_enabled = true`. A relay without it has no route
 # on any Traefik entry point; its members dial the Service or its external IPs
 # (service.yaml).
@@ -31,12 +49,23 @@ spec:
   entryPoints: [websecure]
   routes:
     {{ root_routes_block }}
-    - match: 'Host(`{{ relay_host }}`) && Method(`PUT`) && (Path(`/upload`) || Path(`/media/upload`))'
+    - match: 'Host(`{{ relay_host }}`) && Method(`PUT`) && (Path(`{{ relay_path }}/upload`) || Path(`{{ relay_path }}/media/upload`))'
       kind: Rule
       priority: {{ ingress_priority }}
       services: [{ name: {{ statefulset_name }}, port: 5500 }]
-    - match: 'Host(`{{ relay_host }}`) && (Method(`GET`) || Method(`HEAD`)) && PathRegexp(`^/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$`)'
+      {{ upload_middlewares_block }}
+    - match: 'Host(`{{ relay_host }}`) && (Method(`GET`) || Method(`HEAD`)) && PathRegexp(`^{{ relay_path_regexp }}/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$`)'
       kind: Rule
       priority: {{ ingress_priority }}
       services: [{ name: {{ statefulset_name }}, port: 5500 }]
+      {{ blob_middlewares_block }}
   tls: { certResolver: {{ cert_resolver }} }
+---
+# A blob download's Cache-Control, set in place of the relay's own (above).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata: { name: {{ no_store_middleware }}, namespace: {{ namespace }} }
+spec:
+  headers:
+    customResponseHeaders: { Cache-Control: {{ blob_cache_control_yaml }} }
+{{ path_middlewares_block }}

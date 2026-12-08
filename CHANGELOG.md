@@ -9,10 +9,35 @@
 - The gateway answers only the origins it serves: a `Host` naming any other is 421 before any
   route runs, and each request's Origin check, RFC 9728 metadata, bearer audience, sign-in and
   session belong to its own origin. `LEGACY_PUBLIC_ORIGINS` keeps an old host answering while
-  clients move off it. `TENANT_WIRE_DOMAIN` makes a gateway one company's
-  `<company>-wire.<domain>` host, with its canonical NIP-42 URL, and requires it to be private.
-  `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY` and `TENANT_CONTAINER_ID` require a tenant
-  edge's signed attestation, checked against the company's access policy, on every request.
+  clients move off it. `TENANT_DOMAIN` and `PUBLIC_PATH` make a gateway one company's
+  `https://<company>.<domain>/wire`, beside its relay at `wss://<company>.<domain>/wire` (the
+  canonical NIP-42 URL), and require it to be private. `INGRESS_ATTESTATION_KEYS`,
+  `TENANT_ACCESS_POLICY` and `TENANT_CONTAINER_ID` require a tenant edge's signed attestation,
+  checked against the company's access policy, on every request; its ids may be numbers or strings.
+- On a company origin the gateway signs people in with the Console's principal (`CONSOLE_PRINCIPAL_KEYS`,
+  `CONSOLE_PRINCIPAL_ISSUER`), a short-lived EdDSA JWT sent as a bearer, and keys each account on
+  its Console `account_id`. An account an OpenID Connect provider made keeps its relay key, rooms and
+  bearers: the first principal for its email takes it over, and `python -m gateway.migrate
+  link-account` settles the rest.
+- Relay URLs are compared in one canonical form (no trailing slash, lowercase host, no default
+  port), so a relay under a path works end to end. `python -m gateway.migrate move-relay` reseals
+  every stored keyring and room declaration onto a new relay URL and cancels the old URL's open
+  invites.
+- The hosted Web Console page serves only the server-sealed workspace: it keeps no key in the
+  browser, reaches the gateway with the Console's principal and never sends a cookie to it.
+- `relay_path` runs the relay under a path of a host it shares (`/wire`): `NCLI_NIP11_URL` and
+  the documented URLs carry it, the IngressRoute (with `nostr-relay-path-root` and
+  `nostr-relay-path-strip` Middlewares) and the Caddyfile route only below it and take it off
+  before ncli, and only a WebSocket upgrade or NIP-11 request reaches the relay at the path
+  itself. `relay.yaml` gains `homepage` (off under a path) and `blossom.publicURL` (the path's
+  address, so upload descriptors carry it; `""` at the root). With `web_console = true`, the
+  console under a path is the hosted page: `HOSTED_CONSOLE_SCRIPTS`, `body.html` without its
+  raw-keys regions, `connect-src 'self'`, and `[console] principal_url`, which it requires.
+  An existing `relay.local.toml` needs `relay_path = ""` and, with a `[console]` section,
+  `principal_url = ""`; its `relay.yaml` changes, so an apply renames the relay's ConfigMap and
+  leaves an OnDelete rollout of `nostr-relay-0` pending.
+- Both edges send every blob download with `Cache-Control: private, no-store` in place of
+  ncli's `public, max-age=31536000, immutable`, which let a shared cache keep a members-only blob.
 - A member its keeper removed is told so: the room feed, a fresh stream and a post answer 403
   `not_a_member` instead of 502, the removal wakes the room's streams so an open one ends with
   `event: error` `not_a_member`, and the console stops reading that room and says so in plain words.

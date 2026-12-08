@@ -1,7 +1,18 @@
 // The relay console: the shared state and the small helpers every other part uses.
-// hydrate.py joins core.js, nm1.js, secp256k1.js, org-engine.js, member.js, workspace.js,
-// viewer.js and boot.js, in that order, inside one strict-mode function.
-var RELAY_URL = 'wss://' + location.host;
+// hydrate.py joins core.js, ui.js, nm1.js, secp256k1.js, org-engine.js, member.js, workspace.js,
+// viewer.js and boot.js, in that order, inside one strict-mode function. The hosted page of a
+// company origin joins core.js, ui.js, workspace.js and hosted.js only: nothing that holds a raw
+// key or a room key (hydrate.py HOSTED_CONSOLE_SCRIPTS).
+//
+// The page's own settings, written by hydrate.py on <main id="page">: data-base, the path the
+// relay and its gateway live under on this origin ("" at the root); data-relay, the relay's
+// NIP-42 URL ("" for wss:// on this host); data-principal, where the hosted page asks the
+// origin's Console for the principal it signs in to the gateway with ("" on the full console).
+var PAGE = document.getElementById('page');
+var BASE = (PAGE && PAGE.dataset.base) || '';
+var PRINCIPAL_URL = (PAGE && PAGE.dataset.principal) || '';
+var HOSTED = PRINCIPAL_URL !== '';
+var RELAY_URL = canonicalRelay((PAGE && PAGE.dataset.relay) || 'wss://' + location.host) || 'wss://' + location.host;
 var KIND_NAMES = { 1059: 'gift wrap', 4410: 'envelope', 4411: 'receipt' };
 var state = { ws: null, me: null, member: false, relayKey: null, signer: null, busy: false, membershipSub: null,
               pending: new Map(), subs: new Map(), seq: 0, group: null, link: null,
@@ -21,4 +32,17 @@ function action(fn) {
     if (ev) ev.preventDefault();
     return Promise.resolve().then(fn).catch(function (err) { log(err && err.message ? err.message : String(err), 'bad'); });
   };
+}
+// A relay URL in its one canonical form, nostr-mailbox's canonical_relay_url: ws:// or wss://, the
+// host lowercased, no default port, no credentials, query or fragment, and a path of unreserved
+// segments with no trailing slash (wss://h/wire/ is wss://h/wire). null for anything else. Every
+// comparison of relay URLs in this page goes through it: the relay compares NIP-42 proofs with its
+// own URL literally, so a URL is signed and compared only in this form.
+function canonicalRelay(text) {
+  var u;
+  try { u = new URL(String(text)); } catch (err) { return null; }
+  if ((u.protocol !== 'wss:' && u.protocol !== 'ws:') || !u.hostname || u.username || u.password || u.search || u.hash) return null;
+  var path = u.pathname === '/' ? '' : u.pathname.replace(/\/$/, '');
+  if (path && (!/^(\/[A-Za-z0-9._~-]+)+$/.test(path) || /(^|\/)\.\.?(\/|$)/.test(path))) return null;
+  return u.protocol + '//' + u.host + path;          // URL lowercases the host and drops a default port
 }

@@ -91,13 +91,9 @@ function readInviteLink(fragment, includeBundle) {
 // END invite-link reader
 
 // --------------------------------------------------------------- this browser
-// Cleared on boot so browsers with an older stored preference always open on chalk paper.
-var THEME_KEY = 'nostr-relay-deploy/theme';
-// A room's key, for one member: ROOM_KEY_PREFIX + <member's hex key> + '/' + <room>.
+// A room's key, for one member: ROOM_KEY_PREFIX + <member's hex key> + '/' + <room>. Kept in this
+// browser's storage (ui.js storage()), which is why this file is never part of the hosted page.
 var ROOM_KEY_PREFIX = 'nostr-relay-deploy/room-key/';
-function storage() {
-  try { return window.localStorage; } catch (err) { log('Browser storage is unavailable. ' + err.message, 'bad'); return null; }
-}
 function roomKey(room) {
   var store = storage(), name = ROOM_KEY_PREFIX + state.me + '/' + room;
   var held = store && store.getItem(name);
@@ -170,7 +166,7 @@ function pastedInvite(given) {
   }
   return link;
 }
-function forThisRelay(link) { return !link.token || new URL(link.relay).href === RELAY_URL + '/'; }
+function forThisRelay(link) { return !link.token || canonicalRelay(link.relay) === RELAY_URL; }
 function usableHere(link) { return !link.error && !/^nsec1/i.test(link.code) && forThisRelay(link); }
 function renderLink() {
   var link = state.link;
@@ -218,18 +214,6 @@ function renderLink() {
 // own /join/ page, with the token in the fragment, which a browser never sends to a server.
 function joinUrl(token) { return location.origin + '/join/#' + token; }
 // END join link
-function copier(id) {
-  return function (ev) {
-    var button = ev.currentTarget;
-    navigator.clipboard.writeText($(id).textContent).then(function () { button.textContent = 'Copied'; },
-      function () { button.textContent = 'Select & copy'; });
-  };
-}
-// The label stays until the button loses focus, rather than for a guessed delay.
-function copyButton(button, id) {
-  button.addEventListener('click', copier(id));
-  button.addEventListener('blur', function () { button.textContent = 'Copy'; });
-}
 
 // --------------------------------------------------------------------- the wire
 function send(message) {

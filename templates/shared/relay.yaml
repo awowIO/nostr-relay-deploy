@@ -11,7 +11,7 @@ logdir: ./data/logs
 
 nip11:
   name: {{ relay_name_yaml }}
-  url: ""         # set by NCLI_NIP11_URL: the exact wss:// URL clients sign in NIP-42
+  url: ""         # set by NCLI_NIP11_URL: wss://<relay_host><relay_path>, signed in NIP-42
   privkey: ""     # set by NCLI_NIP11_PRIVKEY: the relay's own signing key, never in Git
   limitation:
     # Gate 1: no socket reads or writes anything before it answers the NIP-42 challenge.
@@ -53,8 +53,10 @@ groups:
 recipientOnlyKinds: [1059, 4410, 4411]
 
 # A browser opening https://<relay host>/ gets the relay's own page, built from NIP-11.
-# The Caddyfile and the IngressRoute route GET and HEAD / to it.
-homepage: true
+# The Caddyfile and the IngressRoute route GET and HEAD / to it. Under a `relay_path` it is
+# off (false): the edges send a browser at that path nowhere near the relay, and the host's
+# `/` belongs to someone else. (ncli still answers a browser at its `/` with a small page.)
+homepage: {{ relay_homepage }}
 
 limits:
   events:
@@ -75,8 +77,15 @@ limits:
 # must name this relay's public host (from NCLI_NIP11_URL) in a `server` tag.
 blossom:
   enabled: true
+  # The address an upload's descriptor gives its blob, <publicURL>/media/<sha256>.<ext>.
+  # "" derives it from NCLI_NIP11_URL's scheme and host, which is right at the root of the
+  # host. Under a `relay_path` it is https://<relay_host><relay_path>, since ncli would drop
+  # the path. The compose target reads relay_host here, so its .env's RELAY_HOST must be
+  # relay_host (as .env.example has it); a new host is a new hydration.
+  publicURL: {{ blossom_public_url_yaml }}
   # PUT here; GET or HEAD a blob at /<sha256>[.ext] or /media/<sha256>[.ext]. The
-  # Caddyfile and the IngressRoute route exactly these and nothing else.
+  # Caddyfile and the IngressRoute route exactly these and nothing else, under the
+  # `relay_path` when there is one, which they take off before the relay sees the request.
   uploadPaths: [/upload, /media/upload]
   blobPrefix: /media
   # max_blob_bytes from relay.local.toml. There is no total quota: blobs share the data

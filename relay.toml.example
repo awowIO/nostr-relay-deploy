@@ -19,7 +19,10 @@
 # section you keep is all or nothing: hydrate.py refuses unknown and missing keys rather than
 # guessing.
 
-relay_host = "relay.example.com"       # public DNS name; clients sign wss://<relay_host> in NIP-42
+relay_host = "relay.example.com"       # public DNS name; clients sign wss://<relay_host><relay_path> in NIP-42
+relay_path = ""                        # "" : the relay owns its host's root. "/wire": it lives under that path of a
+                                       # host it shares (app.example.com/wire): the edges route only below it and
+                                       # take it off before ncli, which answers at its root paths only
 relay_name = "Private campaign relay"  # NIP-11 name
 events_per_minute = 60                 # per key, with a burst of the same size
 max_blob_bytes = 104857600             # 100 MiB per Blossom blob, the pinned ncli release's default
@@ -43,7 +46,8 @@ console_node_selector = ""             # required node labels for the console po
 traefik_namespace = "traefik"          # namespace of the Traefik pods that reach the relay
 traefik_pod_selector = "app.kubernetes.io/name=traefik"  # their labels; "" admits any pod there
 traefik_egress_network_policy = false  # set true if namespace `traefik` enforces default-deny egress
-web_console = false                    # true: serve the Web Console at / and /join (with or without a trailing slash), from [console]
+web_console = false                    # true: serve the Web Console at / and /join (with or without a trailing slash), from [console];
+                                       # under relay_path, the hosted page at <relay_path>, <relay_path>/ and <relay_path>/join(/)
 ingress_enabled = true                 # false: no IngressRoute, so no Traefik entry point reaches the relay (needs
                                        # web_console = false and traefik_egress_network_policy = false)
 external_ips = []                      # node addresses the relay's Service answers ws:// on at port 5500, e.g. ["10.0.0.5"]
@@ -65,6 +69,9 @@ landing = "viewer"                     # the tab a bare address opens: "viewer" 
 request_access_url = ""                # optional https:// or mailto: link shown as "Need an invite?"; "" shows none
 extra_script = {}                      # optional { src = "https://…/x.js", origins = ["https://…"], frame_origins = [] }:
                                        # one more script, and the origins the page's policy admits for it
+principal_url = ""                     # the path on the page's own origin the hosted page POSTs to for its principal,
+                                       # e.g. "/api/v1/principal". Required with relay_path and web_console = true, where
+                                       # the console is the hosted page, which holds no raw key; "" without relay_path
 
 [hygiene]
 forbidden_tokens = []                  # extra case-insensitive strings --check-clean must never find

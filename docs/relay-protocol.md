@@ -11,6 +11,17 @@
 | GET or HEAD | `/join` or `/join/` | The Web Console, on Kubernetes with `web_console = true` |
 
 Caddy and Traefik filter public requests before they reach ncli. Other routes return 404.
+With `relay_path` set, every path above sits under it (`/wire`, `/wire/upload`,
+`/wire/<sha256>`, `/wire/join/`), and the edges take the path off before ncli. At the path
+itself only a WebSocket upgrade and a NIP-11 request reach the relay, and a browser there
+gets the hosted console page, with `web_console = true`, or nothing. NIP-42 proofs then name
+`wss://<relay_host><relay_path>`, and an upload's descriptor gives
+`https://<relay_host><relay_path>/media/<sha256>.<ext>`. Blob authorizations still name the
+host alone in their `server` tag.
+
+Both edges answer every blob download, whole, partial or `HEAD`, with `Cache-Control: private,
+no-store` in place of the relay's `public, max-age=31536000, immutable`, so no shared cache
+keeps a members-only blob.
 Send the NIP-11 media type on its own: ncli returns 400 for an Accept list that mixes it
 with other media types. The signup gateway's routes (`/auth/`, `/api/`, `/mcp` and the
 others in [gateway/README.md](../gateway/README.md)) are not part of these edges.

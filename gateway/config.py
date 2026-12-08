@@ -7,15 +7,18 @@ MAX_INVITES_PER_USER_DAY, MAX_ROOM_STREAMS_PER_USER, MAX_MCP_SESSIONS_PER_USER, 
 RELAY_TIMEOUT_SECONDS, OIDC_STATE_TTL_SECONDS, MCP_SSE_KEEPALIVE_SECONDS,
 ROOM_STREAM_POLL_SECONDS, ROOM_STREAM_KEEPALIVE_SECONDS, ALLOWED_EMAIL_DOMAINS, ALLOWED_EMAILS,
 TRUSTED_ROOM_AUTHORITIES, CROSSWIRE_META_KEYS (nostr-mailbox's own: which `meta` keys hosted
-posts carry; never machine), LEGACY_PUBLIC_ORIGINS, TENANT_WIRE_DOMAIN, and, together,
-INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID (gateway/perimeter.py).
+posts carry; never machine), LEGACY_PUBLIC_ORIGINS, PUBLIC_PATH, TENANT_DOMAIN, together
+INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID (gateway/perimeter.py), and
+together CONSOLE_PRINCIPAL_KEYS and CONSOLE_PRINCIPAL_ISSUER (gateway/principal.py).
 gateway/README.md says what each one does. A value that is missing or malformed stops the
 process with a message naming it; nothing is guessed. ALLOWED_EMAIL_DOMAINS and ALLOWED_EMAILS
 make the gateway private (gateway/admission.py). Either one set but empty also stops the process:
 an allowlist that renders blank must not leave a private relay open to everyone. So does a
-TENANT_WIRE_DOMAIN or LEGACY_PUBLIC_ORIGINS set but empty, and a tenant gateway that is not
-private: every company's people sign in with the same provider, and a public tenant gateway
-would give any of them an account on this company's relay."""
+TENANT_DOMAIN or LEGACY_PUBLIC_ORIGINS set but empty, a gateway under a base path that is not
+private or takes no Console principal (its origin's root, and its one browser session, are the
+Console's), and the retired TENANT_WIRE_DOMAIN. RELAY_PUBLIC_URL must be written in the canonical
+form nostr-mailbox's `canonical_relay_url` gives (lowercase, no default port, no trailing slash):
+the relay compares NIP-42 proofs with it literally."""
 from __future__ import annotations
 
 import ipaddress
@@ -30,11 +33,19 @@ from urllib.parse import urlsplit
 from nostr_mailbox import bech32, cli, identity, origin, spool
 from nostr_mailbox.errors import NostrError
 from nostr_mailbox.event import DEFAULT_WAIT_S
-from nostr_mailbox.profile import ProfileError, slug
+from nostr_mailbox.profile import ProfileError, canonical_relay_url, slug
 
-from . import perimeter
+from . import perimeter, principal
 from .admission import DOMAINS_ENV, EMAILS_ENV, PUBLIC, Admission, parse_addresses, parse_domains
-from .perimeter import LEGACY_ENV, TENANT_DOMAIN_ENV, IngressPolicy, ServedOrigin
+from .perimeter import (
+    LEGACY_ENV,
+    PATH_ENV,
+    RETIRED_TENANT_ENV,
+    TENANT_DOMAIN_ENV,
+    IngressPolicy,
+    ServedOrigin,
+)
+from .principal import PrincipalPolicy
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 # RFC 2104 §3: an HMAC key shorter than the hash's output (32 bytes for SHA-256) weakens it.
@@ -97,13 +108,20 @@ def _origin(name: str, value: str) -> str:
 
 
 def _relay_url(name: str, value: str, *, public: bool) -> str:
-    parts = urlsplit(value)
-    if parts.scheme not in ("wss", "ws") or not parts.hostname or parts.query or parts.fragment:
-        raise ConfigError(f"{name} must be a ws:// or wss:// URL, got {value!r}")
-    if public and parts.scheme == "ws" and not _loopback(parts.hostname):
+    """A relay URL in nostr-mailbox's canonical form. The public one (the NIP-42 URL) must already
+    be written so: the relay compares proofs with it literally, and a gateway that normalised it
+    silently would sign a URL its relay's NCLI_NIP11_URL does not say."""
+    try:
+        canonical = canonical_relay_url(value, name)
+    except ProfileError as exc:
+        raise ConfigError(str(exc)) from exc
+    if public and urlsplit(canonical).scheme == "ws" and not _loopback(urlsplit(canonical).hostname or ""):
         raise ConfigError(f"{name} is the address members dial and the NIP-42 relay URL: it must be "
                           f"wss:// beyond loopback, got {value!r}")
-    return value
+    if public and canonical != value:
+        raise ConfigError(f"{name} must be written in its canonical form, {canonical!r}, got {value!r}: the relay "
+                          "compares NIP-42 proofs with its NCLI_NIP11_URL literally, so both name that one form")
+    return canonical
 
 
 def _count(env: Mapping[str, str], name: str, default: int | None) -> int | None:
@@ -235,45 +253,82 @@ def _legacy_origins(env: Mapping[str, str], public_origin: str) -> tuple[str, ..
     return tuple(known.url for known in served[1:])
 
 
-def _company(env: Mapping[str, str], public_origin: str, relay_public: str, legacy: tuple[str, ...],
+def _public_path(env: Mapping[str, str]) -> str:
+    raw = env.get(PATH_ENV)
+    if raw is None:
+        return ""
+    try:
+        return perimeter.base_path(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def _principal(env: Mapping[str, str]) -> PrincipalPolicy | None:
+    try:
+        return principal.principal_policy(env.get(principal.KEYS_ENV), env.get(principal.ISSUER_ENV))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def _embedded(path: str, policy: PrincipalPolicy | None, admission: Admission) -> None:
+    """A gateway under a base path lives on an origin whose root, and whose one browser session, are
+    another application's (the Console's): it takes that application's principal and sets no cookie
+    of its own, and it is private. A principal without a base path has no origin to sign in on."""
+    if path and policy is None:
+        raise ConfigError(f"{PATH_ENV} ({path}) puts this gateway under another application's origin, whose "
+                          f"browser session is that application's: set {principal.KEYS_ENV} and "
+                          f"{principal.ISSUER_ENV}, so browsers sign in with its principal (gateway/principal.py)")
+    if policy is not None and not path:
+        raise ConfigError(f"{principal.KEYS_ENV} and {principal.ISSUER_ENV} sign browsers in on an origin whose root "
+                          f"is the Console's: set {PATH_ENV} (e.g. /wire), or unset both")
+    if path and not admission.restricted:
+        raise ConfigError(f"a gateway under {PATH_ENV} must be private: set {DOMAINS_ENV} or {EMAILS_ENV} to the "
+                          "company's own domains or people")
+
+
+def _company(env: Mapping[str, str], public_origin: str, path: str, relay_public: str, legacy: tuple[str, ...],
              admission: Admission) -> str | None:
-    """With TENANT_WIRE_DOMAIN set, the company whose Crosswire host PUBLIC_ORIGIN is
-    (gateway/perimeter.py), after checking that RELAY_PUBLIC_URL is that host's canonical NIP-42
-    URL, that no legacy origin is another company's host, and that the gateway is private."""
+    """With TENANT_DOMAIN set, the company whose origin PUBLIC_ORIGIN is (gateway/perimeter.py), after
+    checking that the gateway sits under a base path there, that RELAY_PUBLIC_URL is that origin's
+    canonical NIP-42 URL under the same path, that no legacy origin is another company's, and that the
+    gateway is private."""
+    if env.get(RETIRED_TENANT_ENV) is not None:
+        raise ConfigError(f"{RETIRED_TENANT_ENV} is retired: Crosswire lives under a path of the company's own origin. "
+                          f"Set {TENANT_DOMAIN_ENV}, PUBLIC_ORIGIN=https://<company>.<{TENANT_DOMAIN_ENV}>, "
+                          f"{PATH_ENV}=/wire and RELAY_PUBLIC_URL=wss://<company>.<{TENANT_DOMAIN_ENV}>/wire")
     raw = env.get(TENANT_DOMAIN_ENV)
     if raw is None:
         return None
     if not raw.strip():
         raise ConfigError(f"{TENANT_DOMAIN_ENV} is set but empty. Unset it, or name the parent of the company "
-                          "hosts, such as app.example.com")
+                          "origins, such as app.example.com")
     try:
         domain = perimeter.tenant_domain(raw)
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
     host = urlsplit(public_origin).hostname or ""
-    company = perimeter.wire_company(host, domain) if public_origin == f"https://{host}" else None
+    company = perimeter.company_of(host, domain) if public_origin == f"https://{host}" else None
     if company is None:
-        raise ConfigError(f"PUBLIC_ORIGIN must be https://<company>{perimeter.WIRE_SUFFIX}.{domain} on a tenant "
-                          f"gateway ({TENANT_DOMAIN_ENV}): lowercase, one label before {domain}, and no port. "
+        raise ConfigError(f"PUBLIC_ORIGIN must be https://<company>.{domain} on a company gateway "
+                          f"({TENANT_DOMAIN_ENV}): lowercase, one label before {domain}, and no port. "
                           f"Got {public_origin!r}")
-    try:
-        perimeter.check_company(company)
-    except ValueError as exc:
-        raise ConfigError(f"PUBLIC_ORIGIN: {exc}") from exc
-    canonical = f"wss://{host}"
+    if not path:
+        raise ConfigError(f"a company gateway ({TENANT_DOMAIN_ENV}) lives under a path of the company's origin, "
+                          f"whose root is the Console's: set {PATH_ENV}, such as /wire")
+    canonical = f"wss://{host}{path}"
     if relay_public != canonical:
-        raise ConfigError(f"RELAY_PUBLIC_URL must be {canonical} on this tenant gateway, got {relay_public!r}. "
-                          "The relay takes NIP-42 proofs for one URL, the company's Crosswire host, and its "
-                          "NCLI_NIP11_URL must be that same URL, with no port, path or trailing slash")
+        raise ConfigError(f"RELAY_PUBLIC_URL must be {canonical} on this company gateway, got {relay_public!r}. "
+                          f"The relay takes NIP-42 proofs for one URL, the company's origin under {path}, and its "
+                          "NCLI_NIP11_URL must be that same URL, with no port or trailing slash")
     for listed in legacy:
         legacy_host = urlsplit(listed).hostname or ""
         if legacy_host == domain or legacy_host.endswith(f".{domain}"):
             raise ConfigError(f"{LEGACY_ENV}: {listed!r} is under {domain}, where every host is some company's "
                               "own. List only the shared host this company is moving off")
     if not admission.restricted:
-        raise ConfigError(f"a tenant gateway ({TENANT_DOMAIN_ENV}) must be private: set {DOMAINS_ENV} or "
+        raise ConfigError(f"a company gateway ({TENANT_DOMAIN_ENV}) must be private: set {DOMAINS_ENV} or "
                           f"{EMAILS_ENV} to the company's own domains or people. Every company signs in with the "
-                          "same provider, and a public tenant gateway gives any of them an account on this "
+                          "same provider, and a public company gateway gives any of them an account on this "
                           "company's relay")
     return company
 
@@ -326,8 +381,12 @@ class Settings:
     meta_keys: tuple[str, ...] = HOSTED_META_KEYS
     # Origins answered beside PUBLIC_ORIGIN while clients move off them (LEGACY_PUBLIC_ORIGINS).
     legacy_origins: tuple[str, ...] = ()
-    # The company whose Crosswire host PUBLIC_ORIGIN is, when TENANT_WIRE_DOMAIN is set.
+    # The company whose origin PUBLIC_ORIGIN is, when TENANT_DOMAIN is set.
     company: str | None = None
+    # The base path the gateway's surface lives under on PUBLIC_ORIGIN (PUBLIC_PATH): "" for the root.
+    public_path: str = ""
+    # The Console principal browsers sign in with on PUBLIC_ORIGIN when it has a base path.
+    principal: PrincipalPolicy | None = None
     # What a tenant edge's attestation must say (INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY,
     # TENANT_CONTAINER_ID). None: no attestation is checked.
     ingress: IngressPolicy | None = None
@@ -343,33 +402,42 @@ class Settings:
 
     @property
     def served_origins(self) -> tuple[ServedOrigin, ...]:
-        return tuple(ServedOrigin.of(url) for url in self.origins)
+        """PUBLIC_ORIGIN under PUBLIC_PATH, then each legacy origin at its root."""
+        return (ServedOrigin.of(self.public_origin, self.public_path),
+                *(ServedOrigin.of(url) for url in self.legacy_origins))
+
+    @property
+    def public_base(self) -> str:
+        """Where the gateway's routes are on PUBLIC_ORIGIN: `<PUBLIC_ORIGIN><PUBLIC_PATH>`."""
+        return self.public_origin + self.public_path
 
     @property
     def mcp_url(self) -> str:
         """The canonical MCP endpoint, the one the console and every new client are told."""
-        return self.mcp_url_at(self.public_origin)
+        return self.mcp_url_at(self.public_base)
 
     @staticmethod
-    def mcp_url_at(origin: str) -> str:
-        return f"{origin}/mcp"
+    def mcp_url_at(base: str) -> str:
+        return f"{base}/mcp"
 
     @staticmethod
-    def resource_metadata_url_at(origin: str) -> str:
-        return f"{origin}/.well-known/oauth-protected-resource/mcp"
+    def resource_metadata_url_at(served: ServedOrigin) -> str:
+        """RFC 9728 §3.1: the metadata URL of the resource `<base>/mcp`, the well-known prefix
+        inserted between the origin and the resource's path."""
+        return served.url + served.metadata_path
 
     @staticmethod
-    def redirect_uri_at(origin: str) -> str:
-        return f"{origin}/auth/callback"
+    def redirect_uri_at(base: str) -> str:
+        return f"{base}/auth/callback"
 
-    def audiences_at(self, origin: str) -> list[str]:
-        """What an access token presented at `origin` may name in `aud`. A private gateway takes
+    def audiences_at(self, base: str) -> list[str]:
+        """What an access token presented under `base` may name in `aud`. A private gateway takes
         exactly the resource it advertises there (RFC 9728 metadata, the browser's own request):
-        `<origin>/mcp`. A public gateway also takes the bare origin, as it always did. A token
-        for another served origin is refused: each origin is its own resource (RFC 8707)."""
+        `<base>/mcp`. A public gateway also takes the bare base, as it always did. A token for
+        another served origin is refused: each origin is its own resource (RFC 8707)."""
         if self.admission.restricted:
-            return [self.mcp_url_at(origin)]
-        return [origin, self.mcp_url_at(origin)]
+            return [self.mcp_url_at(base)]
+        return [base, self.mcp_url_at(base)]
 
     @property
     def homes_dir(self) -> Path:
@@ -445,9 +513,15 @@ class Settings:
         homes_dir = _homes_dir(env, data_dir)
         admission = _admission(env)
         legacy = _legacy_origins(env, public_origin)
+        path = _public_path(env)
+        policy = _principal(env)
+        company = _company(env, public_origin, path, relay_public, legacy, admission)
+        _embedded(path, policy, admission)
         return cls(
             legacy_origins=legacy,
-            company=_company(env, public_origin, relay_public, legacy, admission),
+            company=company,
+            public_path=path,
+            principal=policy,
             ingress=_ingress(env),
             meta_keys=_meta_keys(env),
             public_origin=public_origin,

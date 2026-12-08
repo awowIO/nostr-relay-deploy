@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from nostr_mailbox import cli, mcp
 from nostr_mailbox import keyring as keyrings
 from nostr_mailbox.groups import ROLES, TopicError, topic_id
-from nostr_mailbox.profile import ProfileError, Trust
+from nostr_mailbox.profile import ProfileError, Trust, canonical_relay_url
 
 from .config import Settings
 from .errors import ApiError
@@ -82,8 +82,10 @@ def _refused(code: str, message: str) -> ApiError:
 
 
 def relay_name(declaration: dict) -> str:
-    """The relay a declaration names: its NIP-42 URL, which is the public one."""
-    return declaration.get("relay_auth_url") or declaration["relay"]
+    """The relay a declaration names: its NIP-42 URL, which is the public one, in nostr-mailbox's
+    canonical form, so a token or declaration written `wss://h/wire/` or `wss://h:443/wire` names
+    the relay `wss://h/wire` is. ProfileError for one that is no relay URL."""
+    return canonical_relay_url(declaration.get("relay_auth_url") or declaration["relay"])
 
 
 @dataclass(frozen=True)
@@ -181,10 +183,11 @@ class TokenRewriter:
         token = self._token_text(text)
         try:
             code, bundle, member, extra = cli._decode_invite_token(token)
-        except (ProfileError, ValueError) as exc:
+            named = relay_name(bundle)
+        except (ProfileError, ValueError, KeyError) as exc:
             raise _refused("invalid_token", str(exc)) from exc
         if not self._ours(bundle):
-            raise ForeignToken(f"this token is for {relay_name(bundle)}; the hosted gateway joins "
+            raise ForeignToken(f"this token is for {named}; the hosted gateway joins "
                                f"{self.settings.relay_public_url} only. Join that relay from your own "
                                "machine with `crosswire join`")
         if bundle.get("blossom"):

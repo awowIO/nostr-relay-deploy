@@ -47,9 +47,9 @@ spec:
           image: {{ ncli_image }}
           args: ["relay", "--config", "/app/ncli/relay.yaml"]
           env:
-            # The exact URL every client signs in its NIP-42 proof, and the host a blob
-            # authorization must name.
-            - { name: NCLI_NIP11_URL, value: "wss://{{ relay_host }}" }
+            # The exact URL every client signs in its NIP-42 proof (with relay_path, if one
+            # is set), and the host a blob authorization must name.
+            - { name: NCLI_NIP11_URL, value: "wss://{{ relay_host }}{{ relay_path }}" }
             - name: NCLI_NIP11_PRIVKEY
               valueFrom:
                 secretKeyRef: { name: {{ signing_secret }}, key: RELAY_SIGNING_KEY }

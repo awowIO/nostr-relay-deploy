@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: awowIO/nostr-mailbox
-          ref: bcda29a7a282ffa3cee7e5812b0e1b5e2f62ef50
+          ref: 2b4c25fd9c9494b2fd2b4ae11f253b82e4f1a499
           path: mailbox
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

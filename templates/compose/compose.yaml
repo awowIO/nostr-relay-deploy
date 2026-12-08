@@ -9,7 +9,11 @@
 #   ( set -C; { grep '^RELAY_HOST=' .env.example; printf 'RELAY_SIGNING_KEY='
 #               openssl rand -hex 32; } > .env )
 #   docker compose config --quiet && docker compose up -d
-#   curl -fsS -H 'Accept: application/nostr+json' "https://{{ relay_host }}/"
+#   curl -fsS -H 'Accept: application/nostr+json' "https://{{ relay_host }}{{ relay_root }}"
+#
+# RELAY_HOST in .env must stay {{ relay_host }}, the relay_host this was hydrated for: the
+# commands here name it, and so does relay.yaml's blob address under a relay_path. To move
+# the relay, change relay_host and hydrate again.
 #
 # `set -C` refuses to overwrite an existing .env: that file holds the relay's signing key.
 # Keep it in the host's secret backup and out of Git. `data/` holds the event store and
@@ -18,7 +22,7 @@
 # Then enrol your own key and invite a member (nostr-mailbox reaches ncli through
 # `docker compose exec`):
 #
-#   nostr-mailbox setup --relay wss://{{ relay_host }} --campaign <campaign> --compose compose.yaml
+#   nostr-mailbox setup --relay wss://{{ relay_host }}{{ relay_path }} --campaign <campaign> --compose compose.yaml
 #   nostr-mailbox invite --compose compose.yaml          # one key, one use, seven days
 services:
   edge:
@@ -47,9 +51,9 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      # The exact URL every client signs in its NIP-42 proof, and the host a blob
-      # authorization must name.
-      NCLI_NIP11_URL: wss://${RELAY_HOST:?Set RELAY_HOST}
+      # The exact URL every client signs in its NIP-42 proof (with relay_path, if one is
+      # set), and the host a blob authorization must name.
+      NCLI_NIP11_URL: wss://${RELAY_HOST:?Set RELAY_HOST}{{ relay_path }}
       NCLI_NIP11_PRIVKEY: ${RELAY_SIGNING_KEY:?Set RELAY_SIGNING_KEY}
       HOME: /app/ncli/data            # where `ncli relay invites create` keeps its logs
     volumes:

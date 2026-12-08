@@ -75,6 +75,7 @@ from nostr_mailbox.loopback import LoopbackRelay
 from nostr_mailbox.profile import Kind, ProfileError, Trust
 from nostr_mailbox.relay import RelayClient, RelayError, RelayTimeout
 
+from gateway import migrate
 from gateway.app import FEED_LIMIT_MAX, MESSAGE_BODY_MAX_BYTES, create_app
 from gateway.config import ConfigError, Settings
 from gateway.mcp_bridge import Bridge
@@ -741,12 +742,12 @@ def test_tokens_from_an_issuer_clock_a_moment_ahead_are_admitted(gateway):
     signed = gateway.sign_in(new_sub(), iat=ahead)
     assert (signed.status_code, signed.headers.get("location")) == (302, "/#relay"), signed.text
     verifier = Verifier(gateway.settings)
-    assert verifier.access_token(gateway.issuer.access_token("early", aud=[MCP_URL], iat=ahead, nbf=ahead), origin=PUBLIC_ORIGIN).sub == "early"
+    assert verifier.access_token(gateway.issuer.access_token("early", aud=[MCP_URL], iat=ahead, nbf=ahead), base=PUBLIC_ORIGIN).sub == "early"
     far = int(time.time()) + 30
     refused = gateway.sign_in(new_sub(), iat=far)
     assert refused.status_code == 400 and "not yet valid" in refused.text, refused.text
     with pytest.raises(ImmatureSignatureError):
-        verifier.access_token(gateway.issuer.access_token("early", aud=[MCP_URL], nbf=far), origin=PUBLIC_ORIGIN)
+        verifier.access_token(gateway.issuer.access_token("early", aud=[MCP_URL], nbf=far), base=PUBLIC_ORIGIN)
 
 
 def test_a_bearer_names_this_gateway_and_nothing_else(gateway):
@@ -755,10 +756,10 @@ def test_a_bearer_names_this_gateway_and_nothing_else(gateway):
     issuer's resources must not replay here."""
     verifier, issuer = Verifier(gateway.settings), gateway.issuer
     for aud in ([MCP_URL], [PUBLIC_ORIGIN], [PUBLIC_ORIGIN, MCP_URL], MCP_URL):
-        assert verifier.access_token(issuer.access_token("someone", aud=aud), origin=PUBLIC_ORIGIN).sub == "someone", aud
+        assert verifier.access_token(issuer.access_token("someone", aud=aud), base=PUBLIC_ORIGIN).sub == "someone", aud
     for aud in ([MCP_URL, "https://other.example"], ["https://other.example", PUBLIC_ORIGIN]):
         with pytest.raises(InvalidAudienceError, match="other.example"):
-            verifier.access_token(issuer.access_token("someone", aud=aud), origin=PUBLIC_ORIGIN)
+            verifier.access_token(issuer.access_token("someone", aud=aud), base=PUBLIC_ORIGIN)
 
 
 class FailurePage(HTMLParser):
@@ -2517,22 +2518,22 @@ def test_a_private_gateways_bearer_names_its_mcp_resource_alone_and_when_it_was_
     revocation cutoff reads. A public gateway still takes the bare origin as well."""
     gw = make_gateway(**PRIVATE)
     verifier, issuer = Verifier(gw.settings), gw.issuer
-    assert verifier.access_token(issuer.access_token("someone", aud=[MCP_URL]), origin=PUBLIC_ORIGIN).sub == "someone"
-    assert verifier.access_token(issuer.access_token("someone", aud=MCP_URL), origin=PUBLIC_ORIGIN).issued_at is not None
+    assert verifier.access_token(issuer.access_token("someone", aud=[MCP_URL]), base=PUBLIC_ORIGIN).sub == "someone"
+    assert verifier.access_token(issuer.access_token("someone", aud=MCP_URL), base=PUBLIC_ORIGIN).issued_at is not None
     for aud in ([PUBLIC_ORIGIN], PUBLIC_ORIGIN, [PUBLIC_ORIGIN, MCP_URL], [MCP_URL, "https://other.example"]):
         with pytest.raises(InvalidAudienceError):
-            verifier.access_token(issuer.access_token("someone", aud=aud), origin=PUBLIC_ORIGIN)
+            verifier.access_token(issuer.access_token("someone", aud=aud), base=PUBLIC_ORIGIN)
     now = int(time.time())
     undated = issuer.sign({"iss": issuer.url, "sub": "someone", "aud": [MCP_URL], "exp": now + 60}, key="ec")
     with pytest.raises(MissingRequiredClaimError):
-        verifier.access_token(undated, origin=PUBLIC_ORIGIN)
+        verifier.access_token(undated, base=PUBLIC_ORIGIN)
     ada = new_sub()
     assert gw.sign_in(ada, email="ada@work.example", **VOUCHED).status_code == 302
     origin_only = {"Authorization": "Bearer " + issuer.access_token(ada, aud=[PUBLIC_ORIGIN], email="ada@work.example",
                                                                     **VOUCHED)}
     assert mcp_call(gw, origin_only, "tools/list").status_code == 401
     public = Settings.from_env({k: v for k, v in gw.env.items() if k not in PRIVATE})
-    assert Verifier(public).access_token(issuer.access_token("x", aud=[PUBLIC_ORIGIN]), origin=PUBLIC_ORIGIN).sub == "x"
+    assert Verifier(public).access_token(issuer.access_token("x", aud=[PUBLIC_ORIGIN]), base=PUBLIC_ORIGIN).sub == "x"
 
 
 def test_sign_out_is_a_same_origin_post_and_a_get_only_asks(make_gateway):
@@ -4397,36 +4398,57 @@ def test_invite_terms_and_room_roles_are_added_to_a_database_written_before_them
     assert store.rooms("keeper")[0].role is None, "a room its account created keeps no role: it is the keeper's"
 
 
-# ========================================================== origins, tenant hosts, the edge
-# A company's Crosswire host under the example tenant domain, and the canonical NIP-42 URL its
-# relay knows itself by. ACME is the environment of that company's gateway: private, admitting
-# the company's own domain.
+# ========================================================== origins, company origins, the edge
+# A company's origin under the example tenant domain, Crosswire under its /wire path, and the
+# canonical NIP-42 URL its relay knows itself by. The Console of that origin signs principals with
+# CONSOLE_KEY. ACME is the environment of that company's gateway: private, admitting the company's
+# own domain, taking the Console's principal.
 TENANT_DOMAIN = "app.example.com"
-TENANT_HOST = f"acme-wire.{TENANT_DOMAIN}"
+TENANT_HOST = f"acme.{TENANT_DOMAIN}"
 TENANT_ORIGIN = f"https://{TENANT_HOST}"
-TENANT_RELAY = f"wss://{TENANT_HOST}"
-ACME = {"TENANT_WIRE_DOMAIN": TENANT_DOMAIN, "PUBLIC_ORIGIN": TENANT_ORIGIN, "RELAY_PUBLIC_URL": TENANT_RELAY,
-        "ALLOWED_EMAIL_DOMAINS": "acme.example"}
+WIRE = "/wire"
+TENANT_BASE = f"{TENANT_ORIGIN}{WIRE}"
+TENANT_RELAY = f"wss://{TENANT_HOST}{WIRE}"
+TENANT_MCP = f"{TENANT_BASE}/mcp"
+CONSOLE_KEY = Ed25519PrivateKey.generate()
+
+
+def ed25519_hex(key) -> str:
+    return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+
+ACME = {"TENANT_DOMAIN": TENANT_DOMAIN, "PUBLIC_ORIGIN": TENANT_ORIGIN, "PUBLIC_PATH": WIRE,
+        "RELAY_PUBLIC_URL": TENANT_RELAY, "ALLOWED_EMAIL_DOMAINS": "acme.example",
+        "CONSOLE_PRINCIPAL_KEYS": ed25519_hex(CONSOLE_KEY), "CONSOLE_PRINCIPAL_ISSUER": TENANT_ORIGIN}
 MCP_ACCEPT = {"Accept": "application/json, text/event-stream"}
 INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+
+
+def principal(account_id, email: str | None = "ada@acme.example", *, key=CONSOLE_KEY, **claims) -> dict:
+    """The headers of a hosted page's gateway call: the Console's principal for `account_id`, as
+    gateway/principal.py states it, and the console's request header."""
+    now = int(time.time())
+    body = {"iss": TENANT_ORIGIN, "aud": TENANT_BASE, "iat": now, "exp": now + 300, "account_id": account_id,
+            "email": email, "email_verified": True, "tenant_id": 12, "container_id": "ctr-acme", **claims}
+    token = jwt.encode({k: v for k, v in body.items() if v is not None}, key, algorithm="EdDSA")
+    return {"Authorization": f"Bearer {token}", **CSRF}
 
 
 @pytest.fixture(scope="session")
 def tenant_relay():
     """A second relay, switched as `relay_server` is, that knows itself by the company's own
-    Crosswire URL, as ncli does with NCLI_NIP11_URL=wss://<company>-wire.<tenant domain>."""
+    Crosswire URL, path and all, as ncli does with NCLI_NIP11_URL=wss://<company>.<domain>/wire
+    behind an edge that strips /wire."""
     with NcliRefusals(public_url=TENANT_RELAY, member_claims=True) as relay:
         yield relay
 
 
 @pytest.fixture
 def tenant_client(issuer, monkeypatch):
-    """The gateway's provider client, registered for the company's origin as well as the shared one:
-    each origin a gateway serves is a redirect URI and an audience of its client."""
-    monkeypatch.setattr(issuer, "client_audiences",
-                        [*issuer.client_audiences, TENANT_ORIGIN, f"{TENANT_ORIGIN}/mcp"])
+    """The gateway's provider client, registered for the company's /wire resource as well as the
+    shared origin's: each base a gateway serves is an audience of its client."""
+    monkeypatch.setattr(issuer, "client_audiences", [*issuer.client_audiences, TENANT_BASE, TENANT_MCP])
     return issuer
-
 
 def test_a_request_naming_a_host_the_gateway_does_not_serve_is_421_before_any_route(gateway):
     """Host (HTTP/2's :authority) must name the one origin the gateway serves, or the request is
@@ -4459,119 +4481,267 @@ def test_a_request_naming_a_host_the_gateway_does_not_serve_is_421_before_any_ro
         assert http.get("/healthz").status_code == 200
 
 
-def test_a_tenant_gateway_is_one_companys_crosswire_host_and_names_its_canonical_nip42_url(tmp_path, issuer):
-    """TENANT_WIRE_DOMAIN makes the gateway one company's: PUBLIC_ORIGIN is that company's single-
-    label Crosswire host, RELAY_PUBLIC_URL is exactly wss:// on it (the URL its relay takes NIP-42
-    proofs for), it admits only listed people, and no legacy origin is another company's host.
-    Anything else stops the process with a message naming what is wrong."""
+def test_a_company_gateway_lives_under_a_path_of_its_origin_and_names_its_canonical_nip42_url(tmp_path, issuer):
+    """TENANT_DOMAIN makes the gateway one company's: PUBLIC_ORIGIN is the company's own origin, the
+    gateway lives under PUBLIC_PATH there (the root and its browser session are the Console's), its
+    browsers sign in with the Console's principal, RELAY_PUBLIC_URL is exactly that origin under the
+    same path (the URL its relay takes NIP-42 proofs for, written canonically), it admits only listed
+    people, and no legacy origin is another company's. Anything else stops the process with a message
+    naming what is wrong; so does the retired TENANT_WIRE_DOMAIN."""
     env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret(), **ACME)
     settings = Settings.from_env(env)
     assert (settings.company, settings.origins, settings.relay_public_url) == ("acme", (TENANT_ORIGIN,), TENANT_RELAY)
+    assert (settings.public_base, settings.mcp_url, settings.served_origins[0].path) == (TENANT_BASE, TENANT_MCP, WIRE)
     moving = Settings.from_env({**env, "LEGACY_PUBLIC_ORIGINS": PUBLIC_ORIGIN})
-    assert (moving.origins, moving.mcp_url) == ((TENANT_ORIGIN, PUBLIC_ORIGIN), f"{TENANT_ORIGIN}/mcp")
-    # Without TENANT_WIRE_DOMAIN the gateway names no company, as before.
-    assert Settings.from_env(gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())).company is None
-    wire_host = f"PUBLIC_ORIGIN must be https://<company>-wire.{TENANT_DOMAIN}"
-    canonical = f"RELAY_PUBLIC_URL must be {TENANT_RELAY} on this tenant gateway"
-    globex = f"globex-wire.{TENANT_DOMAIN}"
+    assert [(o.url, o.path) for o in moving.served_origins] == [(TENANT_ORIGIN, WIRE), (PUBLIC_ORIGIN, "")]
+    plain = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())
+    assert (Settings.from_env(plain).company, Settings.from_env(plain).public_path) == (None, "")
+    canonical = f"RELAY_PUBLIC_URL must be written in its canonical form, {TENANT_RELAY!r}"
+    on_path = f"RELAY_PUBLIC_URL must be {TENANT_RELAY} on this company gateway"
+    origin = f"PUBLIC_ORIGIN must be https://<company>.{TENANT_DOMAIN}"
     for change, said in (
             ({"RELAY_PUBLIC_URL": f"{TENANT_RELAY}/"}, canonical),
-            ({"RELAY_PUBLIC_URL": f"{TENANT_RELAY}:443"}, canonical),
-            ({"RELAY_PUBLIC_URL": f"wss://{globex}"}, canonical),
-            ({"RELAY_PUBLIC_URL": RELAY_PUBLIC}, canonical),
-            ({"PUBLIC_ORIGIN": f"https://acme.{TENANT_DOMAIN}", "RELAY_PUBLIC_URL": f"wss://acme.{TENANT_DOMAIN}"},
-             wire_host),
-            ({"PUBLIC_ORIGIN": f"https://ops.{TENANT_HOST}", "RELAY_PUBLIC_URL": f"wss://ops.{TENANT_HOST}"}, wire_host),
-            ({"PUBLIC_ORIGIN": f"{TENANT_ORIGIN}:8443"}, wire_host),
-            ({"PUBLIC_ORIGIN": f"https://Acme-wire.{TENANT_DOMAIN}"}, wire_host),
-            ({"PUBLIC_ORIGIN": f"https://-wire.{TENANT_DOMAIN}", "RELAY_PUBLIC_URL": f"wss://-wire.{TENANT_DOMAIN}"},
-             wire_host),
-            ({"PUBLIC_ORIGIN": PUBLIC_ORIGIN, "RELAY_PUBLIC_URL": RELAY_PUBLIC}, wire_host),
-            # The slug "globex-wire" would have the workspace host globex-wire.<domain>: globex's Crosswire host.
-            ({"PUBLIC_ORIGIN": f"https://globex-wire-wire.{TENANT_DOMAIN}",
-              "RELAY_PUBLIC_URL": f"wss://globex-wire-wire.{TENANT_DOMAIN}"}, "ends in '-wire'"),
-            ({"ALLOWED_EMAIL_DOMAINS": None}, "a tenant gateway (TENANT_WIRE_DOMAIN) must be private"),
-            ({"LEGACY_PUBLIC_ORIGINS": f"https://{globex}"}, f"is under {TENANT_DOMAIN}"),
-            ({"LEGACY_PUBLIC_ORIGINS": f"https://{TENANT_DOMAIN}"}, f"is under {TENANT_DOMAIN}"),
+            ({"RELAY_PUBLIC_URL": f"wss://ACME.{TENANT_DOMAIN}{WIRE}"}, canonical),
+            ({"RELAY_PUBLIC_URL": f"wss://{TENANT_HOST}:443{WIRE}"}, canonical),
+            ({"RELAY_PUBLIC_URL": f"wss://{TENANT_HOST}"}, on_path),
+            ({"RELAY_PUBLIC_URL": f"wss://globex.{TENANT_DOMAIN}{WIRE}"}, on_path),
+            ({"RELAY_PUBLIC_URL": f"{TENANT_RELAY}/x"}, on_path),
+            ({"RELAY_PUBLIC_URL": f"{TENANT_RELAY}?q=1"}, "RELAY_PUBLIC_URL"),
+            ({"PUBLIC_ORIGIN": f"https://ops.{TENANT_HOST}", "RELAY_PUBLIC_URL": f"wss://ops.{TENANT_HOST}{WIRE}"}, origin),
+            ({"PUBLIC_ORIGIN": f"{TENANT_ORIGIN}:8443"}, origin),
+            ({"PUBLIC_ORIGIN": f"https://Acme.{TENANT_DOMAIN}"}, origin),
+            ({"PUBLIC_ORIGIN": PUBLIC_ORIGIN, "RELAY_PUBLIC_URL": f"{RELAY_PUBLIC}{WIRE}"}, origin),
+            ({"PUBLIC_PATH": None}, "lives under a path of the company's origin"),
+            ({"PUBLIC_PATH": "/wire/"}, "PUBLIC_PATH must be a path such as /wire"),
+            ({"PUBLIC_PATH": "wire"}, "PUBLIC_PATH must be a path such as /wire"),
+            ({"PUBLIC_PATH": "/wire/../kb"}, "PUBLIC_PATH must be a path such as /wire"),
+            ({"PUBLIC_PATH": "/wire//x"}, "PUBLIC_PATH must be a path such as /wire"),
+            ({"ALLOWED_EMAIL_DOMAINS": None}, "a company gateway (TENANT_DOMAIN) must be private"),
+            ({"CONSOLE_PRINCIPAL_KEYS": None}, "set CONSOLE_PRINCIPAL_KEYS too"),
+            ({"CONSOLE_PRINCIPAL_KEYS": None, "CONSOLE_PRINCIPAL_ISSUER": None},
+             "puts this gateway under another application's origin"),
+            ({"CONSOLE_PRINCIPAL_KEYS": "npub1notakey"}, "is not an Ed25519 public key as 64 hex characters"),
+            ({"TENANT_WIRE_DOMAIN": TENANT_DOMAIN}, "TENANT_WIRE_DOMAIN is retired"),
+            ({"LEGACY_PUBLIC_ORIGINS": f"https://globex.{TENANT_DOMAIN}"}, f"is under {TENANT_DOMAIN}"),
             ({"LEGACY_PUBLIC_ORIGINS": f"{TENANT_ORIGIN}:443"}, f"names the host and port of {TENANT_ORIGIN}"),
-            ({"LEGACY_PUBLIC_ORIGINS": f"{PUBLIC_ORIGIN} {PUBLIC_ORIGIN}"}, f"names the host and port of {PUBLIC_ORIGIN}"),
-            ({"LEGACY_PUBLIC_ORIGINS": " , "}, "LEGACY_PUBLIC_ORIGINS is set but lists nothing"),
-            ({"LEGACY_PUBLIC_ORIGINS": "http://relay.example.org"}, "https:// beyond loopback"),
-            ({"TENANT_WIRE_DOMAIN": " "}, "TENANT_WIRE_DOMAIN is set but empty"),
-            ({"TENANT_WIRE_DOMAIN": "localhost"}, "TENANT_WIRE_DOMAIN: 'localhost'")):
+            ({"TENANT_DOMAIN": " "}, "TENANT_DOMAIN is set but empty"),
+            ({"TENANT_DOMAIN": "localhost"}, "TENANT_DOMAIN: 'localhost'")):
         changed = {k: v for k, v in {**env, **change}.items() if v is not None}
         with pytest.raises(ConfigError) as refused:
             Settings.from_env(changed)
         assert said in str(refused.value), (change, str(refused.value))
+    # A principal needs an origin whose root is someone else's; a path needs a private gateway.
+    for change, said in (({"CONSOLE_PRINCIPAL_KEYS": ACME["CONSOLE_PRINCIPAL_KEYS"],
+                           "CONSOLE_PRINCIPAL_ISSUER": PUBLIC_ORIGIN}, "set PUBLIC_PATH (e.g. /wire)"),
+                         ({"PUBLIC_PATH": WIRE, "CONSOLE_PRINCIPAL_KEYS": ACME["CONSOLE_PRINCIPAL_KEYS"],
+                           "CONSOLE_PRINCIPAL_ISSUER": PUBLIC_ORIGIN}, "a gateway under PUBLIC_PATH must be private"),
+                         ({"RELAY_PUBLIC_URL": f"{RELAY_PUBLIC}/"}, f"its canonical form, {RELAY_PUBLIC!r}")):
+        with pytest.raises(ConfigError) as refused:
+            Settings.from_env({**plain, **change})
+        assert said in str(refused.value), (change, str(refused.value))
 
 
-def test_a_gateway_moving_hosts_answers_both_and_binds_each_request_to_its_own_origin(
+def test_on_its_company_origin_the_gateway_answers_only_under_its_path(make_gateway, tenant_relay):
+    """On the company origin every route is under /wire, matched by whole segments; the root and
+    every other path are the Console's (404 here, if a proxy ever sends one). The RFC 9728 metadata
+    of `<origin>/wire/mcp` is at `/.well-known/oauth-protected-resource/wire/mcp`, as RFC 9728 §3.1
+    inserts it, and every 401 from /wire/mcp points there. The gateway's own sign-in and cookies do
+    not exist there: the Console's principal is the browser's credential."""
+    gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, **ACME)
+    client = gw.client
+    for path in ("/api/me", "/wirex/api/me", "/mcp", "/.well-known/oauth-protected-resource/mcp", "/",
+                 "/WIRE/api/me", "/kb/wire/api/me"):
+        answer = client.get(path)
+        assert (answer.status_code, answer.json()["error"]) == (404, "not_found"), path
+    me = client.get(f"{WIRE}/api/me").json()
+    assert me == {"enabled": True, "authenticated": False, "principal": True, "relay_url": TENANT_RELAY,
+                  "mcp_url": TENANT_MCP}
+    for method, path in (("GET", "/auth/login"), ("GET", "/auth/callback"), ("GET", "/auth/logout"),
+                         ("POST", "/auth/logout")):
+        answer = client.request(method, f"{WIRE}{path}", headers={**CSRF, "Origin": TENANT_ORIGIN})
+        assert (answer.status_code, answer.json()["error"]) == (404, "not_found"), path
+        assert "set-cookie" not in answer.headers
+    metadata = client.get(f"/.well-known/oauth-protected-resource{WIRE}/mcp")
+    assert metadata.json()["resource"] == TENANT_MCP and metadata.headers["access-control-allow-origin"] == "*"
+    assert client.get(f"{WIRE}/openapi.json").json()["servers"] == [{"url": TENANT_BASE}]
+    unsigned = client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=MCP_ACCEPT)
+    assert unsigned.status_code == 401 and unsigned.headers["access-control-allow-origin"] == "*"
+    assert unsigned.headers["www-authenticate"].startswith(
+        f'Bearer resource_metadata="{TENANT_ORIGIN}/.well-known/oauth-protected-resource{WIRE}/mcp"')
+    assert client.options(f"{WIRE}/mcp").status_code == 204
+    assert client.get("/healthz").json() == {"ok": True}
+
+
+def test_a_console_principal_signs_a_browser_in_and_keys_its_account_on_the_account_id(make_gateway, tenant_relay):
+    """The hosted page's only credential on the company origin is the Console's principal, sent as a
+    bearer: an EdDSA JWT from CONSOLE_PRINCIPAL_KEYS, for this gateway's base alone, naming the
+    Console account. The first one makes the account (`console:<account_id>`, its relay key, its room);
+    the account id is one id whether the Console writes it as a number or a string. A principal that
+    does not hold is 401 principal_invalid, so the page asks the Console again; an address the
+    allowlists refuse is 403 and withdraws the account's admission until a principal brings an
+    admitted one. No cookie is set or read."""
+    gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, **ACME)
+    client, store = gw.client, gw.app.state.store
+    me = client.get(f"{WIRE}/api/me", headers=principal("42", name="Ada"))
+    assert me.status_code == 200, me.text
+    body = me.json()
+    assert (body["authenticated"], body["principal"], body["user"]["email"], [r["slug"] for r in body["rooms"]]) == (
+        True, True, "ada@acme.example", ["main"])
+    assert "logout_url" not in body and "set-cookie" not in me.headers
+    assert store.account_sub("42") == "console:42" and store.user("console:42").account_id == "42"
+    same = client.get(f"{WIRE}/api/me", headers=principal(42)).json()
+    assert same["user"]["npub"] == body["user"]["npub"], "the integer 42 and the string '42' are one account"
+    made = client.post(f"{WIRE}/api/rooms", json={"slug": "ops"}, headers={**principal("42"), "Origin": TENANT_ORIGIN})
+    assert made.status_code == 201, made.text
+    # What the account hands out names the relay under its path: the join link opens the hosted page
+    # at /wire/join/, and the token declares the canonical NIP-42 URL.
+    minted = client.post(f"{WIRE}/api/invites", json={"room": "ops"}, headers={**principal("42"), "Origin": TENANT_ORIGIN})
+    assert minted.status_code == 201, minted.text
+    link = minted.json()["join_url"]
+    assert link.startswith(f"{TENANT_BASE}/join/#nm1_"), link
+    _, bundle, _, _ = cli._decode_invite_token(link.split("#", 1)[1])
+    assert (bundle.get("relay_auth_url") or bundle["relay"]) == TENANT_RELAY
+    cross = client.post(f"{WIRE}/api/rooms", json={"slug": "x"}, headers={**principal("42"), "Origin": "https://evil.example"})
+    assert (cross.status_code, cross.json()["error"]) == (403, "cross_site")
+    stranger = Ed25519PrivateKey.generate()
+    hs256 = "Bearer " + jwt.encode({"iss": TENANT_ORIGIN, "aud": TENANT_BASE, "account_id": "42"},
+                                   "a-shared-secret-long-enough-for-hs256-use", algorithm="HS256")
+    for headers in (principal("42", key=stranger), principal("42", aud=TENANT_ORIGIN),
+                    principal("42", aud=f"{TENANT_ORIGIN}/studio"), principal("42", aud=[TENANT_BASE, TENANT_MCP]),
+                    principal("42", iss="https://globex.app.example.com"), principal("42", exp=int(time.time()) - 5),
+                    principal(None), principal(True), principal(4.2), principal("42", container_id=None),
+                    {"Authorization": hs256, **CSRF}, {"Authorization": "Bearer not-a-jwt", **CSRF}):
+        refused = client.get(f"{WIRE}/api/me", headers=headers)
+        assert (refused.status_code, refused.json()["error"]) == (401, "principal_invalid"), (headers, refused.text)
+        rooms = client.get(f"{WIRE}/api/rooms/main/messages", headers=headers)
+        assert rooms.status_code == 401, rooms.text
+    # The allowlists hold for a principal as for a sign-in.
+    unverified = client.get(f"{WIRE}/api/me", headers=principal("42", email_verified=None))
+    assert (unverified.status_code, unverified.json()["error"]) == (403, "email_unverified")
+    assert store.private_user("console:42") is None, "a refused address withdraws the account's admission"
+    assert client.get(f"{WIRE}/api/me", headers=principal("42")).json()["authenticated"] is True
+    elsewhere = client.get(f"{WIRE}/api/me", headers=principal("43", "mallory@work.example"))
+    assert (elsewhere.status_code, elsewhere.json()["error"]) == (403, "not_admitted")
+    assert store.account_sub("43") is None, "a refused principal makes no account"
+    # A cookie is no credential here, whatever it holds.
+    assert client.get(f"{WIRE}/api/me", headers={"Cookie": "__Host-cw_session=x; cw_session=y"}).json()[
+        "authenticated"] is False
+
+
+def test_the_first_principal_takes_over_a_provider_made_account_and_its_bearers_carry_on(
         make_gateway, tenant_relay, tenant_client):
-    """A company's gateway on its own Crosswire host, still answering on the shared host its
-    clients knew (LEGACY_PUBLIC_ORIGINS) while they move. Each origin is a whole front door of
-    its own: sign-in returns to the origin it started at, a session holds there alone, a page of
-    the other origin is another site, and a bearer must name the origin it is presented at.
-    Everything handed out names the canonical origin and NIP-42 URL. Its relay knows itself by
-    the company's URL, so the gateway's own NIP-42 proofs name it."""
+    """Accounts a provider sign-in made (keyed on the provider's `sub`) carry on when the Console's
+    principal arrives: the first principal for a Console account takes over the one such account
+    with its admitted address, keys, rooms and all, and the MCP bearers that account's clients hold
+    keep working, at the shared origin and at the company's /wire alike. Two such accounts with one
+    address are the operator's to link (409 account_ambiguous until `gateway.migrate link-account`)."""
     gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, LEGACY_PUBLIC_ORIGINS=PUBLIC_ORIGIN, **ACME)
-    client, issuer = gw.client, tenant_client
-    # Sign-in starts and ends at the origin asked: its redirect URI and its one audience.
-    for at in (PUBLIC_ORIGIN, TENANT_ORIGIN):
-        login = client.get(f"{at}/auth/login", follow_redirects=False)
-        query = parse_qs(urlsplit(login.headers["location"]).query)
-        assert (query["redirect_uri"], query["audience"]) == ([f"{at}/auth/callback"], [f"{at}/mcp"]), at
-    # The company's own people, not the operator's or another company's.
-    refused = gw.sign_in(new_sub(), email="mallory@work.example", at=PUBLIC_ORIGIN, **VOUCHED)
-    assert refused.status_code == 403 and "does not admit addresses at work.example" in refused.text
+    client, issuer, store = gw.client, tenant_client, gw.app.state.store
     ada = new_sub()
     assert gw.sign_in(ada, email="ada@acme.example", at=PUBLIC_ORIGIN, **VOUCHED).status_code == 302
-    me = client.get(f"{PUBLIC_ORIGIN}/api/me").json()
-    assert me["authenticated"] is True
-    assert (me["relay_url"], me["mcp_url"]) == (TENANT_RELAY, f"{TENANT_ORIGIN}/mcp"), "the canonical ones"
-    # The session holds at the origin that issued it: its cookie sent to the other is not a session.
-    cookie = client.cookies.get("__Host-cw_session", domain=RELAY_HOST)
-    assert client.get("/api/me").json()["authenticated"] is False
-    elsewhere = client.get("/api/me", headers={"Cookie": f"__Host-cw_session={cookie}"})
-    assert elsewhere.json()["authenticated"] is False
-    # A page of the gateway's other origin is another site.
-    cross = client.post(f"{PUBLIC_ORIGIN}/api/rooms", json={"slug": "ops"}, headers={"Origin": TENANT_ORIGIN})
-    assert (cross.status_code, cross.json()["error"]) == (403, "cross_site")
-    made = client.post(f"{PUBLIC_ORIGIN}/api/rooms", json={"slug": "ops"}, headers={"Origin": PUBLIC_ORIGIN})
-    assert made.status_code == 201, made.text
-    # Signed in at the company's own origin too, the same account.
-    assert gw.sign_in(ada, email="ada@acme.example", **VOUCHED).status_code == 302
-    assert [r["slug"] for r in client.get("/api/me").json()["rooms"]] == ["main", "ops"]
-    # RFC 9728 and OpenAPI describe the origin asked; a bearer names the origin it is presented at.
-    bearers = {at: {"Authorization": "Bearer " + issuer.access_token(
-        ada, aud=[f"{at}/mcp"], email="ada@acme.example", **VOUCHED)} for at in (PUBLIC_ORIGIN, TENANT_ORIGIN)}
-    for at, other in ((PUBLIC_ORIGIN, TENANT_ORIGIN), (TENANT_ORIGIN, PUBLIC_ORIGIN)):
-        assert client.get(f"{at}/.well-known/oauth-protected-resource/mcp").json()["resource"] == f"{at}/mcp"
-        assert client.get(f"{at}/openapi.json").json()["servers"] == [{"url": at}]
-        opened = client.post(f"{at}/mcp", json=INITIALIZE, headers={**bearers[at], **MCP_ACCEPT})
-        assert opened.status_code == 200, opened.text
-        foreign = client.post(f"{at}/mcp", json=INITIALIZE, headers={**bearers[other], **MCP_ACCEPT})
-        assert foreign.status_code == 401, foreign.text
-        assert foreign.headers["www-authenticate"].startswith(
-            f'Bearer resource_metadata="{at}/.well-known/oauth-protected-resource/mcp"')
+    shared = client.get(f"{PUBLIC_ORIGIN}/api/me").json()
+    assert client.post(f"{PUBLIC_ORIGIN}/api/rooms", json={"slug": "ops"},
+                       headers={**CSRF, "Origin": PUBLIC_ORIGIN}).status_code == 201
+
+    def bearer(sub: str, aud: str, email: str = "ada@acme.example") -> dict:
+        return {"Authorization": "Bearer " + issuer.access_token(sub, aud=[aud], email=email, **VOUCHED), **MCP_ACCEPT}
+
+    for at, aud in ((PUBLIC_ORIGIN, f"{PUBLIC_ORIGIN}/mcp"), (TENANT_BASE, TENANT_MCP)):
+        opened = client.post(f"{at}/mcp", json=INITIALIZE, headers=bearer(ada, aud))
+        assert opened.status_code == 200, (at, opened.text)
+    taken = client.get(f"{WIRE}/api/me", headers=principal("7"))
+    assert taken.status_code == 200, taken.text
+    assert taken.json()["user"]["npub"] == shared["user"]["npub"], "the same account, key and all"
+    assert [r["slug"] for r in taken.json()["rooms"]] == ["main", "ops"]
+    assert store.user(ada).account_id == "7" and store.account_sub("7") == ada
+    for at, aud in ((PUBLIC_ORIGIN, f"{PUBLIC_ORIGIN}/mcp"), (TENANT_BASE, TENANT_MCP)):
+        opened = client.post(f"{at}/mcp", json=INITIALIZE, headers=bearer(ada, aud))
+        assert opened.status_code == 200, ("bearers issued before the takeover carry on", at, opened.text)
+    # Two accounts a provider made with one address: which is this person's is the operator's call.
+    first, second = new_sub(), new_sub()
+    for sub in (first, second):
+        assert gw.sign_in(sub, email="bob@acme.example", at=PUBLIC_ORIGIN, **VOUCHED).status_code == 302
+    ambiguous = client.get(f"{WIRE}/api/me", headers=principal("8", "bob@acme.example"))
+    assert (ambiguous.status_code, ambiguous.json()["error"]) == (409, "account_ambiguous")
+    assert migrate.link_account(store, second, "8") == {"linked": {"sub": second, "account_id": "8"}}
+    with pytest.raises(migrate.MigrationError):
+        migrate.link_account(store, first, "8")
+    linked = client.get(f"{WIRE}/api/me", headers=principal("8", "bob@acme.example"))
+    assert linked.status_code == 200 and store.account_sub("8") == second
+    listed = {row["sub"]: row for row in migrate.accounts(store)["accounts"]}
+    assert (listed[ada]["account_id"], listed[second]["account_id"], listed[first]["account_id"]) == ("7", "8", None)
 
 
-def test_a_relay_that_takes_nip42_proofs_for_another_url_provisions_nothing(make_gateway, tenant_client):
-    """The relay, not the gateway, checks NIP-42, against the one URL it knows itself by (ncli's
-    NCLI_NIP11_URL). A company's gateway whose RELAY_PUBLIC_URL names the company's host, dialling
-    a relay that still knows itself by the shared host, proves nothing to it: the sign-in ends on a
-    page that says so, and no account joins the relay. A relay moving to a company host moves its
-    NCLI_NIP11_URL and the gateway's RELAY_PUBLIC_URL together."""
-    gw = make_gateway(base_url=TENANT_ORIGIN, **ACME)
-    assert gw.relay_server.name == RELAY_PUBLIC
-    ada = new_sub()
-    answer = gw.sign_in(ada, email="ada@acme.example", **VOUCHED)
-    assert answer.status_code == 502, answer.text
-    assert "could not be set up" in answer.text
-    assert not [line for line in answer.headers.get_list("set-cookie") if "cw_session=" in line]
-    user = gw.store.user(ada)
-    assert user is None or user.joined_relay_at is None
-    assert gw.client.get("/api/me").json()["authenticated"] is False
+def test_a_provider_bearer_reaches_a_principal_made_account_through_one_pinned_link(
+        make_gateway, tenant_relay, tenant_client):
+    """An MCP client signs in with the provider, whose `sub` the Console's account does not carry.
+    The first bearer whose verified, admitted address is a principal-made account's recorded one is
+    linked to it, once per issuer, and reaches it from then on; another subject with the same
+    address is refused, and so is a subject written as a Console account's (`console:`)."""
+    gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, **ACME)
+    client, issuer, store = gw.client, tenant_client, gw.app.state.store
+    assert client.get(f"{WIRE}/api/me", headers=principal("9", "carol@acme.example")).status_code == 200
 
+    def bearer(sub: str, *, aud: str = TENANT_MCP, email: str = "carol@acme.example") -> dict:
+        return {"Authorization": "Bearer " + issuer.access_token(sub, aud=[aud], email=email, **VOUCHED), **MCP_ACCEPT}
+
+    carol = new_sub()
+    opened = client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=bearer(carol))
+    assert opened.status_code == 200, opened.text
+    assert [row["links"] for row in migrate.accounts(store)["accounts"] if row["account_id"] == "9"] == [
+        [f"{issuer.url} {carol}"]]
+    listed = client.post(f"{WIRE}/tools/mailbox_list", json={}, headers=bearer(carol))
+    assert listed.status_code == 200, listed.text
+    again = client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=bearer(new_sub()))
+    assert (again.status_code, again.json()["error"]) == (403, "sign_in_required"), again.text
+    for refused in (bearer("console:9"), bearer(carol, aud=f"{TENANT_ORIGIN}/mcp"), bearer(carol, aud=TENANT_BASE)):
+        answer = client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=refused)
+        assert answer.status_code == 401, answer.text
+
+
+def test_move_relay_moves_sealed_keyrings_and_declarations_and_retires_old_invites(make_gateway, monkeypatch, capsys):
+    """`python -m gateway.migrate move-relay` moves a stopped gateway's database onto the relay URL
+    its environment's RELAY_PUBLIC_URL names: every sealed keyring and joined room's declaration,
+    resealed for the row it belongs to; idempotent; all or nothing; with --dry-run, nothing. Invites
+    minted for the old URL are listed and cancelled, so the gateway stops redeeming them."""
+    gw = make_gateway()
+    keeper, member = new_sub(), new_sub()
+    for sub, email in ((keeper, "keeper@work.example"), (member, "member@work.example")):
+        assert gw.sign_in(sub, email=email).status_code == 302
+    gw.client.cookies.clear()
+    assert gw.sign_in(keeper, email="keeper@work.example").status_code == 302
+    minted = gw.post_json("/api/invites", {"room": "main"})
+    assert minted.status_code == 201, minted.text
+    store = gw.app.state.store
+    moved_env = {**gw.env, "RELAY_PUBLIC_URL": f"{RELAY_PUBLIC}{WIRE}"}
+    for name, value in moved_env.items():
+        monkeypatch.setenv(name, value)
+
+    def rings() -> dict:
+        return {(room.owner_sub, room.group_id): json.loads(store.room_keyring(room))["relay"]
+                for sub in (keeper, member) for room in store.rooms(sub)}
+
+    before = rings()
+    assert set(before.values()) == {RELAY_PUBLIC}
+    assert migrate.main(["move-relay", "--from", RELAY_PUBLIC, "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert (plan["applied"], plan["moved"], len(plan["open_invites"])) == (False, len(before), 1)
+    assert rings() == before, "a dry run writes nothing"
+    assert migrate.main(["move-relay", "--from", f"{RELAY_PUBLIC}/"]) == 0
+    done = json.loads(capsys.readouterr().out)
+    assert (done["from"], done["to"], done["moved"]) == (RELAY_PUBLIC, f"{RELAY_PUBLIC}{WIRE}", len(before))
+    assert set(rings().values()) == {f"{RELAY_PUBLIC}{WIRE}"} and set(rings()) == set(before)
+    assert done["open_invites"][0]["cancelled"] is True
+    assert store.invite(minted.json()["id"])["cancelled_at"] is not None
+    assert migrate.main(["move-relay", "--from", RELAY_PUBLIC]) == 0
+    assert json.loads(capsys.readouterr().out)["moved"] == 0, "a second run changes nothing"
+    # A value on a third relay stops the run before anything is written; so does a --from that is
+    # already RELAY_PUBLIC_URL.
+    monkeypatch.setenv("RELAY_PUBLIC_URL", "wss://relay.example.org")
+    assert migrate.main(["move-relay", "--from", RELAY_PUBLIC]) == 2
+    assert "neither" in capsys.readouterr().err and set(rings().values()) == {f"{RELAY_PUBLIC}{WIRE}"}
+    assert migrate.main(["move-relay", "--from", "wss://relay.example.org"]) == 2
+    assert "already names" in capsys.readouterr().err
 
 def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_admits(make_gateway, tmp_path, issuer):
     """INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID: every request but
@@ -4625,10 +4795,27 @@ def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_ad
     ada = new_sub()
     assert gw.sign_in(ada, email="ada@work.example").status_code == 302
     assert [r["slug"] for r in gw.client.get("/api/me").json()["rooms"]] == ["main"]
+    # Ids are compared as text: the edge signs one attestation for the Console, which reads integers,
+    # and for this gateway. Anything but a non-empty string or an integer is no id.
+    numbered = IngressPolicy(keys=(edge.public_key(),), policy="sso", container_id="12")
+    for container in (12, "12"):
+        claims = numbered.verify(stamp(container_id=container, tenant_id=3), origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S)
+        assert (claims["container_id"], claims["tenant_id"], claims["policy_version"]) == ("12", "3", "7")
+    for change, code in (({"container_id": True}, "ingress_unattested"), ({"container_id": 12.0}, "ingress_unattested"),
+                         ({"container_id": " 12"}, "ingress_unattested"), ({"tenant_id": [3]}, "ingress_unattested"),
+                         ({"policy_version": {"v": 7}}, "ingress_unattested"), ({"policy_version": ""}, "ingress_unattested"),
+                         ({"container_id": "012"}, "wrong_container"), ({"host": "globex.example"}, "ingress_unattested")):
+        with pytest.raises(Refused) as refused:
+            numbered.verify(stamp(**{"container_id": 12, **change}), origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S,
+                            host=RELAY_HOST)
+        assert refused.value.code == code, change
+    assert numbered.verify(stamp(container_id=12, host=RELAY_HOST), origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S,
+                           host=RELAY_HOST)["host"] == RELAY_HOST
+    assert me(" " + stamp(transport="private") + " ").status_code == 200, "the Console's name for a private transport"
     # What each policy admits, as the architecture states it.
-    admitted = {"sso": {"public", "network", "privatelink", "tailscale"},
-                "sso+network": {"network", "privatelink", "tailscale"},
-                "private": {"privatelink", "tailscale"}}
+    admitted = {"sso": {"public", "network", "private", "privatelink", "tailscale"},
+                "sso+network": {"network", "private", "privatelink", "tailscale"},
+                "private": {"private", "privatelink", "tailscale"}}
     assert set(POLICIES) == set(admitted) and TRANSPORTS == admitted["sso"]
     for policy, transports in admitted.items():
         checker = IngressPolicy(keys=(edge.public_key(),), policy=policy, container_id="ctr-acme")

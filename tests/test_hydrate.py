@@ -5,8 +5,10 @@ What is exercised for real, and how:
     with real git for --check-clean (working tree, index, history) and a real HTTP server
     on loopback for --verify, behind a recording proxy that must see no traffic.
   - The two edge filters (Caddyfile, Traefik IngressRoute) are held to one route table by
-    evaluating their hydrated rules. A Kubernetes relay with `ingress_enabled = false` renders
-    no IngressRoute at all, so no Traefik router reaches it.
+    evaluating their hydrated rules and middlewares: where each request goes, the path it
+    arrives at, and the response headers set over the backend's (a blob's Cache-Control), at the
+    host's root and under a `relay_path`. A Kubernetes relay with `ingress_enabled = false`
+    renders no IngressRoute at all, so no Traefik router reaches it.
   - `kubectl kustomize` (offline) builds the hydrated Kubernetes trees, with and without
     the Web Console, when kubectl is installed.
   - When a Docker daemon answers, the pinned console image serves the hydrated console as
@@ -17,15 +19,18 @@ What is exercised for real, and how:
   - When a Docker daemon answers, the pinned ncli release itself: `ncli relay --check` on
     the hydrated relay.yaml, and a live ncli relay booted on it. The self-service scenarios
     (member-minted invites, NIP-29 groups, group codes, recipient-only kinds, what `/`
-    answers) run against that relay, word for word.
+    answers) run against that relay, word for word. So do NIP-42 and Blossom under a
+    `relay_path`, and, with the image compose.yaml names, the compose edge itself: Caddy on
+    the hydrated Caddyfile in front of the relay, over plain HTTP.
   - With NOSTR_MAILBOX_SRC, nostr-mailbox's in-process LoopbackRelay stands beside ncli for
     the console's own sign-in, topic redemption and Org viewer, and for nostr-mailbox's CLI
     (`setup`, `invite`, `join '<join_url>'`, `relay check`, `post`, `watch`): each of those
     runs against both relays.
 
 Not covered here, said plainly: `--apply` against a cluster (its real-contact path is an
-operator's first apply, which runs a server-side dry run before it mutates anything); Caddy
-and Traefik binaries; `docker compose config`; and the console in a browser (its script is
+operator's first apply, which runs a server-side dry run before it mutates anything); a
+Traefik binary (the IngressRoute and its Middlewares are held by the evaluator only);
+Caddy's TLS; `docker compose config`; and the console in a browser (its script is
 syntax-checked by Node and its blocks run under Node, and its tokens are redeemed by
 nostr-mailbox's CLI, but no browser runs it, so the NIP-07 signer, localStorage and a
 browser's CSP enforcement are not exercised). Without Docker the ncli witnesses are SKIPPED,
@@ -36,6 +41,7 @@ nostr-mailbox CLI witnesses.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import html.parser
 import json
@@ -56,6 +62,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -65,6 +72,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hydrate
 from nostr_testkit import (
+    Closed,
     Key,
     WsClient,
     event_is_signed,
@@ -260,6 +268,20 @@ BAD_VALUES = [
     ("relay", "relay_host", "-relay.example.com"),
     ("relay", "relay_host", "a" * 64 + ".example.com"),
     ("relay", "relay_host", "relay_1.example.com"),
+    ("relay", "relay_path", "wire"),
+    ("relay", "relay_path", "/"),
+    ("relay", "relay_path", "/wire/"),
+    ("relay", "relay_path", "//wire"),
+    ("relay", "relay_path", "/wire//x"),
+    ("relay", "relay_path", "/./wire"),
+    ("relay", "relay_path", "/wire/.."),
+    ("relay", "relay_path", "/wire?x=1"),
+    ("relay", "relay_path", "/wire#x"),
+    ("relay", "relay_path", "/wi re"),
+    ("relay", "relay_path", "/w%69re"),
+    ("relay", "relay_path", "/wire`) || PathPrefix(`/"),
+    ("relay", "relay_path", "https://app.example.com/wire"),
+    ("relay", "relay_path", 1),
     ("relay", "relay_name", "two\nlines"),
     ("relay", "events_per_minute", 0),
     ("relay", "events_per_minute", -5),
@@ -327,6 +349,16 @@ BAD_VALUES = [
                                  "frame_origins": []}),
     ("console", "extra_script", {"src": "https://cdn.example.com/x.js", "origins": ["https://cdn.example.com"],
                                  "frame_origins": ["https://app.example.com; script-src *"]}),
+    ("console", "principal_url", "https://app.example.com/api/v1/principal"),
+    ("console", "principal_url", "//evil.example.org/api/v1/principal"),
+    ("console", "principal_url", "/\\evil.example.org/p"),
+    ("console", "principal_url", "api/v1/principal"),
+    ("console", "principal_url", "/api//principal"),
+    ("console", "principal_url", "/api/v1/principal#me"),
+    ("console", "principal_url", "/api/v1/prin cipal"),
+    ("console", "principal_url", "/api/%zz"),
+    ("console", "principal_url", '/p"><script>alert(1)</script>'),
+    ("console", "principal_url", ["/api/v1/principal"]),
     ("hygiene", "forbidden_tokens", [""]),
     ("hygiene", "forbidden_tokens", "zeta"),
 ]
@@ -384,6 +416,49 @@ def test_unknown_missing_and_inconsistent_keys_are_refused(tmp_path):
     assert "kubernetes.web_console is true but kubernetes.ingress_enabled is false" in message
     assert "kubernetes.traefik_egress_network_policy is true but kubernetes.ingress_enabled is false" in message
     assert "kubernetes.external_ips is set but kubernetes.direct_sources is empty" in message
+
+
+@pytest.mark.parametrize("path", ["/wire", "/v1/wire", "/a.b/c-d_e~f", "/..x", "/WIRE"])
+def test_a_relay_path_of_unreserved_segments_is_accepted(tmp_path, path):
+    data = example_dict()
+    data["relay_path"] = path
+    (tmp_path / "relay.local.toml").write_text(dump_toml(data))
+    assert hydrate.load_config(tmp_path / "relay.local.toml")["relay"]["relay_path"] == path
+
+
+@pytest.mark.parametrize("url", ["/api/v1/principal", "/", "/p/", "/p?for=console&v=1", "/~me/p%20q:@!$'()*+,;=",
+                                 "/p?next=/a?b"])
+def test_a_principal_url_on_the_same_origin_is_accepted(tmp_path, url):
+    data = example_dict()
+    data["relay_path"] = "/wire"
+    data["console"]["principal_url"] = url
+    (tmp_path / "relay.local.toml").write_text(dump_toml(data))
+    assert hydrate.load_config(tmp_path / "relay.local.toml")["console"]["principal_url"] == url
+
+
+def test_the_hosted_console_needs_a_principal_url_and_a_principal_url_needs_a_path(tmp_path):
+    """The hosted page (a relay under a path, with its console) signs in with the principal its
+    origin hands out at [console] principal_url, so it needs one; and only it asks for one."""
+    path = tmp_path / "relay.local.toml"
+    data = example_dict()
+    data["console"]["principal_url"] = "/api/v1/principal"
+    path.write_text(dump_toml(data))
+    for targets in (None, ["kubernetes"], []):
+        with pytest.raises(hydrate.ConfigError, match="console.principal_url is set but relay_path is empty"):
+            hydrate.load_config(path, targets)
+    data = example_dict()
+    data["relay_path"] = "/wire"
+    data["kubernetes"]["web_console"] = True
+    path.write_text(dump_toml(data))
+    for targets in (None, ["kubernetes"], ["compose"]):   # a section kept is checked in full
+        with pytest.raises(hydrate.ConfigError, match="console.principal_url is empty, but kubernetes.web_console = "
+                                                      "true with relay_path '/wire' renders the hosted console"):
+            hydrate.load_config(path, targets)
+    data["kubernetes"]["web_console"] = False
+    path.write_text(dump_toml(data))
+    hydrate.load_config(path)                              # without the console there is no hosted page
+    path.write_text(dump_toml(only_for("compose", {**example_dict(), "relay_path": "/wire"})))
+    hydrate.load_config(path, ["compose"])                 # nor on the compose target
 
 
 def test_quantities_compare_by_value():
@@ -690,7 +765,7 @@ def test_kustomize_builds_the_hydrated_tree(private_ws):
     assert out.count(names.pop()) == 2
     docs = out.split("\n---\n")
     kinds = [re.search(r"^kind: (\S+)", d, re.MULTILINE).group(1) for d in docs]
-    assert sorted(kinds) == sorted(["ConfigMap", "Namespace", "Service", "StatefulSet", "IngressRoute",
+    assert sorted(kinds) == sorted(["ConfigMap", "Namespace", "Service", "StatefulSet", "IngressRoute", "Middleware",
                                     "NetworkPolicy", "NetworkPolicy", "NetworkPolicy"])
     deny = next(d for d in docs if "name: nostr-relay-default-deny" in d)
     assert "podSelector: {}" in deny and "- Ingress" in deny and "- Egress" in deny
@@ -818,13 +893,208 @@ def test_kustomize_builds_the_console_tree(console_ws):
     docs = out.split("\n---\n")
     kinds = sorted(re.search(r"^kind: (\S+)", d, re.MULTILINE).group(1) for d in docs)
     assert kinds == sorted(["ConfigMap", "ConfigMap", "Namespace", "Service", "Service", "StatefulSet", "Deployment",
-                            "IngressRoute", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy"])
+                            "IngressRoute", "Middleware", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy",
+                            "NetworkPolicy"])
     page_map = next(d for d in docs if d.startswith("apiVersion: v1\ndata:") and "index.html: " in d)
     generated = re.search(r"^  name: (\S+)$", page_map, re.MULTILINE).group(1)
     assert generated.startswith(f"{hydrate.CONSOLE_NAME}-") and "nginx.conf: " in page_map
     deployment = next(d for d in docs if d.startswith("apiVersion: apps/v1\nkind: Deployment"))
     assert deployment.count(f"name: {generated}") == 2, "both of the console's volumes mount the generated ConfigMap"
     assert f"namespace: {CONSOLE_NAMESPACE}" in deployment
+
+
+# A relay under a path of a host it shares (`relay_path`), as on a company's origin: the example
+# relay at /wire of relay.example.com, rendered for both targets without its console (path_ws)
+# and for Kubernetes with it, which is then the hosted page (hosted_ws).
+WIRE = "/wire"
+WIRE_URL = f"wss://{RELAY_HOST}{WIRE}"
+PRINCIPAL = "/api/v1/principal"
+
+
+@pytest.fixture(scope="session")
+def path_ws(tmp_path_factory) -> Path:
+    ws = copy_repo(tmp_path_factory.mktemp("path"))
+    data = example_dict()
+    data["relay_path"] = WIRE
+    (ws / "relay.local.toml").write_text(dump_toml(data))
+    run_cli(ws, "--target", "all")
+    return ws
+
+
+@pytest.fixture(scope="session")
+def hosted_ws(tmp_path_factory) -> Path:
+    ws = copy_repo(tmp_path_factory.mktemp("hosted"))
+    data = example_dict()
+    data["relay_path"] = WIRE
+    data["kubernetes"]["web_console"] = True
+    data["console"]["principal_url"] = PRINCIPAL
+    (ws / "relay.local.toml").write_text(dump_toml(data))
+    run_cli(ws, "--target", "kubernetes")
+    return ws
+
+
+def test_a_relay_under_a_path_signs_and_names_its_blobs_under_it(path_ws, build):
+    """NIP-42 and the blob descriptors carry the path; the rest of the relay is the relay at the
+    root: its relay.yaml differs in its homepage (off) and its blob address, and in nothing else."""
+    k8s, compose = path_ws / ".build" / "kubernetes", path_ws / ".build" / "compose"
+    assert f'- {{ name: NCLI_NIP11_URL, value: "{WIRE_URL}" }}' in (k8s / "statefulset.yaml").read_text()
+    stack = (compose / "compose.yaml").read_text()
+    assert "NCLI_NIP11_URL: wss://${RELAY_HOST:?Set RELAY_HOST}/wire\n" in stack
+    assert f"""curl -fsS -H 'Accept: application/nostr+json' "https://{RELAY_HOST}{WIRE}"\n""" in stack
+    assert f"nostr-mailbox setup --relay {WIRE_URL} --campaign" in stack
+    assert (compose / ".env.example").read_text() == (build / "compose" / ".env.example").read_text()
+    relay_yaml = (compose / "relay.yaml").read_text()
+    assert relay_yaml == (k8s / "relay.yaml").read_text()
+    under, root = relay_settings(relay_yaml), relay_settings((build / "compose" / "relay.yaml").read_text())
+    assert (root["homepage"], root["blossom.publicURL"]) == (True, "")
+    assert (under["homepage"], under["blossom.publicURL"]) == (False, f"https://{RELAY_HOST}{WIRE}")
+    assert {k: v for k, v in under.items() if root[k] != v} == {"homepage": False,
+                                                                 "blossom.publicURL": f"https://{RELAY_HOST}{WIRE}"}
+    assert under.keys() == root.keys()
+    for path in [*k8s.rglob("*"), *compose.rglob("*")]:
+        assert path.is_dir() or "{{" not in path.read_text(), path
+
+
+# The routes and matches of a relay at its host's root, word for word as they were before
+# `relay_path`: a path changes nothing for a relay without one but the blob Cache-Control.
+ROOT_RULES = [
+    "Host(`relay.example.com`) && Path(`/`) && (Method(`GET`) || Method(`HEAD`))",
+    "Host(`relay.example.com`) && Method(`PUT`) && (Path(`/upload`) || Path(`/media/upload`))",
+    ("Host(`relay.example.com`) && (Method(`GET`) || Method(`HEAD`)) && "
+     "PathRegexp(`^/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$`)"),
+]
+ROOT_SITE = """{$RELAY_HOST} {
+	@root {
+		path /
+		method GET HEAD
+	}
+	handle @root {
+		reverse_proxy relay:5500
+	}
+
+	@upload {
+		method PUT
+		path /upload /media/upload
+	}
+	handle @upload {
+		reverse_proxy relay:5500
+	}
+
+	@blob {
+		method GET HEAD
+		path_regexp ^/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$
+	}
+	handle @blob {
+		header >Cache-Control "private, no-store"
+		reverse_proxy relay:5500
+	}
+
+	handle {
+		respond 404
+	}
+}
+"""
+
+
+def test_without_a_path_the_routes_are_word_for_word_those_of_before(build):
+    route = (build / "kubernetes" / "ingressroute.yaml").read_text()
+    assert re.findall(r"- match: '(.*)'", route) == ROOT_RULES
+    assert re.findall(r"middlewares: \[(.*)\]", route) == ["{ name: nostr-relay-blob-no-store }"]
+    caddyfile = (build / "compose" / "Caddyfile").read_text()
+    assert caddyfile[caddyfile.index("{$RELAY_HOST} {"):] == ROOT_SITE
+
+
+def test_without_raw_keys_takes_out_each_marked_region_and_refuses_a_broken_marking():
+    body = ("<a>\n  <!-- raw-keys -->\n  <input id=\"nsec\">\n  <!-- /raw-keys -->\n<b>\n"
+            "<!-- raw-keys -->\n<c>\n<!-- /raw-keys -->\n")
+    assert hydrate.without_raw_keys(body) == "<a>\n<b>\n"
+    assert hydrate.without_raw_keys("<a>\n") == "<a>\n"
+    for broken, says in (("<!-- raw-keys -->\n<!-- raw-keys -->\n<!-- /raw-keys -->\n", "line 2: .* do not nest"),
+                         ("<!-- raw-keys -->\n<a>\n", "line 1: .* is never closed"),
+                         ("<a>\n<!-- /raw-keys -->\n", "line 2: .* closes no raw-keys region"),
+                         ("<a><!-- raw-keys -->\n<!-- /raw-keys -->\n", "line 1: .* stand alone on its line")):
+        with pytest.raises(hydrate.HydrateError, match=says):
+            hydrate.without_raw_keys(broken)
+
+
+def _raw_key_ids(body: str) -> set[str]:
+    """The ids of the elements inside body.html's raw-keys regions."""
+    regions = re.findall(r"^\s*<!-- raw-keys -->\n(.*?)^\s*<!-- /raw-keys -->\n", body, re.DOTALL | re.MULTILINE)
+    return {i for region in regions for i in re.findall(r'\bid="([^"]+)"', region)}
+
+
+def _main_data(page: str) -> dict[str, str]:
+    main = next(attrs for tag, attrs in _parsed(page).tags if tag == "main" and attrs.get("id") == "page")
+    return {k[len("data-"):]: v for k, v in main.items() if k.startswith("data-")}
+
+
+# What the hosted page never holds: a browser key or a secret key (nsec, NIP-07's window.nostr, a
+# signer), a room key (an invite packer), or tab-lived secrets (sessionStorage).
+HOSTED_NEVER = ("sessionStorage", "window.nostr", "nsec", "schnorrSign", "packInvite", "localStorage.setItem(")
+
+
+def test_under_a_path_the_console_is_the_hosted_page_without_raw_keys(hosted_ws, tmp_path):
+    k8s = hosted_ws / ".build" / "kubernetes"
+    cfg = hydrate.load_config(hosted_ws / "relay.local.toml")
+    assert hydrate.HOSTED_CONSOLE_SCRIPTS == ("core.js", "ui.js", "workspace.js", "hosted.js")
+    parts = hydrate.console_parts(hosted=True)
+    page = (k8s / "console" / "index.html").read_text()
+    assert page == hydrate.console_html(parts, cfg["console"], cfg["relay"]["relay_name"], base=WIRE, relay=WIRE_URL)
+    assert parts["script"] == "(function () {\n'use strict';\n" + "".join(
+        (REPO / "templates" / "console" / name).read_text() for name in hydrate.HOSTED_CONSOLE_SCRIPTS) + "})();\n"
+    assert _main_data(page) == {"landing": "viewer", "base": WIRE, "relay": WIRE_URL, "principal": PRINCIPAL}
+    for never in HOSTED_NEVER:
+        assert never not in page, never
+    # Browser storage keeps nothing: the page is always chalk paper, so not even a theme is written.
+    assert re.findall(r"\.setItem\(([^,)]*)", parts["script"]) == []
+    # No element of a raw-keys region of body.html is on the page, nor any marker.
+    body = (REPO / "templates" / "console" / "body.html").read_text()
+    raw = _raw_key_ids(body)
+    assert raw, "body.html marks its raw-key regions"
+    assert raw.isdisjoint(re.findall(r'\bid="([^"]+)"', page)), raw & set(re.findall(r'\bid="([^"]+)"', page))
+    assert "raw-keys" not in page
+    assert "data-tab=" not in page, "the hosted page has no tabs: no Switchboard, Org viewer or reading tab"
+    # It connects to its own origin only (the [console] extra_script origins aside, as on the full page).
+    assert csp_of((k8s / "console" / "nginx.conf").read_text()) == {
+        "default-src": "'none'",
+        "script-src": sha256_source(parts["script"]),
+        "style-src": sha256_source(parts["style"]),
+        "img-src": "'self' data:",
+        "connect-src": "'self'",
+        "base-uri": "'none'", "form-action": "'none'", "frame-ancestors": "'none'"}
+    (tmp_path / "hosted.js").write_text(parts["script"])
+    checked = subprocess.run(["node", "--check", str(tmp_path / "hosted.js")], capture_output=True, text=True,
+                             check=False)
+    assert checked.returncode == 0, checked.stderr
+
+
+def test_the_full_page_is_the_console_as_before_with_ui_js(console_ws):
+    """The full console (a relay at its host's root) keeps every script it had, with ui.js, the
+    storage and copy helpers it shares with the hosted page, after core.js; its raw-keys regions
+    are all there, and its page names no base, relay or principal (core.js reads its own origin)."""
+    assert hydrate.CONSOLE_SCRIPTS == ("core.js", "ui.js", "nm1.js", "secp256k1.js", "org-engine.js", "member.js",
+                                       "workspace.js", "viewer.js", "switchboard.js", "boot.js")
+    page = (console_build(console_ws) / "console" / "index.html").read_text()
+    assert _main_data(page) == {"landing": "viewer", "base": "", "relay": "", "principal": ""}
+    raw = _raw_key_ids((REPO / "templates" / "console" / "body.html").read_text())
+    assert raw <= set(re.findall(r'\bid="([^"]+)"', page))
+
+
+@pytest.mark.skipif(shutil.which("kubectl") is None, reason="kubectl is not installed")
+def test_kustomize_builds_the_tree_under_a_path(hosted_ws):
+    out = subprocess.run(["kubectl", "kustomize", str(hosted_ws / ".build" / "kubernetes")],
+                         capture_output=True, text=True, check=True).stdout
+    docs = out.split("\n---\n")
+    middlewares = {re.search(r"^  name: (\S+)$", d, re.MULTILINE).group(1): d.rstrip("\n") + "\n"
+                   for d in docs if "\nkind: Middleware\n" in d}
+    assert set(middlewares) == {hydrate.ROOT_MIDDLEWARE, hydrate.STRIP_MIDDLEWARE, hydrate.NO_STORE_MIDDLEWARE}
+    assert all("  namespace: nostr-relay\n" in d for d in middlewares.values())
+    assert "replacePath:\n    path: /\n" in middlewares[hydrate.ROOT_MIDDLEWARE]
+    assert "stripPrefix:\n    prefixes:\n    - /wire\n" in middlewares[hydrate.STRIP_MIDDLEWARE]
+    assert "customResponseHeaders:\n      Cache-Control: private, no-store\n" in middlewares[hydrate.NO_STORE_MIDDLEWARE]
+    route = next(d for d in docs if "\nkind: IngressRoute\n" in d)
+    assert set(re.findall(r"- name: (nostr-relay-[a-z-]+)\n", route)) - {"nostr-relay-console"} == set(middlewares), \
+        "every route names Middlewares of its own namespace, and every Middleware is used"
 
 
 # A relay and its console pinned apart: each pod template carries its own required
@@ -1174,10 +1444,10 @@ _NCLI_ENTRY = 'printf "%s" "$RELAY_YAML" > /tmp/relay.yaml && exec ncli relay --
 NCLI_CONFIG_IN_CONTAINER = "/tmp/relay.yaml"
 
 
-def ncli_argv(*docker_args: str, ncli_args: tuple[str, ...] = ()) -> list[str]:
+def ncli_argv(*docker_args: str, ncli_args: tuple[str, ...] = (), nip11_url: str = f"wss://{RELAY_HOST}") -> list[str]:
     return ["docker", "run", "--user", "65532:65532", "--read-only", "--tmpfs", "/tmp",
             "--tmpfs", "/app/ncli/data:uid=65532,gid=65532", "-e", "RELAY_YAML", "-e", "NCLI_NIP11_PRIVKEY",
-            "-e", f"NCLI_NIP11_URL=wss://{RELAY_HOST}", "-e", "HOME=/app/ncli/data", *docker_args,
+            "-e", f"NCLI_NIP11_URL={nip11_url}", "-e", "HOME=/app/ncli/data", *docker_args,
             "--entrypoint", "/bin/sh", hydrate.NCLI_IMAGE, "-c", _NCLI_ENTRY, "ncli", *ncli_args]
 
 
@@ -1186,24 +1456,32 @@ def ncli_env(relay_yaml: str) -> dict[str, str]:
     return {**os.environ, "RELAY_YAML": relay_yaml, "NCLI_NIP11_PRIVKEY": os.urandom(32).hex()}
 
 
-def ncli_check(relay_yaml: str) -> subprocess.CompletedProcess:
-    return subprocess.run(ncli_argv("--rm", ncli_args=("--check", "--json")), env=ncli_env(relay_yaml),
-                          capture_output=True, text=True, check=False)
+def ncli_check(relay_yaml: str, nip11_url: str = f"wss://{RELAY_HOST}") -> subprocess.CompletedProcess:
+    return subprocess.run(ncli_argv("--rm", ncli_args=("--check", "--json"), nip11_url=nip11_url),
+                          env=ncli_env(relay_yaml), capture_output=True, text=True, check=False)
 
 
-def test_the_pinned_ncli_accepts_the_hydrated_relay_yaml(build, private_ws):
+def test_the_pinned_ncli_accepts_the_hydrated_relay_yaml(build, private_ws, path_ws):
     problem = docker_problem()
     if problem is not None:
         pytest.skip(problem)
-    for config in (build / "compose" / "relay.yaml", private_ws / ".build" / "kubernetes" / "relay.yaml"):
-        done = ncli_check(config.read_text())
+    for config, url in ((build / "compose" / "relay.yaml", f"wss://{RELAY_HOST}"),
+                        (private_ws / ".build" / "kubernetes" / "relay.yaml", f"wss://{PRIVATE['relay_host']}"),
+                        (path_ws / ".build" / "kubernetes" / "relay.yaml", WIRE_URL)):
+        done = ncli_check(config.read_text(), url)
         assert done.returncode == 0, f"ncli --check refuses {config}:\n{done.stdout}\n{done.stderr}"
         report = json.loads(done.stdout[done.stdout.index("{\n"):])
         assert report["ok"] is True and report["warnings"] == [], report
-    # The control: the same check refuses a key the release does not know, so its OK means something.
-    typo = (build / "compose" / "relay.yaml").read_text().replace("  memberClaims: true", "  memberClaim: true")
-    refused = ncli_check(typo)
-    assert refused.returncode != 0 and "memberClaim" in refused.stdout + refused.stderr
+    # The controls: the same check refuses a key the release does not know, so its OK means
+    # something, here for the two keys a relay_path sets as well. (Not by a change of case:
+    # the release reads its keys case-blind, and takes publicUrl for publicURL.)
+    for known, typo, named in (("  memberClaims: true", "  memberClaim: true", "membership.memberClaim"),
+                               ("  publicURL:", "  publicURLs:", "blossom.publicURLs"),
+                               ("\nhomepage:", "\nhomepages:", "homepages")):
+        relay_yaml = (path_ws / ".build" / "compose" / "relay.yaml").read_text()
+        assert relay_yaml.count(known) == 1, known
+        refused = ncli_check(relay_yaml.replace(known, typo), WIRE_URL)
+        assert refused.returncode != 0 and f"unknown config key: {named}" in refused.stdout + refused.stderr, named
 
 
 @pytest.fixture(scope="session")
@@ -1331,6 +1609,40 @@ def test_verify_finds_the_web_console_or_says_what_answers_instead(console_ws):
             server.shutdown()
 
 
+def test_verify_asks_the_relay_and_its_console_under_the_path(hosted_ws, path_ws):
+    """Under a relay_path, --verify asks for NIP-11 at https://<relay_host><relay_path>, and for
+    the console at the path and its join path, which the edges route; a stand-in server records
+    what is asked (the routes themselves are held above, and through Caddy)."""
+    assert hydrate.nip11_url(hydrate.load_config(path_ws / "relay.local.toml")) == f"https://{RELAY_HOST}{WIRE}"
+    cfg = hydrate.load_config(hosted_ws / "relay.local.toml")
+    k8s = hosted_ws / ".build" / "kubernetes"
+    page = (k8s / "console" / "index.html").read_bytes()
+    policy = re.search(r'add_header Content-Security-Policy "([^"]+)" always;',
+                       (k8s / "console" / "nginx.conf").read_text()).group(1)
+    asked = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", policy)
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        hydrate.verify_console(cfg, f"http://127.0.0.1:{server.server_address[1]}")
+    finally:
+        server.shutdown()
+    assert asked == [WIRE, f"{WIRE}/join/"]
+
+
 def test_verify_reads_the_console_deployment_rollout(tmp_path, monkeypatch, capsys):
     """--verify on a relay with the Web Console also reads its Deployment, through kubectl
     (stood in for here: the real-contact path is an operator's --verify after an apply)."""
@@ -1398,12 +1710,15 @@ OTHER_HOST = "evil.example.org"
 # `/join` and `/join/`, where nostr-mailbox's invite links point, and the console's own
 # `/docs`, `/managed` and `/about` pages are CONSOLE_ONLY: the IngressRoute sends them to the Web
 # Console where `kubernetes.web_console = true`, and keeps them shut otherwise, as the Caddyfile does.
+# Under a relay_path only the join paths are (PATH_PROBES): the hosted page there has no reading tabs.
 # The pinned ncli has no page there (test_the_pinned_ncli_has_no_page_where_invite_links_point
 # holds that against the image), so neither edge forwards them to a 404. The signup gateway's
 # paths (/mcp, /openapi.json, /.well-known/oauth-protected-resource) stay shut: these
 # templates route nothing to a gateway.
 CONSOLE_ONLY = "console only"
-CONSOLE_PATHS = ("/join", "/join/", "/docs", "/docs/", "/managed", "/managed/", "/about", "/about/")
+JOIN_PATHS = ("/join", "/join/")
+READING_PATHS = ("/docs", "/docs/", "/managed", "/managed/", "/about", "/about/")
+CONSOLE_PATHS = (*JOIN_PATHS, *READING_PATHS)
 PROBES = [
     ("websocket upgrade", "GET", "/", {"Upgrade": "websocket", "Connection": "Upgrade"}, None, True),
     ("NIP-11", "GET", "/", {"Accept": "application/nostr+json"}, None, True),
@@ -1482,12 +1797,45 @@ def _header(headers: dict[str, str], name: str) -> str | None:
     return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
 
 
-def caddy_admits(caddyfile: str, host: str, method: str, path: str, headers: dict[str, str]) -> bool:
-    """Evaluate the hydrated Caddyfile: named matchers, then `handle` blocks in order."""
+class Routed(NamedTuple):
+    """Where an edge sends a request: the backend ("relay" or "console"), the path that backend
+    receives once the edge has rewritten it, and the response headers the edge sets over the
+    backend's own."""
+    backend: str
+    path: str
+    headers: dict[str, str]
+
+
+# The backends, by the name each edge gives them.
+BACKENDS = {"relay:5500": "relay", f"{hydrate.STATEFULSET_NAME}:5500": "relay",
+            f"{hydrate.CONSOLE_NAME}:{hydrate.CONSOLE_PORT}": "console"}
+# The paths ncli answers at (relay.yaml keeps its default uploadPaths and blobPrefix): its root,
+# its two upload paths and its blobs.
+NCLI_ROOT_PATHS = ("/", "/upload", "/media/upload")
+BLOB = re.compile(r"/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?")
+NO_STORE = {"Cache-Control": hydrate.BLOB_CACHE_CONTROL}
+
+
+def _stripped(path: str, prefix: str, edge: str) -> str:
+    """`path` without `prefix`, which a route only strips from a path it matched below it. An
+    empty result is refused: what each proxy makes of one is not what these routes rely on (they
+    set the root's path to `/` instead)."""
+    if not path.startswith(prefix):
+        return path
+    rest = path[len(prefix):]
+    assert rest.startswith("/"), f"{edge} would strip {prefix!r} from {path!r} and leave {rest!r}"
+    return rest
+
+
+def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict[str, str]) -> Routed | None:
+    """Evaluate the hydrated Caddyfile: named matchers, then the first `handle` block whose
+    matcher matches, its directives applied in Caddy's own order (rewrite, uri, header,
+    reverse_proxy or respond). Caddy 2's `path` matcher ignores case (caddy:2-alpine, 2.11.9,
+    answers PUT /UPLOAD from the relay) and its regular expressions do not."""
     lines = [ln.strip() for ln in caddyfile.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     assert lines[0] == "{$RELAY_HOST} {", "one site block, for RELAY_HOST only"
     matchers: dict[str, list[list[str]]] = {}
-    handles: list[list] = []
+    handles: list[tuple[str | None, list[list[str]]]] = []
     state = None
     for line in lines[1:]:
         if line == "}":
@@ -1497,25 +1845,29 @@ def caddy_admits(caddyfile: str, host: str, method: str, path: str, headers: dic
             matchers[state[1]] = []
         elif line.startswith("handle") and line.endswith("{"):
             name = line[len("handle"):-1].strip()
-            handles.append([name[1:] if name else None, None])
+            handles.append((name[1:] if name else None, []))
             state = ("handle",)
         elif state and state[0] == "matcher":
-            matchers[state[1]].append(line.split())
+            matchers[state[1]].append(shlex.split(line))
         elif state and state[0] == "handle":
-            handles[-1][1] = line
+            handles[-1][1].append(shlex.split(line))
     if host != RELAY_HOST:
-        return False
+        return None
 
     def match(conditions: list[list[str]]) -> bool:
         for kind, *args in conditions:
             if kind == "path":
                 assert not any("*" in a for a in args)
-                ok = path in args
+                ok = path.lower() in [a.lower() for a in args]
             elif kind == "method":
                 ok = method in args
             elif kind == "header":
                 assert len(args) == 2 and "*" not in args[1]
                 ok = _header(headers, args[0]) == args[1]
+            elif kind == "header_regexp":                   # Go's RE2; (?i) means the same in Python
+                assert len(args) == 2
+                value = _header(headers, args[0])
+                ok = value is not None and re.search(args[1], value) is not None
             elif kind == "path_regexp":
                 ok = re.search(args[0], path) is not None
             else:
@@ -1524,32 +1876,75 @@ def caddy_admits(caddyfile: str, host: str, method: str, path: str, headers: dic
                 return False
         return True
 
-    for name, action in handles:
-        if name is None or match(matchers[name]):
-            return action.startswith("reverse_proxy relay:5500")
-    return False
+    order = ("rewrite", "uri", "header", "reverse_proxy", "respond")
+    for name, directives in handles:
+        if name is not None and not match(matchers[name]):
+            continue
+        unknown = [d[0] for d in directives if d[0] not in order]
+        assert not unknown, f"this evaluator does not know the Caddy directive(s) {unknown}"
+        upstream, overrides = path, {}
+        for directive in sorted(directives, key=lambda d: order.index(d[0])):
+            kind, *args = directive
+            if kind == "rewrite":
+                assert len(args) == 1 and "?" not in args[0], directive     # the path only; the query stays
+                upstream = args[0]
+            elif kind == "uri":
+                assert args[0] == "strip_prefix" and len(args) == 2, directive
+                upstream = _stripped(upstream, args[1], "Caddy")
+            elif kind == "header":
+                assert len(args) == 2 and args[0].startswith(">"), f"only a deferred set (>Field value): {directive}"
+                overrides[args[0][1:]] = args[1]
+            elif kind == "reverse_proxy":
+                assert args == ["relay:5500"], directive
+                return Routed(BACKENDS[args[0]], upstream, overrides)
+            else:
+                assert args == ["404"], directive
+                return None
+        raise AssertionError(f"handle {name} ends in neither reverse_proxy nor respond")
+    return None
 
 
 _TRAEFIK_CALL = re.compile(r"([A-Za-z]+)\(((?:\s*`[^`]*`\s*,?)*)\)")
-
-
-def traefik_admits(ingressroute: str, host: str, method: str, path: str, headers: dict[str, str]) -> bool:
-    """Whether the relay-only IngressRoute (three rules) routes the request at all."""
-    assert len(re.findall(r"- match: '(.*)'", ingressroute)) == 3
-    return traefik_service(ingressroute, host, method, path, headers) is not None
-
-
 _TRAEFIK_ROUTE = re.compile(r"- match: '(.*)'\n\s+kind: Rule\n\s+priority: (\d+)\n"
-                            r"\s+services: \[\{ name: (\S+), port: (\d+) \}\]")
+                            r"\s+services: \[\{ name: (\S+), port: (\d+) \}\](?:\n\s+middlewares: \[(.*)\])?")
 
 
-def traefik_service(ingressroute: str, host: str, method: str, path: str, headers: dict[str, str]) -> str | None:
-    """Evaluate the hydrated IngressRoute's match rules (Traefik v3 rule syntax): the
-    `name:port` of the service the request reaches, or None. Every route has the same
-    priority, so no two rules may match one request: the order Traefik would pick is
-    never what decides."""
+def traefik_middlewares(ingressroute: str) -> dict[str, tuple[str, object]]:
+    """The Middlewares ingressroute.yaml defines, by name: ("replacePath", path),
+    ("stripPrefix", [prefixes]) or ("headers", {response header: value}). Each sits in the
+    IngressRoute's namespace, where its routes name it."""
+    docs = ingressroute.split("\n---\n")
+    namespace = re.search(r"kind: IngressRoute\nmetadata: \{ name: \S+, namespace: (\S+) \}", docs[0]).group(1)
+    found = {}
+    for doc in docs[1:]:
+        assert "\nkind: Middleware\n" in doc, doc
+        name, where = re.search(r"\nmetadata: \{ name: (\S+), namespace: (\S+) \}\n", doc).groups()
+        assert where == namespace, f"Middleware {name} is in {where}, its IngressRoute in {namespace}"
+        spec = doc.split("\nspec:\n", 1)[1]
+        kinds = re.findall(r"^  (\w+):", spec, re.MULTILINE)
+        assert len(kinds) == 1, f"one kind of middleware per Middleware: {name} has {kinds}"
+        if kinds == ["replacePath"]:
+            found[name] = ("replacePath", json.loads(re.fullmatch(r'  replacePath: \{ path: (".*") \}\n?', spec).group(1)))
+        elif kinds == ["stripPrefix"]:
+            found[name] = ("stripPrefix", json.loads(re.fullmatch(r"  stripPrefix: \{ prefixes: (\[.*\]) \}\n?", spec).group(1)))
+        elif kinds == ["headers"]:
+            fields = re.fullmatch(r"  headers:\n    customResponseHeaders: \{ ([\w-]+): (\".*\") \}\n?", spec)
+            assert fields, f"only customResponseHeaders, one field: {spec!r}"
+            found[name] = ("headers", {fields.group(1): json.loads(fields.group(2))})
+        else:
+            raise AssertionError(f"this evaluator does not know the Traefik middleware {kinds[0]!r}")
+    return found
+
+
+def traefik_route(ingressroute: str, host: str, method: str, path: str, headers: dict[str, str]) -> Routed | None:
+    """Evaluate the hydrated IngressRoute's match rules (Traefik v3 rule syntax) and the
+    Middlewares its matching route names, in order: where the request goes, with the path
+    it arrives at and the response headers set over the backend's own; or None. Every route
+    has the same priority, so no two rules may match one request: the order Traefik would
+    pick is never what decides."""
     routes = _TRAEFIK_ROUTE.findall(ingressroute)
     assert len(routes) == len(re.findall(r"- match: ", ingressroute)) and len({r[1] for r in routes}) == 1
+    middlewares = traefik_middlewares(ingressroute)
 
     def evaluate(rule: str) -> bool:
         tokens, at = [], 0
@@ -1612,32 +2007,75 @@ def traefik_service(ingressroute: str, host: str, method: str, path: str, header
         assert end == len(tokens)
         return value
 
-    matched = [f"{name}:{port}" for rule, _, name, port in routes if evaluate(rule)]
+    matched = [route for route in routes if evaluate(route[0])]
     assert len(matched) <= 1, f"two routes match {method} {path} {headers}: {matched}"
-    return matched[0] if matched else None
+    if not matched:
+        return None
+    _, _, name, port, named = matched[0]
+    upstream, overrides = path, {}
+    for middleware in re.findall(r"\{ name: (\S+) \}", named or ""):
+        kind, value = middlewares[middleware]
+        if kind == "replacePath":
+            upstream = value
+        elif kind == "stripPrefix":
+            for prefix in value:
+                if upstream.startswith(prefix):
+                    upstream = _stripped(upstream, prefix, "Traefik")
+                    break
+        else:
+            overrides.update(value)
+    return Routed(BACKENDS[f"{name}:{port}"], upstream, overrides)
+
+
+def traefik_service(ingressroute: str, host: str, method: str, path: str, headers: dict[str, str]) -> str | None:
+    routed = traefik_route(ingressroute, host, method, path, headers)
+    return routed.backend if routed else None
+
+
+def _wire_or_nip11(method: str, headers: dict[str, str]) -> bool:
+    upgrade = method == "GET" and (_header(headers, "Upgrade") or "").lower() == "websocket"
+    return upgrade or (method in ("GET", "HEAD") and "application/nostr+json" in (_header(headers, "Accept") or "").lower())
+
+
+def expected_route(method: str, path: str, headers: dict[str, str], admitted, *, console: bool,
+                   base: str = "") -> Routed | None:
+    """Where a probe of PROBES (or PATH_PROBES, under `base`) arrives: nowhere when it is not
+    admitted, the console for CONSOLE_ONLY (with the console only), and otherwise the relay, at
+    the probe's path with `base` taken off (`/` for `base` itself), a blob with NO_STORE. With the
+    console, a browser at the root (`/` without a base) is the console's: the wire, NIP-11 (and
+    its 400 for a list of types), uploads and blobs reach the relay."""
+    if admitted is False:
+        return None
+    upstream = "/" if path == (base or "/") else path[len(base):]
+    if admitted == CONSOLE_ONLY:
+        return Routed("console", upstream, {}) if console else None
+    if console and upstream == "/" and not _wire_or_nip11(method, headers):
+        return Routed("console", upstream, {})
+    return Routed("relay", upstream, NO_STORE if BLOB.fullmatch(upstream) else {})
+
+
+def _assert_routed(routed: Routed | None) -> None:
+    """A request the relay receives is for a path ncli answers, and a blob it sends back leaves
+    the edge private and unstored; the console serves its own paths and nothing else."""
+    if routed is None:
+        return
+    if routed.backend == "console":
+        assert routed.path in ("/", *CONSOLE_PATHS) and routed.headers == {}, routed
+    elif BLOB.fullmatch(routed.path):
+        assert routed.headers == NO_STORE, routed
+    else:
+        assert routed.path in NCLI_ROOT_PATHS and routed.headers == {}, routed
 
 
 @pytest.mark.parametrize("name, method, path, headers, host, admitted", PROBES, ids=[p[0] for p in PROBES])
 def test_caddy_and_traefik_admit_the_same_routes(build, name, method, path, headers, host, admitted):
     host = host or RELAY_HOST
-    caddy = caddy_admits((build / "compose" / "Caddyfile").read_text(), host, method, path, headers)
-    traefik = traefik_admits((build / "kubernetes" / "ingressroute.yaml").read_text(), host, method, path, headers)
-    assert (caddy, traefik) == ((admitted is True,) * 2)
-
-
-def console_backend(method: str, path: str, headers: dict[str, str], admitted) -> str | None:
-    """Where the IngressRoute of a relay with the Web Console sends a probe of PROBES: a
-    browser at `/` and the invite-link paths reach the console; the wire, NIP-11 (and its 400
-    for a list of types), uploads and blobs reach the relay; everything else reaches nothing."""
-    if admitted is False:
-        return None
-    if admitted == CONSOLE_ONLY:
-        return f"{hydrate.CONSOLE_NAME}:{hydrate.CONSOLE_PORT}"
-    upgrade = method == "GET" and (_header(headers, "Upgrade") or "").lower() == "websocket"
-    nip11 = "application/nostr+json" in (_header(headers, "Accept") or "").lower()
-    if path == "/" and not upgrade and not nip11:
-        return f"{hydrate.CONSOLE_NAME}:{hydrate.CONSOLE_PORT}"
-    return "nostr-relay:5500"
+    ingressroute = (build / "kubernetes" / "ingressroute.yaml").read_text()
+    assert len(re.findall(r"- match: '(.*)'", ingressroute)) == 3
+    caddy = caddy_route((build / "compose" / "Caddyfile").read_text(), host, method, path, headers)
+    traefik = traefik_route(ingressroute, host, method, path, headers)
+    assert caddy == traefik == expected_route(method, path, headers, admitted, console=False)
+    _assert_routed(caddy)
 
 
 @pytest.mark.parametrize("name, method, path, headers, host, admitted", PROBES, ids=[p[0] for p in PROBES])
@@ -1645,7 +2083,87 @@ def test_with_the_console_traefik_routes_a_browser_to_it_and_the_rest_as_before(
                                                                                  headers, host, admitted):
     host = host or RELAY_HOST
     ingressroute = (console_build(console_ws) / "ingressroute.yaml").read_text().replace(PRIVATE["relay_host"], RELAY_HOST)
-    assert traefik_service(ingressroute, host, method, path, headers) == console_backend(method, path, headers, admitted)
+    routed = traefik_route(ingressroute, host, method, path, headers)
+    assert routed == expected_route(method, path, headers, admitted, console=True)
+    _assert_routed(routed)
+
+
+def under_path(name: str, method: str, path: str, headers: dict[str, str], host: str | None, admitted) -> tuple:
+    """A probe of PROBES asked under WIRE: the same request at WIRE + its path (WIRE itself for
+    `/`). Two answers change: at WIRE only a WebSocket upgrade and a NIP-11 request reach the
+    relay, and any other GET or HEAD there is the console's (CONSOLE_ONLY), as /join is; and the
+    full console's reading pages (READING_PATHS) stay shut, since the hosted page has no tabs."""
+    if path == "/" and admitted is True and not _wire_or_nip11(method, headers):
+        admitted = CONSOLE_ONLY
+    if path in READING_PATHS:
+        admitted = False
+    return (name, method, WIRE if path == "/" else WIRE + path, headers, host, admitted)
+
+
+UPGRADE = {"Upgrade": "websocket", "Connection": "Upgrade"}
+NIP11 = {"Accept": "application/nostr+json"}
+PATH_PROBES = [under_path(*probe) for probe in PROBES] + [
+    ("upgrade at a longer segment", "GET", f"{WIRE}x", UPGRADE, None, False),
+    ("NIP-11 at a longer segment", "GET", f"{WIRE}x", NIP11, None, False),
+    ("upload at a longer segment", "PUT", f"{WIRE}x/upload", {}, None, False),
+    ("blob at a longer segment", "GET", f"{WIRE}x/{SHA}", {}, None, False),
+    ("upgrade with a trailing slash", "GET", f"{WIRE}/", UPGRADE, None, CONSOLE_ONLY),
+    ("NIP-11 with a trailing slash", "GET", f"{WIRE}/", NIP11, None, CONSOLE_ONLY),
+    ("a browser with a trailing slash", "GET", f"{WIRE}/", {"Accept": "text/html"}, None, CONSOLE_ONLY),
+    ("HEAD with a trailing slash", "HEAD", f"{WIRE}/", {}, None, CONSOLE_ONLY),
+    ("the path twice", "GET", f"{WIRE}{WIRE}", UPGRADE, None, False),
+    ("the path in capitals", "GET", WIRE.upper(), UPGRADE, None, False),
+    ("NIP-11 at the path in capitals", "GET", WIRE.upper(), NIP11, None, False),
+    ("upload under the path in capitals", "PUT", f"{WIRE.upper()}/upload", {}, None, False),
+    ("upgrade at the host's root", "GET", "/", UPGRADE, None, False),
+    ("NIP-11 at the host's root", "GET", "/", NIP11, None, False),
+    ("a browser at the host's root", "GET", "/", {"Accept": "text/html"}, None, False),
+    ("upload at the host's root", "PUT", "/upload", {}, None, False),
+    ("media upload at the host's root", "PUT", "/media/upload", {}, None, False),
+    ("blob at the host's root", "GET", f"/{SHA}", {}, None, False),
+    ("media blob at the host's root", "HEAD", f"/media/{SHA}.pdf", {}, None, False),
+    ("invite link page at the host's root", "GET", "/join/", {"Accept": "text/html"}, None, False),
+    ("the gateway's API under the path", "GET", f"{WIRE}/api/me", {}, None, False),
+    ("the gateway's sign-in under the path", "GET", f"{WIRE}/auth/login", {"Accept": "text/html"}, None, False),
+    ("protected resource metadata for the path's MCP", "GET", f"/.well-known/oauth-protected-resource{WIRE}/mcp",
+     {}, None, False),
+]
+
+
+@pytest.mark.parametrize("name, method, path, headers, host, admitted", PATH_PROBES, ids=[p[0] for p in PATH_PROBES])
+def test_under_a_path_both_edges_route_alike_and_take_the_path_off(path_ws, name, method, path, headers, host,
+                                                                    admitted):
+    host = host or RELAY_HOST
+    build = path_ws / ".build"
+    ingressroute = (build / "kubernetes" / "ingressroute.yaml").read_text()
+    assert len(re.findall(r"- match: '(.*)'", ingressroute)) == 3
+    caddy = caddy_route((build / "compose" / "Caddyfile").read_text(), host, method, path, headers)
+    traefik = traefik_route(ingressroute, host, method, path, headers)
+    assert caddy == traefik == expected_route(method, path, headers, admitted, console=False, base=WIRE)
+    _assert_routed(caddy)
+
+
+@pytest.mark.parametrize("name, method, path, headers, host, admitted", PATH_PROBES, ids=[p[0] for p in PATH_PROBES])
+def test_under_a_path_with_the_console_traefik_routes_a_browser_to_the_hosted_page(hosted_ws, name, method, path,
+                                                                                    headers, host, admitted):
+    host = host or RELAY_HOST
+    ingressroute = (hosted_ws / ".build" / "kubernetes" / "ingressroute.yaml").read_text()
+    routed = traefik_route(ingressroute, host, method, path, headers)
+    assert routed == expected_route(method, path, headers, admitted, console=True, base=WIRE)
+    _assert_routed(routed)
+
+
+def test_the_edge_tables_hold_every_kind_of_route():
+    """The tables reach every route each edge has, and a blob at both addresses with both
+    methods, so the Cache-Control above is held for each."""
+    for table, base, pages in ((PROBES, "", CONSOLE_PATHS), (PATH_PROBES, WIRE, JOIN_PATHS)):
+        routed = [expected_route(m, p, h, a, console=True, base=base) for _, m, p, h, host, a in table if host is None]
+        assert {(r.backend, r.path if not BLOB.fullmatch(r.path) else "blob") for r in routed if r} == {
+            ("relay", "/"), ("relay", "/upload"), ("relay", "/media/upload"), ("relay", "blob"),
+            ("console", "/"), *(("console", page) for page in pages)}
+        blobs = {(m, p.startswith(f"{base}/media/")) for _, m, p, h, host, a in table
+                 if host is None and a is True and BLOB.fullmatch(p[len(base):])}
+        assert blobs == {("GET", False), ("HEAD", False), ("GET", True), ("HEAD", True)}
 
 
 # ====================================================================== BIP-340 / NIP-01
@@ -1814,7 +2332,8 @@ def test_the_console_takes_its_title_landing_request_link_and_extra_script_from_
     console = {"title": "Ops <relay> & co", "landing": "relay",
                "request_access_url": "https://invites.example.com/ask?relay=ops&from=console",
                "extra_script": {"src": "https://widgets.example.com/w/k1.js", "origins": ["https://widgets.example.com",
-                                "https://api.widgets.example.com"], "frame_origins": ["https://app.widgets.example.com"]}}
+                                "https://api.widgets.example.com"], "frame_origins": ["https://app.widgets.example.com"]},
+               "principal_url": ""}
     data = example_dict()
     data["kubernetes"]["web_console"] = True
     data["console"] = console
@@ -1945,13 +2464,18 @@ class Wire:
                 continue
             return f
 
-    def auth(self, key: Key) -> None:
+    def auth(self, key: Key, url: str = f"wss://{RELAY_HOST}") -> None:
+        answer, proof = self.prove(key, url)
+        assert answer[:3] == ["OK", proof["id"], True], answer
+
+    def prove(self, key: Key, url: str) -> tuple[list, dict]:
+        """Answer the relay's NIP-42 challenge with a proof that names `url`: the relay's answer,
+        and the proof."""
         verb, challenge = self.ws.recv()
         assert verb == "AUTH"
-        proof = key.event(22242, [["relay", f"wss://{RELAY_HOST}"], ["challenge", challenge]])
+        proof = key.event(22242, [["relay", url], ["challenge", challenge]])
         self.ws.send(["AUTH", proof])
-        answer = self.frame()
-        assert answer[:3] == ["OK", proof["id"], True], answer
+        return self.frame(), proof
 
     def publish(self, event: dict) -> tuple[bool, str]:
         self.ws.send(["EVENT", event])
@@ -2056,14 +2580,15 @@ class NcliRelay:
             time.sleep(0.1)
 
 
-def booted_ncli(relay_yaml: str):
+def booted_ncli(relay_yaml: str, nip11_url: str = f"wss://{RELAY_HOST}", docker_args: tuple[str, ...] = ()):
     """The pinned ncli relay on `relay_yaml`, serving on a loopback port, removed afterwards."""
     problem = docker_problem()
     if problem is not None:
         pytest.skip(problem)
     name = f"nostr-relay-deploy-test-{os.urandom(4).hex()}"
-    started = subprocess.run(ncli_argv("-d", "--name", name, "-p", "127.0.0.1::5500"), env=ncli_env(relay_yaml),
-                             capture_output=True, text=True, check=False)
+    started = subprocess.run(ncli_argv("-d", "--name", name, "-p", "127.0.0.1::5500", *docker_args,
+                                       nip11_url=nip11_url),
+                             env=ncli_env(relay_yaml), capture_output=True, text=True, check=False)
     if started.returncode != 0:
         pytest.fail(f"docker run of the pinned ncli image failed:\n{started.stderr}")
     try:
@@ -2340,6 +2865,187 @@ def test_the_pinned_ncli_has_no_page_where_invite_links_point(relay):
         assert status == 404, (path, status)
 
 
+# ======================================== a relay under a path: the pinned ncli, and Caddy
+@pytest.fixture(scope="session")
+def path_ncli_relay(path_ws):
+    """The pinned ncli on the relay.yaml hydrated with relay_path = WIRE, signing as WIRE_URL."""
+    yield from booted_ncli((path_ws / ".build" / "compose" / "relay.yaml").read_text(), WIRE_URL)
+
+
+def blossom_request(port: int, method: str, path: str, *, host: str | None = None, data: bytes | None = None,
+                    headers: dict[str, str] | None = None):
+    """One Blossom request on loopback, naming `host` (when given) as the edges see it."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=data,
+                                     headers={**({"Host": host} if host else {}), **(headers or {})})
+    try:
+        with opener.open(request) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read()
+
+
+def upload_blob(port: int, key: Key, path: str, *, host: str | None = None) -> tuple[str, bytes]:
+    """PUT a fresh text blob, signed for RELAY_HOST: (its sha256, the descriptor's URL)."""
+    blob = b"a blob under a relay path " + os.urandom(8)
+    sha = hashlib.sha256(blob).hexdigest()
+    status, _, body = blossom_request(port, "PUT", path, host=host, data=blob, headers={
+        "Authorization": key.blossom_auth("upload", sha, RELAY_HOST), "Content-Type": "text/plain"})
+    assert status == 200, (status, body)
+    descriptor = json.loads(body)
+    assert descriptor["sha256"] == sha
+    return sha, descriptor["url"]
+
+
+# ncli's own Cache-Control on a blob it serves (nmilat nipB7/server/server.go), members-only or
+# not. A shared cache may keep a response so marked, authenticated or not (RFC 9111 section 3.5),
+# which is why both edges replace it.
+NCLI_BLOB_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+
+def test_the_pinned_ncli_under_a_path_signs_in_at_exactly_its_url_and_answers_at_its_root(path_ncli_relay):
+    """What the edges' strip rests on, against the pinned release: NIP-42 proofs name exactly
+    NCLI_NIP11_URL, path and all; the WebSocket and NIP-11 answer at `/` only, never at the path;
+    and with blossom.publicURL an upload's descriptor carries the path, while the authorization's
+    `server` tag still names the host."""
+    relay = path_ncli_relay
+    key = fresh_key()
+    relay.admin("members", "add", key.pubkey)
+    for url, accepted in ((WIRE_URL, True), (f"{WIRE_URL}/", False), (f"wss://{RELAY_HOST}", False),
+                          (f"wss://{RELAY_HOST}{WIRE}x", False)):
+        wire = relay.connect()
+        answer, proof = wire.prove(key, url)
+        assert answer[:3] == ["OK", proof["id"], accepted], (url, answer)
+        wire.ws.close()
+    status, headers, _ = relay.http("GET", {"Accept": "application/nostr+json"})
+    assert status == 200 and headers["Content-Type"] == "application/nostr+json"
+    for path in (WIRE, f"{WIRE}/"):
+        assert relay.http("GET", {"Accept": "application/nostr+json"}, path=path)[0] == 404, path
+    with pytest.raises(Closed, match="upgrade refused"):
+        WsClient(relay.port, WIRE)
+    sha, url = upload_blob(relay.port, key, "/upload")
+    assert url == f"https://{RELAY_HOST}{WIRE}/media/{sha}.txt"
+    status, headers, _ = blossom_request(relay.port, "GET", f"/media/{sha}.txt", headers={
+        "Authorization": key.blossom_auth("get", sha, RELAY_HOST)})
+    assert status == 200 and headers.get_all("Cache-Control") == [NCLI_BLOB_CACHE_CONTROL]
+
+
+class HostWsClient(WsClient):
+    """WsClient, naming `host` in its upgrade request as a browser at that host would."""
+
+    def __init__(self, port: int, path: str, host: str):
+        self.sock = socket.create_connection(("127.0.0.1", port))
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise Closed(f"the edge closed the upgrade: {head!r}")
+            head += chunk
+        status, _, self.buf = head.partition(b"\r\n\r\n")
+        if b" 101 " not in status.split(b"\r\n")[0]:
+            raise Closed(f"upgrade refused: {status!r}")
+
+
+# Caddy as the compose target runs it, but over plain HTTP: RELAY_HOST names the site with an
+# http:// scheme, so Caddy asks no certificate authority for one; the routes are the same.
+_CADDY_ENTRY = ('printf "%s" "$CADDYFILE" > /etc/caddy/Caddyfile && '
+                'exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile')
+
+
+@contextlib.contextmanager
+def caddy_in_front(compose: Path, nip11_url: str):
+    """The compose target's own edge image (compose.yaml's `edge`) on its hydrated Caddyfile, in
+    front of the pinned ncli on its hydrated relay.yaml, on a Docker network of their own where
+    the relay answers as `relay`, as in compose.yaml: (the relay, the edge's loopback port)."""
+    problem = docker_problem()
+    if problem is not None:
+        pytest.skip(problem)
+    image = re.search(r"^  edge:\n    image: (\S+)$", (compose / "compose.yaml").read_text(), re.MULTILINE).group(1)
+    tag = os.urandom(4).hex()
+    network, name = f"nostr-relay-deploy-edge-{tag}", f"nostr-relay-deploy-caddy-{tag}"
+    subprocess.run(["docker", "network", "create", network], capture_output=True, check=True)
+    try:
+        with contextlib.contextmanager(booted_ncli)((compose / "relay.yaml").read_text(), nip11_url,
+                                                    ("--network", network, "--network-alias", "relay")) as relay:
+            env = {**os.environ, "CADDYFILE": (compose / "Caddyfile").read_text()}
+            started = subprocess.run(
+                ["docker", "run", "-d", "--name", name, "--network", network, "-p", "127.0.0.1::80", "-e", "CADDYFILE",
+                 "-e", f"RELAY_HOST=http://{RELAY_HOST}", "--entrypoint", "/bin/sh", image, "-c", _CADDY_ENTRY],
+                env=env, capture_output=True, text=True, check=False)
+            if started.returncode != 0:
+                pytest.fail(f"docker run of {image} failed:\n{started.stderr}")
+            mapped = subprocess.run(["docker", "port", name, "80/tcp"], capture_output=True, text=True,
+                                    check=True).stdout.splitlines()[0]
+            port = int(mapped.rsplit(":", 1)[1])
+            while True:
+                running = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name], capture_output=True,
+                                         text=True, check=False).stdout.strip()
+                if running != "true":
+                    logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, check=False)
+                    pytest.fail(f"Caddy stopped before it served:\n{logs.stdout[-3000:]}{logs.stderr[-3000:]}")
+                try:
+                    blossom_request(port, "GET", "/", host=RELAY_HOST)
+                    break
+                except (ConnectionError, urllib.error.URLError):
+                    time.sleep(0.1)             # not listening yet; the container is still running
+            yield relay, port
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+        subprocess.run(["docker", "network", "rm", network], capture_output=True, check=False)
+
+
+@pytest.mark.parametrize("base", ["", WIRE], ids=["at the root", "under a path"])
+def test_caddy_takes_the_path_off_and_keeps_every_blob_out_of_shared_caches(build, path_ws, base):
+    """The compose edge for real (Caddy, the image compose.yaml names) in front of the pinned
+    ncli: a member signs in, reads NIP-11, uploads and downloads through it, and each request
+    reaches ncli at its root paths. The descriptor names the public address, which the edge
+    routes back to the blob; that blob, whole, partial or HEAD, leaves the edge as
+    `private, no-store`, where ncli itself says `public, ... immutable`. Under a path, a browser
+    at the path and anything at the host's own paths answer 404 at the edge."""
+    compose = (path_ws if base else build.parent) / ".build" / "compose"
+    url = f"wss://{RELAY_HOST}{base}"
+    with caddy_in_front(compose, url) as (relay, port):
+        key = fresh_key()
+        relay.admin("members", "add", key.pubkey)
+        root = base or "/"
+        wire = Wire(HostWsClient(port, root, RELAY_HOST), closes_claims=True)
+        wire.auth(key, url)
+        assert wire.read({"ids": ["0" * 64]}) == [], "signed in and enrolled, through the edge"
+        wire.ws.close()
+        if base:
+            wrong = Wire(HostWsClient(port, root, RELAY_HOST), closes_claims=True)
+            answer, proof = wrong.prove(key, f"wss://{RELAY_HOST}")
+            assert answer[:3] == ["OK", proof["id"], False], answer
+            wrong.ws.close()
+        status, headers, body = blossom_request(port, "GET", root, host=RELAY_HOST,
+                                                headers={"Accept": "application/nostr+json"})
+        assert status == 200 and headers["Content-Type"] == "application/nostr+json"
+        assert json.loads(body)["limitation"]["auth_required"] is True
+        sha, descriptor = upload_blob(port, key, f"{base}/upload", host=RELAY_HOST)
+        public = f"https://{RELAY_HOST}{base}/media/{sha}.txt"
+        assert descriptor == public
+        path = urllib.parse.urlsplit(public).path
+        for method, extra, wanted in (("GET", {}, 200), ("HEAD", {}, 200), ("GET", {"Range": "bytes=0-3"}, 206)):
+            status, headers, _ = blossom_request(port, method, path, host=RELAY_HOST, headers={
+                "Authorization": key.blossom_auth("get", sha, RELAY_HOST), **extra})
+            assert status == wanted, (method, extra, status)
+            assert headers.get_all("Cache-Control") == [hydrate.BLOB_CACHE_CONTROL], (method, extra)
+        status, headers, _ = blossom_request(port, "GET", path, host=RELAY_HOST)
+        assert status == 401, "members only, through the edge too"
+        status, headers, _ = blossom_request(relay.port, "GET", f"/media/{sha}.txt", headers={
+            "Authorization": key.blossom_auth("get", sha, RELAY_HOST)})
+        assert headers.get_all("Cache-Control") == [NCLI_BLOB_CACHE_CONTROL], "the edge, not ncli, makes it private"
+        if base:
+            for method, at, headers in (("GET", base, {"Accept": "text/html"}), ("GET", f"{base}/", NIP11),
+                                        ("GET", "/", NIP11), ("GET", f"/media/{sha}.txt", {}),
+                                        ("PUT", "/upload", {}), ("GET", f"{base.upper()}", NIP11)):
+                status, answer, _ = blossom_request(port, method, at, host=RELAY_HOST, headers=headers)
+                assert (status, answer.get("Server")) == (404, "Caddy"), (method, at, status)
+
+
 def nostr_mailbox_cli(home: Path, *args: str) -> dict:
     """nostr-mailbox's own CLI, in a home of its own. `--home` also keeps `join` from
     installing plugins and tools on this machine, which it does for a default home, and
@@ -2465,7 +3171,8 @@ const sandbox = {
   atob, btoa, setTimeout, Promise, JSON, Uint8Array, Array, Object, Map, Error, String, Math, Date,
   fetch: async (url, init) => {
     init = init || {};
-    requests.push({ url: String(url), method: init.method || 'GET', headers: init.headers || {}, body: init.body || null });
+    requests.push({ url: String(url), method: init.method || 'GET', headers: Object.assign({}, init.headers || {}),
+                    body: init.body || null, credentials: init.credentials || null });
     const queue = scenario.replies[String(url)] || [];
     const reply = queue.length ? queue.shift() : { status: 200, body: JSON.stringify({ name: 'test relay', limitation: {} }) };
     if (reply.hold) await held(reply.hold).promise;   // answered once a `release` step names it
@@ -2479,8 +3186,10 @@ const sandbox = {
                  return { done: true, value: undefined };
                } }) } };
     }
-    return { ok: reply.status >= 200 && reply.status < 300, status: reply.status,
-             json: async () => JSON.parse(reply.body), text: async () => reply.body };
+    const answer = { ok: reply.status >= 200 && reply.status < 300, status: reply.status,
+                     json: async () => JSON.parse(reply.body), text: async () => reply.body };
+    answer.clone = () => answer;
+    return answer;
   },
 };
 if (scenario.streams) sandbox.AbortController = AbortController;
@@ -2651,12 +3360,63 @@ def test_an_invite_link_opens_the_console_and_sends_its_token_nowhere(console_ws
     assert bearers(requests) == [] and [r["url"] for r in requests if "url" in r] == ["/", "/api/me"], \
         "only NIP-11 and the account probe at boot"
     probe = next(r for r in requests if r.get("url") == "/api/me")
-    assert (probe["method"], probe["headers"], probe["body"]) == ("GET", {"Accept": "application/json"}, None)
+    assert (probe["method"], probe["headers"], probe["body"]) == \
+        ("GET", {"Accept": "application/json", "X-Crosswire-Requested-With": "1"}, None)
     assert token not in json.dumps(requests) and code not in json.dumps(requests)
     assert not any("dial" in r or "stored" in r for r in requests), "no socket and nothing kept"
     assert seen["open-invite"]["text"] == "Redeem this invite" and seen["link-card"]["hidden"] is False
     assert seen["link-command"]["text"] == f"crosswire join {token}"
     assert seen["workspace"]["hidden"] is True
+
+
+def _principal_jwt(exp: int) -> str:
+    """A token shaped like the Console's principal, for the page to hold and send: the page reads
+    only its `exp`, and the gateway (gateway/tests) checks the signature, which is none here."""
+    def part(data: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+    return f"{part({'alg': 'EdDSA', 'typ': 'JWT'})}.{part({'exp': exp, 'account_id': '42'})}.c2ln"
+
+
+def test_the_hosted_page_signs_in_with_the_consoles_principal_and_sends_the_gateway_no_cookie(hosted_ws, tmp_path):
+    """The hosted page asks its origin's Console (POST [console] principal_url, with the Console's
+    own cookie) for a principal for `<origin>/wire`, and sends it as a bearer to the gateway under
+    /wire, cookies omitted. A principal the gateway refuses as principal_invalid is asked for once
+    more and the request repeated. It keeps the principal in memory: nothing is stored. An invite
+    link's token waits in the address until the account is in view, then moves to the join field."""
+    page = (hosted_ws / ".build" / "kubernetes" / "console" / "index.html").read_text()
+    stale, fresh = _principal_jwt(4102444800), _principal_jwt(4102444801)
+    me = {**{k: v for k, v in ACCOUNT_ME.items() if k != "logout_url"}, "principal": True,
+          "relay_url": WIRE_URL, "mcp_url": f"https://{RELAY_HOST}{WIRE}/mcp"}
+    ran = run_page(tmp_path, page, path=f"{WIRE}/join/", hash="#nm1_abc", replies={
+        PRINCIPAL: [{"status": 200, "body": json.dumps({"token": stale})},
+                    {"status": 200, "body": json.dumps({"token": fresh})}],
+        f"{WIRE}/api/me": [{"status": 401, "body": json.dumps({"error": "principal_invalid", "message": "expired"})},
+                           {"status": 200, "body": json.dumps(me)}]})
+    requests, els = ran["requests"], ran["elements"]
+    asked = [r for r in requests if r.get("url") == PRINCIPAL]
+    assert [(r["method"], r["credentials"], json.loads(r["body"])) for r in asked] == \
+        [("POST", "same-origin", {"audience": f"https://{RELAY_HOST}{WIRE}"})] * 2
+    assert all(r["headers"]["X-Crosswire-Requested-With"] == "1" and "Authorization" not in r["headers"] for r in asked)
+    gateway = [r for r in requests if "url" in r and r["url"] != PRINCIPAL]
+    assert gateway and all(r["url"].startswith(f"{WIRE}/") for r in gateway), [r["url"] for r in gateway]
+    assert all(r["credentials"] == "omit" for r in gateway), "no cookie goes to the gateway"
+    assert [r["headers"]["Authorization"] for r in gateway if r["url"] == f"{WIRE}/api/me"][:2] == \
+        [f"Bearer {stale}", f"Bearer {fresh}"]
+    assert all(r["headers"]["Authorization"] == f"Bearer {fresh}" for r in gateway[2:])
+    assert not any("stored" in r or "tabStored" in r for r in requests), "the principal lives in memory only"
+    assert els["account"]["hidden"] is False and els["account-mcp"]["text"] == f"https://{RELAY_HOST}{WIRE}/mcp"
+    assert els["account-join-token"]["value"] == "nm1_abc"
+    assert {"replaceState": f"{WIRE}/join/"} in requests
+
+    # Nobody signed in to the Console: the gateway is never asked, the page links to the Console's
+    # sign-in (a path on this origin only), and an invite link's token stays in the address.
+    for login_url, href in (("/login?next=/wire/", "/login?next=/wire/"), ("//attacker.example/login", "/")):
+        out = run_page(tmp_path, page, path=f"{WIRE}/join/", hash="#nm1_abc", replies={
+            PRINCIPAL: [{"status": 401, "body": json.dumps({"login_url": login_url})}]})
+        assert [r["url"] for r in out["requests"] if "url" in r] == [PRINCIPAL]
+        assert out["elements"]["account"]["hidden"] is True and out["elements"]["account-card"]["hidden"] is False
+        assert out["elements"]["account-login"]["attrs"]["href"] == href
+        assert not any("replaceState" in r for r in out["requests"])
 
 
 def test_a_pasted_invite_gets_the_preview_a_clicked_link_gets(console_ws, tmp_path):
