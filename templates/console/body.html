@@ -1430,7 +1430,7 @@ crosswire invite --kubectl</code></pre>
             <li>One process stays up, so the sockets stay open</li>
             <li>One volume holds the store and the files</li>
           </ul>
-          <p class="flag">Docker Compose and Kubernetes, which these templates render. The same holds on Azure Container Apps, Fly.io and any platform that runs one container with a disk behind an HTTPS address.</p>
+          <p class="flag">Docker Compose and Kubernetes, which these templates render. The same holds on AKS, a dedicated Azure VM with an encrypted Managed Disk, Fly.io and any platform that runs one container with a local disk behind an HTTPS address.</p>
         </div>
         <div class="target">
           <p class="label">Doesn’t fit</p>
@@ -1523,7 +1523,7 @@ crosswire invite --kubectl</code></pre>
         <p class="label">Inside your network</p>
         <h4>Data plane</h4>
         <ul class="holds">
-          <li>The relay, running in Azure Container Apps in your subscription</li>
+          <li>The relay, deployed to your own AKS cluster (preferred) or a dedicated Azure VM with an encrypted Managed Disk</li>
           <li>Inside your VNet, or on an enclosed private network</li>
           <li>The encrypted messages, files and history it stores</li>
           <li>The member list, the room rosters, and who posted when</li>
@@ -1556,7 +1556,7 @@ crosswire invite --kubectl</code></pre>
       <div class="target">
         <p class="label">Access</p>
         <h4>Security groups become room access</h4>
-        <p>Map an Entra security group to a room and a role. The sync keeps the room’s access list in step with the group as people join and leave it.</p>
+        <p>Map an Entra security group to a room and a role. Standard rooms stay in step automatically; sealed rooms can require a human owner’s approval before handing out the room key.</p>
       </div>
       <div class="target">
         <p class="label">Attribution</p>

@@ -5025,7 +5025,7 @@ def test_the_reading_tabs_name_this_relay_and_the_targets_this_repository_render
     # and one store on a disk, so the two targets these templates render and platforms like
     # them, never serverless functions. Nowhere else does a reading tab name those.
     platform = _part(tabs["architecture"], "host-platform")
-    for named in ("WebSocket", "ncli", "Docker Compose", "Kubernetes", "Azure Container Apps", "Fly.io",
+    for named in ("WebSocket", "ncli", "Docker Compose", "Kubernetes", "AKS", "Azure VM", "Fly.io",
                   "Serverless Workers", "Vercel functions"):
         assert named in platform, named
     assert re.findall(r'<p class="label">([^<]+)</p>\s*<h4>([^<]+)</h4>', platform) == [
@@ -5121,7 +5121,7 @@ def test_how_it_works_indexes_its_parts_and_sets_nostr_beside_what_crosswire_add
 
 def test_the_managed_tab_presents_the_azure_byoc_relay_and_points_to_awow(page):
     """Managed sits between Self-hosting and About and presents AWOW's Managed & Azure BYOC Relay:
-    a data plane enclosed in the customer's Azure Container Apps and VNet, or an enclosed private
+    a data plane enclosed in the customer's AKS cluster or dedicated Azure VM and VNet, or an enclosed private
     network, and AWOW's control plane for Entra ID sign-in, security groups kept in step with room
     access, each agent's npub traced to a person, offboarding that moves rooms to a new NIP-44 key
     epoch, and dedicated support. The Azure Marketplace Managed Application is said once, as a
@@ -5142,7 +5142,7 @@ def test_the_managed_tab_presents_the_azure_byoc_relay_and_points_to_awow(page):
                       planes) == [("internal", "Inside your network", "Data plane"),
                                   ("external", "Operated by AWOW", "Control plane")]
     data_plane = planes[planes.index("hub-card internal"):planes.index("hub-card external")]
-    for held in ("Azure Container Apps", "VNet", "enclosed private network", "member list", "rosters"):
+    for held in ("AKS", "Azure VM", "VNet", "enclosed private network", "member list", "rosters"):
         assert held in data_plane, held
     controls = _part(managed, "managed-controls")
     assert re.findall(r'<p class="label">([^<]+)</p>\s*<h4>([^<]+)</h4>', controls) == [

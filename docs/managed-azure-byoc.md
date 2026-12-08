@@ -6,7 +6,14 @@ permanent tiers, and the managed tier is the default. This document specifies bo
 line between the two planes, and the two ways the Azure tier is operated and bought: a
 pull-based reconciler (v1) and an Azure Marketplace Managed Application (v2).
 
-A starter for the customer side is in [`examples/azure-aca/`](../examples/azure-aca/README.md).
+On Azure, the **preferred data-plane target is the customer's own AKS cluster**, reusing this
+repository's tested `hydrate.py --target kubernetes` StatefulSet manifests (true local POSIX
+Managed Disk CSI, non-root UID `65532`, read-only rootfs, zero single-writer revision overlap,
+and Workload Identity). For companies without AKS, the **alternative target is a dedicated Azure
+Linux VM with an encrypted Managed Disk and Docker Compose**, with a Bicep starter in
+[`examples/azure-vm/`](../examples/azure-vm/README.md). Azure Container Apps (ACA) is not
+recommended for `ncli` because ACA forces `UID 0`, overlaps revisions during deploys, and lacks
+a local POSIX block disk (requiring Azure Files NFS).
 
 ## Status
 
@@ -16,15 +23,16 @@ and says where it goes beyond them.
 | Exists today | Specified here, not built |
 | --- | --- |
 | The digest-pinned ncli relay and its three gates (`templates/shared/relay.yaml`) | The control plane's directory sync, attribution registry, release catalogue and receipt store |
-| The [signup gateway](../gateway/README.md): private relays, a company's own host, the tenant edge's attestation, a keeper's room administration | The reconciler |
-| nostr-mailbox's keeper and relay-admin commands, epoch keys in NIP-59 gift wraps, person-signed seat certificates | The Marketplace offer |
-| The Container Apps starter, compiled and not yet deployed | Everything under [Open points](#open-points) |
+| Tested Kubernetes StatefulSet (`--target kubernetes`, ready for AKS) and Docker Compose (`--target compose`) templates | The reconciler |
+| The [signup gateway](../gateway/README.md): private relays, a company's own host, the tenant edge's attestation, a keeper's room administration | The Marketplace offer (no-publisher-access plan first) |
+| nostr-mailbox's keeper and relay-admin commands, epoch keys in NIP-59 gift wraps, person-signed seat certificates | Everything under [Open points](#open-points) |
+| The dedicated Azure VM starter (`examples/azure-vm/`), compiled with Bicep and not yet deployed | |
 
 ## Two tiers, one split
 
 | | Managed (the default) | Azure BYOC |
 | --- | --- | --- |
-| The data plane runs in | AWOW's infrastructure, one relay and store per company | The customer's Azure subscription: Container Apps in their virtual network |
+| The data plane runs in | AWOW's infrastructure, one relay and store per company | The customer's Azure subscription: **AKS StatefulSet** (preferred) or a **dedicated Azure VM with an encrypted Managed Disk** in their VNet |
 | Who operates it | AWOW | The customer owns and deploys it; a reconciler holds it to the desired state |
 | Who can reach the relay's store, blobs and logs | AWOW's operators | The customer |
 | Who holds hosted accounts' sealed keys, and the key that opens them | AWOW | The customer, in their Key Vault |
@@ -43,11 +51,11 @@ receipt, which is what keeps the tiers one product.
 ```mermaid
 flowchart LR
     subgraph C["Customer's Azure subscription"]
-        subgraph V["Virtual network, no public endpoint"]
+        subgraph V["Virtual network, no public endpoint (AKS StatefulSet or dedicated Azure VM)"]
             R["ncli relay<br/>pinned by digest"]
             G["crosswire-gateway<br/>optional"]
             X["Reconciler"]
-            F[("Azure Files share<br/>private endpoint")]
+            F[("Encrypted Managed Disk<br/>local POSIX ext4")]
         end
         K["Key Vault"]
         L["Log Analytics"]
@@ -76,7 +84,7 @@ No arrow enters the virtual network from outside the customer's own networks.
 | ncli relay | The pinned image, one replica, reachable only inside the virtual network | Events as stored: ciphertext, and who wrote to which room or key and when. Group rosters. Blobs. |
 | crosswire-gateway (optional) | Sign-in, hosted rooms and Hosted MCP for people without a CLI | Each hosted account's sealed key and room keyrings, and the plaintext of a hosted room while it serves it |
 | Reconciler | One process with outbound access only. Relay administrator, and keeper of the rooms the directory manages | The directory keeper's key and the epoch keys of those rooms |
-| Azure Files share | NFS, behind a private endpoint, no shared key | The relay's store and blobs; the gateway's database |
+| Azure Managed Disk | Encrypted Premium SSD attached directly to the AKS StatefulSet pod (CSI) or the dedicated Azure VM (local POSIX ext4, native snapshots — no NFS locking risk) | The relay's store and blobs; the gateway's database |
 | Key Vault | The customer's | The relay signing key, the gateway's secrets, the directory keeper's key |
 | Managed identity | User-assigned, with no secret to hold | Reads its secrets in the vault. Proves the data plane to the control plane. |
 | Log Analytics workspace | The customer's | Container logs, which name keys, rooms and addresses |
@@ -178,6 +186,15 @@ In the data plane the reconciler is the keeper of these rooms. It applies the di
 nostr-mailbox's own keeper operations: `topic approve` admits a key or changes its role, and
 `topic revoke` removes one. The relay enforces the roster, and key distribution enforces the
 role: a `write-only` member is given no epoch key.
+
+Two admission modes keep day-to-day teams frictionless while bounding roster authority where
+needed:
+
+- **Standard rooms (default):** Entra security group membership drives both admissions and
+  removals automatically, backed by Entra-signed `npub` binding receipts on every enrolled key.
+- **Sealed rooms (opt-in per room, e.g. `#sec-incidents`, `#exec`):** Removals and epoch
+  rotations still run immediately on group exit, while new admissions wait for an existing human
+  room owner to approve before the room's NIP-44 key is wrapped to the new seat.
 
 ### Human-to-agent attribution
 
@@ -319,23 +336,27 @@ it.
 
 ## Open points
 
-Decisions still to take:
+Settled decisions captured above:
 
-- **Admissions: automatic, or held for a person.** Removals should always apply at once.
-  Admissions could wait for a named keeper's approval, which turns the roster authority above
-  into a proposal.
+- **Azure compute targets:** Customer's own **AKS StatefulSet** (`hydrate.py --target kubernetes`,
+  preferred) or a **dedicated Azure Linux VM with an encrypted Managed Disk** (`examples/azure-vm/`,
+  alternative). ACA is excluded for `ncli` due to `UID 0`, revision overlap, and NFS locking.
+- **Two-mode room admission:** Automatic Entra group sync by default with Entra-signed `npub`
+  binding receipts, plus opt-in **Sealed** rooms requiring a human room owner's approval before
+  wrapping room keys. Removals always run immediately.
+- **First Marketplace plan:** Publish the **no-publisher-access** plan first (v1 pull reconciler
+  bought through Azure Marketplace / MACC billing without giving AWOW ARM access).
+
+Still to decide or witness on a real deployment:
+
 - **Where the directory is read.** Specified here: by the control plane, by consent. A stricter
   variant gives the data plane's identity the read in its own tenant, so the control plane holds
   the mapping and never the membership.
-- **The first Marketplace plan's access settings**, since they cannot be changed afterwards.
-
-Still to be witnessed on a real deployment:
-
-- **The reconciler's reach to the relay's admin CLI.** ncli's admin CLI runs in the relay's
-  container, and opening a console there from outside is an ARM action. v1 therefore puts the
-  reconciler in the relay's own replica, sharing its volume. That the CLI works from there is
-  untested.
+- **The reconciler's reach to the relay's admin CLI.** On AKS, the reconciler runs as a sidecar
+  in the `StatefulSet` pod sharing the `ncli` volume; on the dedicated Azure VM, it runs beside
+  `ncli` in Docker Compose. That `ncli`'s admin CLI operates cleanly from a sibling container on
+  the same volume still needs a live witness.
 - **Which open invite codes a departed key minted.** Whether `ncli relay invites list` names the
   minter decides whether step 3 of offboarding can be exact.
-- **The gateway on Azure Files**, and everything else the starter lists as
-  [not yet witnessed](../examples/azure-aca/README.md#not-yet-witnessed).
+- **Live Azure deployment smoke test** for [`examples/azure-vm/`](../examples/azure-vm/README.md)
+  (and AKS Workload Identity + Key Vault CSI wiring).

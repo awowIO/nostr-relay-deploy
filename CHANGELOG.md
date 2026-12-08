@@ -3,9 +3,12 @@
 ## Unreleased
 
 - `docs/managed-azure-byoc.md` specifies the managed and Azure BYOC tiers: the trust boundary
-  between a control plane and a relay in the customer's subscription, the pull-based reconciler
-  and the Marketplace Managed Application. `examples/azure-aca/` is a Bicep starter for that data
-  plane on Azure Container Apps, compiled and not yet deployed.
+  between a control plane and a relay in the customer's subscription (AKS StatefulSet preferred,
+  reusing `--target kubernetes`, or a dedicated Azure Linux VM with an encrypted Managed Disk),
+  two-mode room admission (automatic Entra sync by default, optional human-owner approval for
+  sealed rooms), the pull-based reconciler (v1) and the no-publisher-access Marketplace Managed
+  Application (v2). `examples/azure-vm/` is a Bicep starter for the dedicated Azure VM path,
+  compiled and not yet deployed.
 - The gateway answers only the origins it serves: a `Host` naming any other is 421 before any
   route runs, and each request's Origin check, RFC 9728 metadata, bearer audience, sign-in and
   session belong to its own origin. `LEGACY_PUBLIC_ORIGINS` keeps an old host answering while
