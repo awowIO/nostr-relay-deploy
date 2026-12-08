@@ -384,7 +384,7 @@ button.chip:hover { background: var(--hover); color: var(--ink); }
 [data-family=cli] { --fam: var(--muted); }
 [data-family=web] { --fam: var(--violet-ink); }
 
-/* ── How it works, Self-hosting, About: reading pages on the same paper ────────────────
+/* ── How it works, Self-hosting, Managed, About: reading pages on the same paper ───────
    A heading in the left column and its reading in the right, both fractions of the full
    width; hairlines between parts, an ink rule where a page's first part starts; Munari's
    numbered circles for steps and parts; commands on stone between hairlines. */
@@ -393,14 +393,29 @@ button.chip:hover { background: var(--hover); color: var(--ink); }
 .doc-page h4 { font: 550 14px/1.35 var(--sans); }
 .doc-page :is(.band-text, .step-text p, .parts p, .target p, .hub-card p) { color: var(--ink-2); font-size: 14.5px; line-height: 1.62; }
 .doc-page .doc-head.sub { padding-top: clamp(48px, 6vw, 96px); border-top: 1px solid var(--ink); }
-.band, .step { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); align-items: start; gap: 22px clamp(28px, 5vw, 96px); padding-block: clamp(32px, 4vw, 60px); border-top: 1px solid var(--rule-strong); }
-.doc-head + :is(.band, .step) { border-top-color: var(--ink); }
+/* One measure down a reading page: its head, its index and every part set the heading in five
+   twelfths and the reading in seven, so each right-hand column starts and ends on one line. */
+.doc-page .doc-head, .toc, .band, .step { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: clamp(28px, 5vw, 96px); }
+.doc-page .doc-head h2 { text-wrap: balance; }
+.band, .step { align-items: start; row-gap: 22px; padding-block: clamp(32px, 4vw, 60px); border-top: 1px solid var(--rule-strong); scroll-margin-top: calc(var(--top-h) + 12px); }
+.doc-head + :is(.toc, .band, .step) { border-top-color: var(--ink); }
+/* On this page: every part of the page in its order, a step under its number and any other
+   part under an open socket. */
+.toc { align-items: baseline; row-gap: 10px; padding-block: 16px clamp(20px, 2.5vw, 32px); border-top: 1px solid var(--rule-strong); }
+.toc ol { columns: 2; column-gap: clamp(20px, 3vw, 44px); margin: 0; padding: 0; list-style: none; }
+.toc li { break-inside: avoid; border-bottom: 1px solid var(--rule); }
+.toc a { display: grid; grid-template-columns: 26px minmax(0, 1fr); align-items: baseline; padding: 7px 0; color: var(--ink-2); text-decoration: none; font-size: 13.5px; line-height: 1.45; }
+.toc a:hover { color: var(--vermilion-ink); }
+.toc-n { color: var(--quiet); font: 500 10.5px/1.4 var(--mono); }
+.toc-n:empty { align-self: center; inline-size: 7px; block-size: 7px; border: 1px solid var(--pin); border-radius: 50%; }
+.toc a:hover .toc-n:empty { border-color: var(--ink); background: var(--vermilion); }
 .band-body { display: grid; gap: 16px; min-width: 0; }
 .band > .figure, .band > .band-foot { grid-column: 1 / -1; }
 .band-links { display: flex; flex-wrap: wrap; gap: 4px 24px; }
 .band-links .see { margin-top: 0; }
 .step-text { display: grid; align-content: start; gap: 12px; min-width: 0; }
 .step-text .see { justify-self: start; margin-top: 6px; }
+.band-body > .see { justify-self: start; }
 .step-num { display: inline-grid; place-items: center; justify-self: start; width: 28px; height: 28px; border: 1px solid var(--ink); border-radius: 50%; color: var(--ink); font: 500 10.5px/1 var(--mono); letter-spacing: 0; }
 .figure { display: grid; align-content: start; gap: 14px; min-width: 0; margin: 0; }
 .fineprint { color: var(--muted); font-size: 12.5px; line-height: 1.55; }
@@ -476,14 +491,25 @@ button.chip:hover { background: var(--hover); color: var(--ink); }
 /* The comparison: open cards, each under an ink rule; this project's under vermilion. */
 .targets { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 30px clamp(20px, 3vw, 44px); }
 .targets.two { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
+.targets.abreast { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
 .target { display: grid; align-content: start; gap: 8px; min-width: 0; padding-top: 14px; border-top: 1px solid var(--ink); }
 .target.ours { border-top: 2px solid var(--vermilion); }
-.target h4 { font: 400 22px/1.2 var(--serif); letter-spacing: -.02em; }
+.target h4, .hub-card h4 { font: 400 22px/1.2 var(--serif); letter-spacing: -.02em; }
 .target .flag { padding-top: 10px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 13px; }
 .tools { display: grid; grid-template-columns: max-content minmax(0, 1fr); margin: 0; padding: 0; list-style: none; }
 .tools li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; gap: 20px; padding: 8px 0; border-top: 1px solid var(--rule); }
 .tools code { padding: 0; background: transparent; color: var(--ink); font-size: 12.5px; }
 .tools span { color: var(--ink-2); font-size: 13.5px; }
+/* What Nostr gives and what Crosswire adds, part by part: a ledger under an ink rule. On a
+   narrow sheet each part stacks, and each cell says which column it came from. */
+.split { border-top: 1px solid var(--ink); table-layout: fixed; }
+.split th, .split td { padding: 12px clamp(14px, 2vw, 32px) 14px 0; }
+.split thead th { inline-size: 41%; color: var(--muted); }
+.split thead th:first-child { inline-size: 18%; }
+.split tbody th { color: var(--ink); }
+.split td { color: var(--ink-2); font-size: 13.5px; line-height: 1.55; }
+.split td + td { color: var(--ink); }
+.split tbody tr:hover { background: transparent; }
 /* Where each thing lives: three zones, the wire between them on stone. */
 .zones { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1fr); border-top: 1px solid var(--ink); border-bottom: 1px solid var(--rule-strong); }
 .zone { display: grid; align-content: start; gap: 8px; min-width: 0; padding: 22px clamp(16px, 2vw, 32px) 26px; }
@@ -860,8 +886,10 @@ button.chip:hover { background: var(--hover); color: var(--ink); }
 #switchboard .bfly:hover:not(.flying) .wings { animation: sb-flap .2s ease-in-out 2 alternate; }
 @keyframes sb-flap { to { transform: scaleX(.18); } }
 
-/* Six tabs, the brand and the account controls share one row only on a wide sheet. */
-@media (width <= 1100px) {
+/* Seven tabs, the brand and the account controls share one row only on a wide sheet: measured
+   in Chrome with a signed-in account of thirty characters beside them, the row holds all three
+   uncut from 1161px, so below 1180px the tabs take a row of their own. */
+@media (width <= 1180px) {
   :root { --top-h: 89px; }
   .top { height: auto; min-height: 60px; flex-wrap: wrap; gap: 0 10px; }
   .brand { height: 52px; }
@@ -869,7 +897,7 @@ button.chip:hover { background: var(--hover); color: var(--ink); }
   .tabs { order: 1; flex: 1 0 100%; height: 36px; }
 }
 @media (width <= 960px) {
-  .band, .step { grid-template-columns: minmax(0, 1fr); }
+  .doc-page .doc-head, .toc, .band, .step { grid-template-columns: minmax(0, 1fr); }
 }
 @media (width <= 760px) {
   .doc-head, #admission, .ws-drawer-grid, .viewer-signin, .grid, .zones, .hubs { grid-template-columns: minmax(0, 1fr); }
@@ -884,6 +912,13 @@ button.chip:hover { background: var(--hover); color: var(--ink); }
   .post-head time { margin-left: 0; }
 }
 @media (width <= 620px) {
+  .toc ol { columns: 1; }
+  .split, .split tbody, .split tr, .split tbody th, .split td { display: block; inline-size: auto; }
+  .split thead { display: none; }
+  .split tr { padding-block: 12px 14px; border-bottom: 1px solid var(--rule); }
+  .split tbody th, .split td { padding: 0; border: 0; }
+  .split td { margin-top: 8px; }
+  .split td::before { content: attr(data-label); display: block; color: var(--quiet); font: 500 10.5px/1.6 var(--mono); letter-spacing: .11em; text-transform: uppercase; }
   .pipeline, .rosters, .tools, .tools li { grid-template-columns: minmax(0, 1fr); }
   .pipeline .hop, .rosters .hop { justify-self: center; transform: rotate(90deg); }
   .tools li { gap: 2px; }

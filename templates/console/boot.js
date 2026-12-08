@@ -11,12 +11,12 @@ for (const el of document.querySelectorAll('[data-relay-host]')) el.textContent 
 for (const el of document.querySelectorAll('[data-relay-url]')) el.textContent = RELAY_URL;
 for (const el of document.querySelectorAll('[data-relay-join]')) el.textContent = location.origin + '/join/';
 // The tabs, each a page of its own.
-var PAGES = ['switchboard', 'relay', 'viewer', 'docs', 'architecture', 'about'];
+var PAGES = ['switchboard', 'relay', 'viewer', 'docs', 'architecture', 'managed', 'about'];
 // The paths nginx serves the page at besides the root, and the tab each opens: /join and
-// /join/, where invite links point, the relay's; /docs and /about their own.
-var PATH_TABS = { join: 'relay', docs: 'docs', about: 'about' };
+// /join/, where invite links point, the relay's; /docs, /managed and /about their own.
+var PATH_TABS = { join: 'relay', docs: 'docs', managed: 'managed', about: 'about' };
 function pathTab() {
-  const named = /^\/(join|docs|about)\/?$/.exec(location.pathname);
+  const named = /^\/(join|docs|managed|about)\/?$/.exec(location.pathname);
   return named ? PATH_TABS[named[1]] : null;
 }
 // The tab an address that names none opens: hydrate.py writes [console] landing into the
@@ -49,6 +49,19 @@ document.addEventListener('click', function (ev) {
   ev.preventDefault();
   if (location.hash !== '#switchboard') history.pushState(null, '', '#switchboard');
   route('switchboard', { scenario: link.dataset.scenario, jump: link.dataset.jump });
+});
+// A link that names a part of a reading page (data-jump, that part's id) opens the page its
+// href names, then scrolls to the part by hand: the address names tabs, not places on a tab.
+document.addEventListener('click', function (ev) {
+  const link = ev.target.closest('a[data-jump]:not([href="#switchboard"])');
+  if (!link) return;
+  ev.preventDefault();
+  if (location.hash !== link.hash) history.pushState(null, '', link.hash);
+  route(link.hash.slice(1));
+  const part = $(link.dataset.jump);
+  part.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+  if (!part.hasAttribute('tabindex')) part.setAttribute('tabindex', '-1');
+  part.focus({ preventScroll: true });
 });
 window.addEventListener('hashchange', () => {
   const link = takeInviteLink();

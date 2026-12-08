@@ -12,8 +12,8 @@
 #
 # With `kubernetes.web_console = true`, `/` splits: a WebSocket upgrade, and any Accept
 # that names application/nostr+json, reach the relay; a browser at the root, the join paths
-# (where nostr-mailbox's invite links point, …/join/#nm1_…) or the docs and about paths
-# reaches the console (console.yaml), which reads the token from the fragment in the
+# (where nostr-mailbox's invite links point, …/join/#nm1_…) or the docs, managed and about
+# paths reaches the console (console.yaml), which reads the token from the fragment in the
 # browser. The two `/` rules exclude each other, so their equal priority never decides
 # between them.
 #

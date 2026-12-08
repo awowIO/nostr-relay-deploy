@@ -698,8 +698,8 @@ def console_policy(parts: dict[str, str], console: dict[str, Any]) -> str:
 # `GET`/`HEAD /` on the IngressRoute. With the relay alone behind it, one route: ncli tells a
 # WebSocket, a NIP-11 client and a browser apart. With the Web Console beside it, two: a
 # WebSocket upgrade and any Accept naming NIP-11's type (ncli answers a list of types 400)
-# reach the relay; a browser at `/` or a join path reaches the console. The two rules exclude
-# each other.
+# reach the relay; a browser at `/`, a join path or one of the console's own pages (/docs,
+# /managed, /about) reaches the console. The two rules exclude each other.
 _UPGRADE = "HeaderRegexp(`Upgrade`, `(?i)^websocket$`)"
 _NIP11 = "HeaderRegexp(`Accept`, `(?i)application/nostr\\+json`)"
 _ROOT_ROUTE = """\
@@ -712,7 +712,7 @@ _ROOT_ROUTES_WITH_CONSOLE = f"""\
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{relay}}, port: 5500 }}}}]
-- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && ((Path(`/`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}) || Path(`/join`) || Path(`/join/`) || Path(`/docs`) || Path(`/docs/`) || Path(`/about`) || Path(`/about/`))'
+- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && ((Path(`/`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}) || Path(`/join`) || Path(`/join/`) || Path(`/docs`) || Path(`/docs/`) || Path(`/managed`) || Path(`/managed/`) || Path(`/about`) || Path(`/about/`))'
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{console}}, port: {{port}} }}}}]"""
