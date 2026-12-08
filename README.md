@@ -59,6 +59,31 @@ relay from the visitor's browser and keeps every key in the tab.
 others, the page's Content-Security-Policy admits. The page's own script and style are
 admitted by SHA-256, which `hydrate.py` computes when it assembles `templates/console/`.
 
+## A relay under a path
+
+By default the relay owns its host's root. Set `relay_path = "/wire"` to run it under that
+path of a host it shares, such as `app.example.com/wire`. Clients then sign
+`wss://app.example.com/wire` in NIP-42, and both edges route only requests below the path.
+ncli answers at its own root paths only, so the edges take the path off first: `/wire`
+reaches it as `/`, `/wire/upload` as `/upload` and `/wire/<sha256>` as `/<sha256>`. At
+`/wire` itself only a WebSocket upgrade and a NIP-11 request reach the relay, never a
+browser's page load. The rest of the host, `/` included, belongs to whatever else routes it.
+
+Under a path, `relay.yaml` turns ncli's own page off (`homepage: false`) and sets
+`blossom.publicURL` to `https://<relay_host><relay_path>`, so an upload's descriptor names
+the blob's public address with the path. Without one, `publicURL` stays `""` and ncli
+derives it from the relay's host.
+
+With `web_console = true` and a path, the console is the hosted page: the signed-in
+workspace, without the Relay tab's key and invite forms or the Org viewer. No secret key or
+room key is typed into, read from or kept in the browser on that origin. The page asks its
+origin for a principal at `[console] principal_url`, a path on the same origin such as
+`/api/v1/principal`, and its Content-Security-Policy lets it connect to that origin only.
+
+Blob downloads are members-only, but ncli marks them `public, max-age=31536000,
+immutable`, which lets a shared cache keep one. Both edges replace that header with
+`Cache-Control: private, no-store` on every blob response, with or without a path.
+
 ## A public relay beside a private one
 
 Keep fleet traffic on an internal relay reachable only through the private network. Run a

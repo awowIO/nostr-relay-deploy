@@ -1,11 +1,25 @@
 """What the gateway keeps: one SQLite database in WAL mode, secrets sealed with AES-256-GCM.
 
-Tables: `users` (one per OpenID subject, with the relay key it was given), `rooms` (the
+Tables: `users` (one per account, with the relay key it was given), `rooms` (the
 NIP-29 rooms a user keeps, with their keyrings and, for a room the user joined, the room's own
 declaration and the role its invite gave), `invites` (each CLI invite the console minted: when,
 for the daily quota, the role and history it gives, the one email address it is for when the
 keeper named one, and when it was redeemed here or cancelled; its id is the digest the keeper's
-ring files it under, never the token), and `oauth_states` (one browser sign-in in flight).
+ring files it under, never the token), `oauth_states` (one browser sign-in in flight) and
+`oidc_links` (which provider subject reaches which account made by a Console principal).
+
+Accounts are keyed on the Console's `account_id` (gateway/principal.py). A row's `sub` is the
+subject it was created under and never changes, because every sealed value, its home, its lock
+and its rooms name it: an account a provider sign-in made keeps its provider `sub`, and one a
+principal made is `console:<account_id>`. `users.account_id` (unique, NULL until a principal names
+the account) is how a principal finds either. The first principal for an account_id that no row
+holds takes over the one row a provider sign-in made with the same admitted address, if there is
+exactly one (its keys, rooms and bearers carry on); none makes a new account; more than one is
+refused until an operator links one (`python -m gateway.migrate link-account`). A provider bearer
+reaches the row its `sub` names, or the principal-made account its (issuer, subject) is linked to in
+`oidc_links`. A link is made once, 1:1 per issuer, the first time a bearer whose verified, admitted
+address is a principal-made account's recorded one arrives (the same address check a bearer must
+pass anyway); it is never moved.
 
 A room is one account's membership of one NIP-29 group: unique per (owner_sub, slug) and per
 (owner_sub, group_id). Two accounts of one gateway may both hold a group, the keeper that made
@@ -77,6 +91,7 @@ ROOMS_COPIED = ("id", "owner_sub", "slug", "group_id", "encrypted_keyring", "cre
 # kept, when every console invite gave read-write and all history); `target_email`, the one
 # address that may redeem it here; `redeemed_at` and `cancelled_at`, epoch seconds.
 ADDED_COLUMNS = {
+    "users": {"account_id": "TEXT"},
     "rooms": {"role": "TEXT CHECK (role IS NULL OR role IN ('read-write', 'read-only', 'write-only'))"},
     "invites": {"role": "TEXT CHECK (role IS NULL OR role IN ('read-write', 'read-only', 'write-only'))",
                 "history": "TEXT CHECK (history IS NULL OR history IN ('all', 'from-now'))",
@@ -95,7 +110,16 @@ CREATE TABLE IF NOT EXISTS users (
     encrypted_campaign_key BLOB NOT NULL,
     joined_relay_at        INTEGER,
     created_at             INTEGER NOT NULL,
-    last_login_at          INTEGER NOT NULL
+    last_login_at          INTEGER NOT NULL,
+    account_id             TEXT
+);
+CREATE TABLE IF NOT EXISTS oidc_links (
+    issuer    TEXT NOT NULL,
+    subject   TEXT NOT NULL,
+    sub       TEXT NOT NULL REFERENCES users(sub),
+    linked_at INTEGER NOT NULL,
+    PRIMARY KEY (issuer, subject),
+    UNIQUE (issuer, sub)
 );
 CREATE TABLE IF NOT EXISTS rooms (
 {ROOMS_COLUMNS}
@@ -205,6 +229,8 @@ class User:
     # A private gateway's revocation cutoff (epoch seconds): a bearer issued before it is
     # refused. 0 for an account whose admission never changed since it was first granted.
     admission_cutoff: float = 0.0
+    # The Console account this row is (gateway/principal.py), once a principal has named it.
+    account_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +285,8 @@ class Store:
             conn.executescript(SCHEMA)
             self._migrate_rooms(conn)
             self._add_columns(conn)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_by_account ON users (account_id) "
+                         "WHERE account_id IS NOT NULL")
         finally:
             conn.close()
 
@@ -324,7 +352,7 @@ class Store:
         keys = tuple(row.keys())
         return User(sub=row["sub"], email=row["email"], name=row["name"], pubkey=row["pubkey"],
                     joined_relay_at=row["joined_relay_at"], created_at=row["created_at"],
-                    last_login_at=row["last_login_at"],
+                    last_login_at=row["last_login_at"], account_id=row["account_id"],
                     admission_revision=row["revision"] if "revision" in keys else None,
                     admission_cutoff=float(row["valid_after"]) if "valid_after" in keys else 0.0)
 
@@ -440,6 +468,114 @@ class Store:
     def end_session(self, sub: str, session_id: str) -> None:
         with self._db(write=True) as db:
             db.execute("DELETE FROM private_sessions WHERE sub = ? AND id = ?", (sub, session_id))
+
+    # ---------------------------------------------------------------- accounts and their subjects
+    def account_sub(self, account_id: str) -> str | None:
+        """The row that is the Console account `account_id`, if one is."""
+        with self._db() as db:
+            row = db.execute("SELECT sub FROM users WHERE account_id = ?", (account_id,)).fetchone()
+            return None if row is None else row["sub"]
+
+    def principal_sub(self, account_id: str, address: str, *, made_prefix: str) -> str | None:
+        """The row a principal for `account_id` acts as: the one that holds `account_id`; else the
+        one row a provider sign-in made (its `sub` does not start with `made_prefix`) whose recorded
+        email is `address`, which then takes `account_id`; else None, and the caller makes the
+        account. Two or more such rows are 409 `account_ambiguous`: which of them is this person's
+        is an operator's decision (`python -m gateway.migrate link-account`)."""
+        prefix = made_prefix
+        with self._db(write=True) as db:
+            row = db.execute("SELECT sub FROM users WHERE account_id = ?", (account_id,)).fetchone()
+            if row is not None:
+                return row["sub"]
+            rows = db.execute("SELECT sub FROM users WHERE account_id IS NULL AND lower(email) = ? "
+                              "AND substr(sub, 1, ?) != ? ORDER BY created_at", (address, len(prefix), prefix)).fetchall()
+            if len(rows) > 1:
+                raise ApiError("account_ambiguous", f"{len(rows)} accounts here were made with this address before the "
+                               "Console signed people in; an operator links the right one to this Console account "
+                               "(python -m gateway.migrate link-account).", status=409)
+            if rows:
+                db.execute("UPDATE users SET account_id = ? WHERE sub = ? AND account_id IS NULL",
+                           (account_id, rows[0]["sub"]))
+                return rows[0]["sub"]
+            return None
+
+    def claim_account(self, sub: str, account_id: str) -> None:
+        """Record that the row `sub` (just made for a principal) is the Console account `account_id`."""
+        with self._db(write=True) as db:
+            held = db.execute("SELECT account_id FROM users WHERE sub = ?", (sub,)).fetchone()
+            if held is None:
+                raise KeyError(f"no user {sub!r}")
+            if held["account_id"] not in (None, account_id):
+                raise RuntimeError(f"the account row {sub!r} is already Console account {held['account_id']!r}")
+            db.execute("UPDATE users SET account_id = ? WHERE sub = ?", (account_id, sub))
+
+    def link_account(self, sub: str, account_id: str) -> None:
+        """An operator's link (gateway.migrate): the row `sub` is the Console account `account_id`.
+        Refused when another row already is, or `sub` is already another account."""
+        with self._db(write=True) as db:
+            held = db.execute("SELECT account_id FROM users WHERE sub = ?", (sub,)).fetchone()
+            if held is None:
+                raise KeyError(f"no account row {sub!r}")
+            other = db.execute("SELECT sub FROM users WHERE account_id = ? AND sub != ?", (account_id, sub)).fetchone()
+            if other is not None:
+                raise ValueError(f"Console account {account_id!r} is already the row {other['sub']!r}")
+            if held["account_id"] not in (None, account_id):
+                raise ValueError(f"the row {sub!r} is already Console account {held['account_id']!r}")
+            db.execute("UPDATE users SET account_id = ? WHERE sub = ?", (account_id, sub))
+
+    def bearer_sub(self, issuer: str, subject: str, address: str | None, *, now: float, made_prefix: str) -> str | None:
+        """The row a provider bearer for (`issuer`, `subject`) acts as: the account it is linked to;
+        else the row its own `sub` names; else, when `address` (its verified, admitted email) is the
+        recorded email of exactly one principal-made account (sub starting `made_prefix`) that no
+        subject of this issuer reaches yet, that account, linked now; else None. A subject of the
+        form `made_prefix…` names nothing: the provider cannot speak for a Console account."""
+        if subject.startswith(made_prefix):
+            return None
+        with self._db(write=True) as db:
+            row = db.execute("SELECT sub FROM oidc_links WHERE issuer = ? AND subject = ?", (issuer, subject)).fetchone()
+            if row is not None:
+                return row["sub"]
+            if db.execute("SELECT 1 FROM users WHERE sub = ?", (subject,)).fetchone() is not None:
+                return subject
+            if address is None:
+                return None
+            rows = db.execute(
+                "SELECT u.sub FROM users u WHERE substr(u.sub, 1, ?) = ? AND u.account_id IS NOT NULL "
+                "AND lower(u.email) = ? AND NOT EXISTS (SELECT 1 FROM oidc_links l WHERE l.issuer = ? AND l.sub = u.sub)",
+                (len(made_prefix), made_prefix, address, issuer)).fetchall()
+            if len(rows) != 1:
+                return None
+            db.execute("INSERT INTO oidc_links (issuer, subject, sub, linked_at) VALUES (?, ?, ?, ?)",
+                       (issuer, subject, rows[0]["sub"], int(now)))
+            return rows[0]["sub"]
+
+    def admit_principal(self, sub: str, address: str, revision: str, *, fresh: bool, now: float) -> str:
+        """A principal for the account `sub` vouched for `address`, which the allowlists admit. The
+        same active admission at the same address changes nothing. Anything else records a new one,
+        active at once (a principal is its own sign-in), with the account's revocation cutoff at
+        `now`, so a provider bearer issued before the address changed is refused, unless the account
+        was `fresh`ly made for this principal and held no admission before. Browser sessions of the
+        account (cookie sign-ins at a legacy origin) end with a change. Its revision."""
+        with self._db(write=True) as db:
+            row = db.execute("SELECT * FROM private_admissions WHERE sub = ?", (sub,)).fetchone()
+            if row is not None and row["active"] and row["address"] == address:
+                db.execute("UPDATE users SET email = ? WHERE sub = ? AND (email IS NULL OR lower(email) != ?)",
+                           (address, sub, address))
+                return row["revision"]
+            db.execute("DELETE FROM private_sessions WHERE sub = ?", (sub,))
+            db.execute("UPDATE users SET email = ? WHERE sub = ?", (address, sub))
+            db.execute("INSERT OR REPLACE INTO private_admissions "
+                       "(sub, address, revision, changed_at, valid_after, active) VALUES (?, ?, ?, ?, ?, 1)",
+                       (sub, address, revision, now, 0 if fresh and row is None else now))
+            return revision
+
+    def account_rows(self) -> list[sqlite3.Row]:
+        """Every account row's subject, recorded email, Console account and links: the operator's view."""
+        with self._db() as db:
+            return db.execute(
+                "SELECT u.sub, u.email, u.account_id, u.created_at, group_concat(l.issuer || ' ' || l.subject, '; ') "
+                "AS links FROM users u LEFT JOIN oidc_links l ON l.sub = u.sub GROUP BY u.sub ORDER BY u.created_at"
+            ).fetchall()
 
     # ---------------------------------------------------------------- rooms
     @staticmethod

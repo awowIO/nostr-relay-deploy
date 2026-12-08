@@ -454,7 +454,8 @@ var ORG = (function () {
     var local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
     if (url.protocol !== 'wss:' && !(url.protocol === 'ws:' && local)) throw fail('Use wss:// for a relay. ws:// works only for localhost or 127.0.0.1.');
     if (url.username || url.password || url.search || url.hash) throw fail('The relay address cannot carry a user name, a query or a fragment.');
-    return url.protocol + '//' + url.host + (url.pathname === '/' ? '' : url.pathname);
+    // The relay's canonical URL (core.js canonicalRelay): the one a NIP-42 proof names, with no trailing slash.
+    return url.protocol + '//' + url.host + (url.pathname === '/' ? '' : url.pathname.replace(/\/$/, ''));
   }
   function pad2(n) { return String(n).padStart(2, '0'); }
   function localStamp(ts) {

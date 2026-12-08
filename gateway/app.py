@@ -43,7 +43,14 @@
 Every request but GET /healthz names one origin the gateway serves in its Host (PUBLIC_ORIGIN,
 or one of LEGACY_PUBLIC_ORIGINS while clients move off it), or it is answered 421 before any route
 runs; behind a tenant edge, it also carries that edge's attestation (gateway/perimeter.py). The
-request then acts for that origin alone, its own origin below.
+request then acts for that origin alone, its own origin below. On PUBLIC_ORIGIN with PUBLIC_PATH
+(e.g. /wire on a company origin whose root is the Console's), every route above is under that path,
+the RFC 9728 metadata is at /.well-known/oauth-protected-resource<PUBLIC_PATH>/mcp, and anything
+else is 404; there the /auth routes and cookies do not exist, and a browser's credential is the
+Console's principal, a bearer on /api (gateway/principal.py). Its account is keyed on the principal's
+`account_id`: the first one takes over the one account a provider sign-in made with its address,
+or makes one (store.Store.principal_sub). A provider bearer reaches the account its `sub` made, or
+the principal-made account it is linked to (store.Store.bearer_sub).
 
 The browser routes are same-origin with the console; a POST must carry an Origin equal to
 its own origin, or no Origin and `X-Crosswire-Requested-With` (which no other site can send
@@ -140,7 +147,8 @@ from .oidc import (
     pkce_pair,
     same_text,
 )
-from .perimeter import Perimeter
+from .perimeter import Perimeter, ServedOrigin
+from .principal import ACCOUNT_PREFIX, Principal, PrincipalRefused
 from .provisioning import Provisioner, not_a_member, npub, refused_membership
 from .room_watch import RoomWatch
 from .store import QuotaExceeded, Room, Sealer, Store, User
@@ -195,7 +203,13 @@ INVITE_FIELDS = frozenset({"room", "role", "history", "target_email"})
 ROLE_FIELDS = frozenset({"pubkey", "role", "history"})
 
 
-def _cors_route(path: str) -> bool:
+def _cors_route(path: str, bases: tuple[str, ...] = ()) -> bool:
+    """Whether `path` is one of the routes a remote MCP client reads, under any served base path
+    (the request's own path, before the perimeter takes its base off)."""
+    for base in bases:
+        if path.startswith(base + "/"):
+            path = path[len(base):]
+            break
     return path in ("/mcp", "/openapi.json") or path.startswith(("/tools/", "/.well-known/"))
 
 
@@ -480,14 +494,14 @@ class _Headers:
     CORS on the routes a remote MCP client reads. A plain ASGI middleware: an event stream's
     sends reach the server as they are, so a blocked one is seen as blocked (`_EventStream`)."""
 
-    def __init__(self, app):
-        self.app = app
+    def __init__(self, app, *, bases: tuple[str, ...] = ()):
+        self.app, self.bases = app, bases
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        cors = _cors_route(scope["path"])
+        cors = _cors_route(scope["path"], self.bases)
 
         async def stamped(message):
             if message["type"] == "http.response.start":
@@ -595,7 +609,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Outermost last: _Headers stamps the perimeter's own refusals (421, 403) too.
     app.add_middleware(Perimeter, origins=settings.served_origins, policy=settings.ingress,
                        leeway=CLOCK_LEEWAY_S)
-    app.add_middleware(_Headers)
+    app.add_middleware(_Headers, bases=tuple(o.path for o in settings.served_origins if o.path))
 
     @app.exception_handler(ApiError)
     async def refused(request: Request, exc: ApiError):
@@ -644,6 +658,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """The served origin this request's Host names (gateway/perimeter.py set it)."""
         return request.state.origin
 
+    def base(request: Request) -> str:
+        """Where this gateway's routes are on the request's origin: the origin, or the origin and
+        its base path (PUBLIC_PATH) on PUBLIC_ORIGIN."""
+        return request.state.base
+
+    def served(request: Request) -> ServedOrigin:
+        return request.state.served
+
+    def embedded(request: Request) -> bool:
+        """The request is on the origin whose root is the Console's (it has a base path): its
+        browser signs in with the Console's principal, and the gateway sets no cookie there."""
+        return bool(served(request).path)
+
+    def cookie_routes_only(request: Request) -> None:
+        if embedded(request):
+            raise ApiError("not_found", f"Sign-in on {here(request)} is the Console's: the gateway takes its "
+                           "principal there and runs no sign-in of its own.", status=404)
+
     def same_site(request: Request) -> None:
         """The request comes from a page of its own origin: a page of another of this gateway's
         origins is another site too."""
@@ -679,11 +711,92 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return False
         return True
 
+    def principal_of(request: Request) -> Principal | None:
+        """The request's Console principal (gateway/principal.py), or None when it sends none. One
+        that does not hold for this origin's base is 401 `principal_invalid`: the page asks the
+        Console for a new one."""
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return None
+        try:
+            return settings.principal.verify(token.strip(), audience=base(request), leeway=CLOCK_LEEWAY_S,
+                                             container_id=settings.ingress.container_id if settings.ingress else None)
+        except PrincipalRefused as exc:
+            log.info("%s %s: %s", request.method, request.url.path, exc)
+            raise ApiError("principal_invalid", f"{exc}. Ask the Console for a new principal.", status=401) from exc
+
+    def principal_user(request: Request) -> User | None:
+        """The account the request's principal is, while it holds: verified, its address still
+        admitted, and the account's admission active at that address. Read-only; None otherwise.
+        Blocking: SQLite."""
+        try:
+            principal = principal_of(request)
+        except ApiError:
+            return None
+        if principal is None:
+            return None
+        sub = store.account_sub(principal.account_id)
+        user = None if sub is None else store.private_user(sub)
+        if user is None:
+            return None
+        try:
+            address = admission.admit(principal.email, verified=principal.email_verified)
+        except NotAdmitted:
+            return None
+        return user if admission.same_address(address, user.email) else None
+
+    def principal_enter(request: Request) -> User:
+        """The account the request's principal is, made or brought up to date: the first principal
+        for a Console account takes over the one account a provider sign-in made with its address,
+        or makes a new one (`console:<account_id>`), and every principal records the address it
+        vouches for as the account's admission. An address the allowlists refuse withdraws the
+        account's admission, as a refused sign-in does. Blocking: SQLite and the relay."""
+        principal = principal_of(request)
+        if principal is None:
+            raise ApiError("signed_out", f"Send the Console's principal for {base(request)} as a bearer.", status=401)
+        now = time.time()
+        try:
+            address = admission.admit(principal.email, verified=principal.email_verified)
+        except NotAdmitted:
+            known = store.account_sub(principal.account_id)
+            if known is not None:
+                store.begin_admission(known, None, secrets.token_urlsafe(16), now, now, settings.oauth_state_ttl_s)
+            log.info("principal of Console account %s refused by the allowlists", principal.account_id)
+            raise
+        sub = store.principal_sub(principal.account_id, address, made_prefix=ACCOUNT_PREFIX)
+        fresh = sub is None
+        if fresh:
+            sub = principal.sub
+
+        def holds() -> None:
+            if principal.expires_at + CLOCK_LEEWAY_S <= time.time():
+                raise ApiError("signed_out", "The Console principal expired while it waited its turn.", status=401)
+
+        known = store.user(sub)
+        if known is None or known.joined_relay_at is None:
+            provisioner.ensure_user_provisioned(sub, address, principal.name, record_login=False, authorize=holds)
+            if fresh:
+                store.claim_account(sub, principal.account_id)
+            log.info("Console account %s %s", principal.account_id,
+                     "made its account" if fresh else "finished the account it took over")
+        elif not fresh and known.account_id is None:
+            raise RuntimeError(f"the account {subject(sub)} was found for a principal but names no Console account")
+        store.admit_principal(sub, address, secrets.token_urlsafe(16), fresh=fresh and known is None, now=now)
+        if principal.name and (known is None or known.name != principal.name):
+            store.touch_login(sub, None, principal.name, now)
+        user = store.private_user(sub)
+        if user is None:
+            raise ApiError("signed_out", "This account is not admitted. Sign in to the Console again.", status=401)
+        return user
+
     def session_user(request: Request) -> User | None:
         """The account the request's browser session names, while that session holds (on a
         private gateway: its server-side session and its admission) at the origin it was issued
         for. A session from before sessions named their origin was issued at PUBLIC_ORIGIN, the
-        one origin there was. Blocking: SQLite."""
+        one origin there was. On the Console's origin the session is the request's principal
+        (`principal_user`). Blocking: SQLite."""
+        if embedded(request):
+            return principal_user(request)
         session = codec.decode(request.cookies.get(session_cookie), now=time.time())
         if session is None or not isinstance(session.get("sub"), str):
             return None
@@ -718,6 +831,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def member(request: Request) -> User:
         same_site(request)
+        if embedded(request):
+            return await blocking(principal_enter, request)
         user = await signed_in(request)
         if user is None:
             raise ApiError("signed_out", "Sign in first.", status=401, login_url="/auth/login")
@@ -739,7 +854,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def check_bearer_access(request: Request) -> None:
         claims = request.state.bearer_claims
-        user = store.private_user(claims.sub)
+        user = store.private_user(request.state.bearer_sub)
         check_bearer_expiry(request)
         if user is None or user.admission_revision != request.state.admission_revision:
             raise NotAdmitted("sign_in_required", "This account's admission changed. Sign in again.")
@@ -762,7 +877,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def resource_metadata(request: Request) -> JSONResponse:
         """RFC 9728: the resource is the MCP endpoint of the origin asked, the one a client that
         fetched this document connects to."""
-        return JSONResponse({"resource": settings.mcp_url_at(here(request)),
+        return JSONResponse({"resource": settings.mcp_url_at(base(request)),
                              "authorization_servers": [settings.oidc_issuer],
                              "scopes_supported": SCOPES_SUPPORTED, "bearer_methods_supported": ["header"]})
 
@@ -780,12 +895,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/auth/login")
     async def login(request: Request):
         """A sign-in at the origin asked: the provider returns to that origin's /auth/callback,
-        where the state cookie this sets (host-only) is sent back."""
+        where the state cookie this sets (host-only) is sent back. Not on the Console's origin."""
+        cookie_routes_only(request)
         now = time.time()
         state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         verifier_text, challenge = pkce_pair()
         await blocking(store.put_state, state, verifier_text, nonce, RETURN_TO, now, settings.oauth_state_ttl_s)
-        response = RedirectResponse(authorize_url(settings, origin=here(request), state=state, nonce=nonce,
+        response = RedirectResponse(authorize_url(settings, base=base(request), state=state, nonce=nonce,
                                                   challenge=challenge),
                                     status_code=302, headers=NO_STORE)
         # The state is also bound to this browser: a callback carrying another browser's
@@ -812,6 +928,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/auth/callback")
     async def callback(request: Request):
+        cookie_routes_only(request)
         query, now = request.query_params, time.time()
         state, code = query.get("state"), query.get("code")
         bound = codec.decode(request.cookies.get(state_cookie), now=now)
@@ -834,7 +951,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if flow is None:
             return failed(400, "This sign-in is stale or was already used.")
         try:
-            tokens = await exchange_code(settings, app.state.http, origin=here(request), code=code,
+            tokens = await exchange_code(settings, app.state.http, base=base(request), code=code,
                                          verifier=flow["verifier"])
             claims = await blocking(verifier.id_token, tokens["id_token"], nonce=flow["nonce"])
         except SignInError as exc:
@@ -908,6 +1025,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def logout(request: Request):
         """Sign-out is a same-origin POST only: a cross-site page can navigate a browser to a
         GET with its Lax cookie, and that must not end its session."""
+        cookie_routes_only(request)
         same_site(request)
         response = RedirectResponse(RETURN_TO, status_code=302, headers=NO_STORE)
         if admission.restricted:
@@ -918,9 +1036,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     @app.get("/auth/logout")
-    async def logout_page():
+    async def logout_page(request: Request):
         """A page that asks: its one button posts the sign-out to this origin. Visiting it
         signs nobody out. It runs no script and loads nothing."""
+        cookie_routes_only(request)
         page = ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
                 '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
                 '<meta name="color-scheme" content="light dark">\n<title>Sign out</title>\n'
@@ -932,19 +1051,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                            "Referrer-Policy": LOGOUT_PAGE_REFERRER})
 
     # ------------------------------------------------------------------ the console's API
-    def me_payload(user: User) -> dict:
+    def me_payload(user: User, *, principal: bool) -> dict:
         rooms = store.rooms(user.sub)
         return {"enabled": True, "authenticated": True, "relay_url": settings.relay_public_url,
-                "mcp_url": settings.mcp_url, "logout_url": "/auth/logout",
+                "mcp_url": settings.mcp_url, **({"principal": True} if principal else {"logout_url": "/auth/logout"}),
                 "user": {"email": user.email, "name": user.name, "npub": npub(user.pubkey), "pubkey": user.pubkey},
                 "rooms": [provisioner.room_summary(r) for r in rooms],
                 "quotas": provisioner.quotas(user.sub).to_dict()}
 
     @app.get("/api/me")
     async def me(request: Request):
+        """The console's account panel. On the Console's origin, a request with no principal is
+        answered `{authenticated: false, principal: true}` (the page asks the Console for one), one
+        whose principal does not hold is 401 `principal_invalid`, one whose address is not admitted
+        403, and a first principal for a Console account makes or takes over its account here."""
+        if embedded(request):
+            if principal_of(request) is None:
+                return JSONResponse({"enabled": True, "authenticated": False, "principal": True,
+                                     "relay_url": settings.relay_public_url, "mcp_url": settings.mcp_url},
+                                    headers=NO_STORE)
+            user = await blocking(principal_enter, request)
+            await home_ready(user)
+            return JSONResponse(await blocking(me_payload, user, principal=True), headers=NO_STORE)
         user = await signed_in(request)
         if user is not None:
-            payload = await blocking(me_payload, user)
+            payload = await blocking(me_payload, user, principal=False)
             if not admission.restricted or await signed_in(request) is not None:
                 return JSONResponse(payload, headers=NO_STORE)
         response = JSONResponse({"enabled": True, "authenticated": False, "login_url": "/auth/login",
@@ -1404,7 +1535,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ------------------------------------------------------------------ hosted MCP
     def challenge(request: Request, message: str, *, invalid: bool) -> JSONResponse:
-        value = f'Bearer resource_metadata="{settings.resource_metadata_url_at(here(request))}"'
+        value = f'Bearer resource_metadata="{settings.resource_metadata_url_at(served(request))}"'
         if invalid:
             value += ', error="invalid_token"'
         return JSONResponse({"error": "unauthorized", "message": message}, status_code=401,
@@ -1415,19 +1546,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         does not loop through sign-in for a token that would be refused again."""
         return JSONResponse(exc.payload(), status_code=exc.status, headers={**CORS, **NO_STORE})
 
+    def sign_in_at(request: Request) -> str:
+        """Where a person begins or renews an account: the console on the Console's origin, which
+        signs in with its principal, else this origin's own sign-in."""
+        return f"{settings.public_base}/" if settings.public_path else f"{here(request)}/auth/login"
+
     async def admitted_bearer(request: Request, claims) -> User | JSONResponse:
         """A private gateway's bearer: its own verified email is admitted, and it is the
-        recorded email of an account that a browser sign-in made. Nothing is provisioned here."""
+        recorded email of an account that a browser sign-in (or a Console principal) made, which
+        its subject reaches (store.bearer_sub). Nothing is provisioned here."""
         try:
             address = admission.admit(claims.email, verified=claims.email_verified)
-            user = await blocking(store.private_user, claims.sub)
+            sub = await blocking(store.bearer_sub, settings.oidc_issuer, claims.sub, address, now=time.time(),
+                                 made_prefix=ACCOUNT_PREFIX)
+            request.state.bearer_sub = sub
+            user = None if sub is None else await blocking(store.private_user, sub)
             if user is None or user.joined_relay_at is None:
                 raise NotAdmitted("sign_in_required", "This relay is private, and an account here begins with a "
-                                  f"browser sign-in at {here(request)}/auth/login. Sign in there, then "
+                                  f"browser sign-in at {sign_in_at(request)}. Sign in there, then "
                                   "connect again.")
             if not admission.same_address(address, user.email):
                 raise NotAdmitted("sign_in_required", "This account was last admitted with another address, or "
-                                  f"its admission was withdrawn. Sign in at {here(request)}/auth/login "
+                                  f"its admission was withdrawn. Sign in at {sign_in_at(request)} "
                                   "with the address this token names, then connect again.")
         except NotAdmitted as exc:
             log.info("bearer of %s refused: %s", subject(claims.sub), exc.code)
@@ -1447,10 +1587,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return challenge(request, f"Send an access token from {settings.oidc_issuer} as a bearer.",
                              invalid=False)
         try:
-            claims = await blocking(verifier.access_token, token.strip(), origin=here(request))
+            claims = await blocking(verifier.access_token, token.strip(), base=base(request))
         except jwt.InvalidTokenError as exc:
             return challenge(request, f"The bearer token was refused: {exc}", invalid=True)
+        if claims.sub.startswith(ACCOUNT_PREFIX):
+            log.warning("a bearer from %s names the subject form %s… that only Console accounts have: refused",
+                        settings.oidc_issuer, ACCOUNT_PREFIX)
+            return challenge(request, "The bearer token's subject is not one this provider may name.", invalid=True)
         request.state.bearer_claims = claims
+        request.state.bearer_sub = claims.sub
         if admission.restricted:
             user = await admitted_bearer(request, claims)
             if isinstance(user, User):
@@ -1607,7 +1752,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ------------------------------------------------------------------ OpenAPI
     @app.get("/openapi.json")
     async def openapi(request: Request):
-        doc = mcp_http.openapi(here(request), auth=True)
+        doc = mcp_http.openapi(base(request), auth=True)
         doc["info"] = {**doc["info"], "title": "Crosswire Hosted MCP"}
         # A hosted caller acts as its account's one identity: no `persona` argument is offered.
         for item in doc["paths"].values():
@@ -1618,7 +1763,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         doc["components"]["securitySchemes"] = {
             "bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT",
                            "description": f"An access token from {settings.oidc_issuer} for "
-                                          f"{settings.mcp_url_at(here(request))}"},
+                                          f"{settings.mcp_url_at(base(request))}"},
             "oauth2": {"type": "oauth2", "flows": {"authorizationCode": {
                 "authorizationUrl": f"{settings.oidc_auth_origin.rstrip('/')}/oauth2/auth",
                 "tokenUrl": f"{settings.oidc_base}/oauth2/token",

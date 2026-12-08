@@ -44,6 +44,11 @@ repository root unless a step names another directory.
    curl -fsS -H 'Accept: application/nostr+json' "https://$relay_host/"
    ```
 
+   With `relay_path` set, the relay's root is that path: ask at `https://$relay_host/wire`
+   for a `relay_path` of `/wire`, and give members `wss://$relay_host/wire`. Keep `RELAY_HOST`
+   in `.env` equal to `relay_host`. `relay.yaml` names it as the address of every blob under a
+   path, so a new host is a new hydration.
+
 5. From the same host, enroll the operator and create an invite. Use the absolute path
    to the active Compose file. Back up `.env`, `data/` and Caddy's certificate volume.
    For two isolated Compose stacks, use separate hosts. On one Docker daemon the
@@ -92,6 +97,37 @@ repository root unless a step names another directory.
    style, font, image and connect sources; `frame_origins` become its frame sources.
    Nothing else is added, and hydration refuses a value that is not a plain https origin.
 
+   To serve the relay under a path of a host it shares, set the top-level `relay_path`, for
+   example `relay_path = "/wire"` with `relay_host = "app.example.com"`. Clients sign
+   `wss://app.example.com/wire` in NIP-42, which the StatefulSet sets as `NCLI_NIP11_URL`.
+   Every route of the IngressRoute then sits under the path, with whole-segment matches, so
+   `/wire/` and `/wirex` are not its root. ncli answers its WebSocket, NIP-11 and Blossom at its
+   own root paths only, so two Traefik Middlewares in the relay's namespace take the path off:
+   `nostr-relay-path-root` sets a request for `/wire` itself to `/`, and
+   `nostr-relay-path-strip` turns `/wire/upload` into `/upload` and `/wire/<sha256>` into
+   `/<sha256>`. At `/wire` only a WebSocket upgrade and a NIP-11 request reach the relay.
+   `relay.yaml` turns ncli's own page off (`homepage: false`) and sets `blossom.publicURL` to
+   `https://<relay_host><relay_path>`, because ncli would otherwise derive blob addresses from
+   the host alone. The IngressRoute routes nothing outside the path. Whatever else routes the
+   host, such as an application at its root, answers there, including requests under the path
+   that these routes leave out.
+
+   With `web_console = true` and a path, the console serves the hosted page at `/wire`,
+   `/wire/`, `/wire/join` and `/wire/join/` (nginx still serves `/`, `/join` and `/join/`). It is
+   assembled from `core.js`, `ui.js`, `workspace.js` and `hosted.js` only, and from `body.html`
+   without the regions between `<!-- raw-keys -->` and `<!-- /raw-keys -->`. The page shows the
+   signed-in workspace and never takes, reads or keeps a secret key or a room key. It asks its
+   origin for its principal at `[console] principal_url`, a path on the same origin such as
+   `/api/v1/principal`, which hydration requires for this page and refuses without a path. Its
+   Content-Security-Policy connects to the page's own origin only (`connect-src 'self'`, plus
+   any `extra_script` origins).
+
+   On every blob download, with or without a path, a third Middleware,
+   `nostr-relay-blob-no-store`, replaces ncli's `Cache-Control: public, max-age=31536000,
+   immutable` with `private, no-store`. The Caddyfile does the same with
+   `header >Cache-Control "private, no-store"`. A blob is members-only, and the relay's header
+   would let a shared cache keep one and serve it to anyone.
+
    To keep a relay off every Traefik entry point, set `ingress_enabled = false`. The tree
    then has no IngressRoute, so no request to any entry point ever reaches the relay,
    whatever the hostname. A request for the relay's hostname there is answered by
@@ -117,10 +153,10 @@ repository root unless a step names another directory.
    the gated relay: it reads and writes nothing before NIP-42 and membership, and it
    serves no admin or metrics path there.
 
-   Clients still sign the relay's `wss://<relay_host>` URL in NIP-42, and blob
+   Clients still sign the relay's `wss://<relay_host><relay_path>` URL in NIP-42, and blob
    authorizations still name `relay_host`: give a nostr-mailbox trust file
-   `relay = "ws://<address>:5500"`, `relay_auth_url = "wss://<relay_host>"` and
-   `allow_cleartext = true`. Turning ingress off changes the relay's NetworkPolicy, the
+   `relay = "ws://<address>:5500"`, `relay_auth_url = "wss://<relay_host><relay_path>"` and
+   `allow_cleartext = true`. The port is ncli's own, so `relay` has no path. Turning ingress off changes the relay's NetworkPolicy, the
    kustomization and, with external IPs, the Service, and removes the IngressRoute and
    the Traefik egress policy. The relay's pod template is unchanged, so no pod restarts. An apply never deletes: remove
    the old IngressRoute, and the `<namespace>-backend` policy in the Traefik namespace,
@@ -144,7 +180,9 @@ repository root unless a step names another directory.
 
 4. Once the pod is ready, verify its StatefulSet revision and NIP-11 response from
    the private network. Verification connects directly to the configured hostname.
-   For a port-forward, supply a local HTTP URL using `--verify-url` to check NIP-11.
+   With `relay_path` it asks `https://<relay_host><relay_path>`, and the console at that path
+   and its `/join/`. For a port-forward, supply a local HTTP URL using `--verify-url` to check
+   NIP-11; ncli answers it at `/`, whatever the path.
    With `web_console = true` it also reads the console's Deployment, and fetches the root, join
    and documentation pages as a browser would. Each must have a policy that
    admits its own script and style. `--verify-url` skips that page check. Without

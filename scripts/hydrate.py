@@ -9,7 +9,8 @@
     python3 scripts/hydrate.py --check-clean                  nothing private in what Git would publish
     python3 scripts/hydrate.py --target kubernetes --apply    namespace, signing Secret, apply -k
     python3 scripts/hydrate.py --target kubernetes --verify   rollout state + NIP-11 at https://<relay_host>/
-                                                              (or http://<external IP>:5500/ without ingress,
+                                                              (https://<relay_host><relay_path> with a path,
+                                                              or http://<external IP>:5500/ without ingress,
                                                               and the Web Console, with web_console = true)
 
 Targets: kubernetes, compose (or all). A configuration needs the top-level relay settings,
@@ -77,12 +78,28 @@ CONSOLE_DIR = TEMPLATES / "console"
 # order inside one strict-mode function (they share its scope, as one script).
 CONSOLE_BODY = "body.html"
 CONSOLE_STYLE = "style.css"
-CONSOLE_SCRIPTS = ("core.js", "nm1.js", "secp256k1.js", "org-engine.js", "member.js", "workspace.js",
+CONSOLE_SCRIPTS = ("core.js", "ui.js", "nm1.js", "secp256k1.js", "org-engine.js", "member.js", "workspace.js",
                    "viewer.js", "boot.js")
+# The hosted page, which a relay under a path of a company origin (`relay_path`) serves instead:
+# the signed-in workspace and nothing that takes, reads or keeps a secret key or a room key. Its
+# body is body.html without the regions between RAW_KEYS lines, and its script these files only.
+HOSTED_CONSOLE_SCRIPTS = ("core.js", "ui.js", "workspace.js", "hosted.js")
+RAW_KEYS = ("<!-- raw-keys -->", "<!-- /raw-keys -->")
 # The relays the Org viewer may dial: any relay over wss:, so one relay's console reads another,
 # and ws: on this machine for a relay under development. HTTP stays shut beyond the page's own
-# origin and the origins of [console] extra_script.
+# origin and the origins of [console] extra_script. The hosted page has no Org viewer and dials
+# no relay: it connects to its own origin only.
 VIEWER_RELAYS = "wss: ws://localhost:* ws://127.0.0.1:*"
+
+# The Traefik Middlewares of the IngressRoute (ingressroute.yaml), in the relay's namespace.
+# Under a `relay_path`, the relay's root is `<relay_path>` and ncli answers only at `/`: ROOT
+# sets the path of a request for `<relay_path>` itself to `/`, and STRIP takes `<relay_path>`
+# off the front of one below it. Every blob download, with or without a path, leaves through
+# NO_STORE (BLOB_CACHE_CONTROL in place of the relay's own Cache-Control).
+ROOT_MIDDLEWARE = "nostr-relay-path-root"
+STRIP_MIDDLEWARE = "nostr-relay-path-strip"
+NO_STORE_MIDDLEWARE = "nostr-relay-blob-no-store"
+BLOB_CACHE_CONTROL = "private, no-store"
 
 
 class HydrateError(Exception):
@@ -366,6 +383,42 @@ def extra_script(value: Any, where: str) -> dict[str, Any]:
     return {"src": src, "origins": origins, "frame_origins": _origins(value["frame_origins"], f"{where}.frame_origins")}
 
 
+# A segment of `relay_path`: RFC 3986 unreserved characters only, so the path is the same
+# written into a URL, a Traefik rule, a Caddy matcher or a regular expression ('.' aside, which
+# the expressions write as [.]).
+_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
+
+
+def base_path(value: Any, where: str) -> str:
+    """Where the relay lives on its host: "" for the root, or `/seg[/seg...]`."""
+    _require(str, value, where, 'a path such as "/wire", or "" for the root of relay_host')
+    if value == "":
+        return value
+    segments = value[1:].split("/")
+    if not value.startswith("/") or value.endswith("/") or any(
+            not _PATH_SEGMENT.fullmatch(segment) or segment in (".", "..") for segment in segments):
+        raise ConfigError(f'{where} must be "" (the root of relay_host) or a path such as "/wire": a "/" before '
+                          "each segment, segments of letters, digits, '-', '.', '_' and '~' (no '.' or '..' "
+                          f"segment), and no trailing '/', got {value!r}")
+    return value
+
+
+# An absolute path on the page's own origin, with an optional query: RFC 3986 path characters
+# (pchar: unreserved, %XX, sub-delims, ':' and '@'), no empty segment (so never `//host`, which a
+# browser reads as another origin), and no scheme, host or fragment.
+_PCHAR = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})"
+_SAME_ORIGIN_PATH = re.compile(rf"(?:/{_PCHAR}+)+/?(?:\?(?:{_PCHAR}|[/?])*)?|/(?:\?(?:{_PCHAR}|[/?])*)?")
+
+
+def same_origin_path(value: Any, where: str) -> str:
+    _require(str, value, where, 'a path on the page\'s own origin such as "/api/v1/principal"')
+    if not _SAME_ORIGIN_PATH.fullmatch(value):
+        raise ConfigError(f'{where} must be a path on the page\'s own origin such as "/api/v1/principal": it '
+                          "starts with one '/', has no empty segment ('//'), no scheme, host or fragment, and only "
+                          f"RFC 3986 path characters and an optional ?query, got {value!r}")
+    return value
+
+
 # ============================================================================== schema
 @dataclass(frozen=True)
 class Field:
@@ -380,6 +433,7 @@ class Field:
 SCHEMA: dict[str, dict[str, Field]] = {
     "relay": {
         "relay_host": Field(hostname, identifying=True),
+        "relay_path": Field(base_path),
         "relay_name": Field(text_line, identifying=True),
         "events_per_minute": Field(positive_int),
         "max_blob_bytes": Field(positive_int),
@@ -413,6 +467,7 @@ SCHEMA: dict[str, dict[str, Field]] = {
         "landing": Field(landing_tab),
         "request_access_url": Field(optional(link_url), identifying=True),
         "extra_script": Field(extra_script, identifying=True),
+        "principal_url": Field(optional(same_origin_path)),
     },
     "compose": {
         "cpus": Field(compose_cpus),
@@ -504,6 +559,9 @@ def parse_config(raw: dict[str, Any], path: Path, targets: Iterable[str] | None 
                 cfg.values[section][key] = spec.check(given[key], where)
             except ConfigError as exc:
                 problems.append(str(exc))
+    if not problems and "console" in cfg and cfg["console"]["principal_url"] and not cfg["relay"]["relay_path"]:
+        problems.append("console.principal_url is set but relay_path is empty: only the hosted console of a relay "
+                        "under a path asks its origin for a principal. Set relay_path, or principal_url = \"\"")
     if not problems and "kubernetes" in cfg:
         k8s = cfg["kubernetes"]
         if quantity_value(k8s["memory_request"]) > quantity_value(k8s["memory_limit"]):
@@ -512,6 +570,11 @@ def parse_config(raw: dict[str, Any], path: Path, targets: Iterable[str] | None 
         if k8s["web_console"] and "console" not in cfg:
             problems.append("missing section [console]: kubernetes.web_console = true renders the console from it "
                             "(copy it from relay.toml.example)")
+        elif k8s["web_console"] and cfg["relay"]["relay_path"] and not cfg["console"]["principal_url"]:
+            problems.append(f"console.principal_url is empty, but kubernetes.web_console = true with relay_path "
+                            f"{cfg['relay']['relay_path']!r} renders the hosted console, which signs in with a "
+                            "principal it asks its own origin for at console.principal_url: name that path (such as "
+                            "\"/api/v1/principal\")")
         if k8s["console_node_selector"] and not k8s["web_console"]:
             problems.append("kubernetes.console_node_selector is set but kubernetes.web_console is false: "
                             "there is no console pod for it to place")
@@ -548,7 +611,8 @@ def render(text: str, values: dict[str, str], *, source: str) -> str:
         whole = _PLACEHOLDER.fullmatch(line.strip())
         if whole and whole.group(1).endswith("_block"):
             indent = line[: len(line) - len(line.lstrip())]
-            out.extend(f"{indent}{block_line}\n" for block_line in lookup(whole.group(1)).splitlines())
+            out.extend(f"{indent}{block_line}\n" if block_line else "\n"
+                       for block_line in lookup(whole.group(1)).splitlines())
             continue
         for name in _PLACEHOLDER.findall(line):
             if name.endswith("_block"):
@@ -581,9 +645,18 @@ def read_budget(events_per_minute: int) -> tuple[int, int]:
 def common_values(cfg: Config) -> dict[str, str]:
     relay = cfg["relay"]
     reads_per_minute, reads_burst = read_budget(relay["events_per_minute"])
+    path = relay["relay_path"]
     return {
         "ncli_image": NCLI_IMAGE,
         "relay_host": relay["relay_host"],
+        "relay_path": path,
+        "relay_root": relay_root(relay),
+        "relay_path_regexp": _path_regexp(path),
+        # Under a path, ncli's own page at `/` is off (the edges route no browser to it anyway),
+        # and blob descriptors name the path: ncli would derive them from NCLI_NIP11_URL's scheme
+        # and host and drop its path. "" lets it derive them, as it does at the root.
+        "relay_homepage": "false" if path else "true",
+        "blossom_public_url_yaml": json.dumps(f"https://{relay['relay_host']}{path}" if path else ""),
         "relay_name_yaml": json.dumps(relay["relay_name"]),
         "events_per_minute": str(relay["events_per_minute"]),
         "reads_per_minute": str(reads_per_minute),
@@ -611,25 +684,55 @@ def _node_selector(selector: str) -> str:
     return f"nodeSelector: {{ {_flow_labels(selector)} }}" if selector else ""
 
 
-def console_parts() -> dict[str, str]:
+def without_raw_keys(body: str, *, source: str = f"console/{CONSOLE_BODY}") -> str:
+    """`body` without the regions between a RAW_KEYS opening line and its closing line, the
+    marker lines included. Each marker stands alone on its line; regions neither nest nor
+    overlap, and every one that opens closes."""
+    opening, closing = RAW_KEYS
+    out: list[str] = []
+    opened_at = None
+    for number, line in enumerate(body.splitlines(keepends=True), start=1):
+        marker = line.strip()
+        if marker not in RAW_KEYS:
+            if opening in line or closing in line:
+                raise HydrateError(f"template {source} line {number}: a raw-keys marker must stand alone on its line")
+            if opened_at is None:
+                out.append(line)
+            continue
+        if (marker == opening) == (opened_at is not None):
+            raise HydrateError(f"template {source} line {number}: {marker} "
+                               + (f"inside the raw-keys region opened at line {opened_at}: regions do not nest"
+                                  if opened_at is not None else "closes no raw-keys region"))
+        opened_at = number if marker == opening else None
+    if opened_at is not None:
+        raise HydrateError(f"template {source} line {opened_at}: {opening} is never closed")
+    return "".join(out)
+
+
+def console_parts(hosted: bool = False) -> dict[str, str]:
     """The console's markup, style and script, from templates/console/. The script is the
-    CONSOLE_SCRIPTS joined in order inside one strict-mode function, so they share one scope."""
+    CONSOLE_SCRIPTS joined in order inside one strict-mode function, so they share one scope.
+    The hosted page (`hosted`) joins HOSTED_CONSOLE_SCRIPTS instead, and its markup is body.html
+    without its raw-keys regions."""
     def read(name: str) -> str:
         path = CONSOLE_DIR / name
         try:
             return path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
-            raise HydrateError(f"{_shown(path)} is missing: the Web Console is assembled from it") from exc
+            page = "hosted page" if hosted else "Web Console"
+            raise HydrateError(f"{_shown(path)} is missing: the {page} is assembled from it") from exc
 
     style = read(CONSOLE_STYLE)
-    scripts = {name: read(name) for name in CONSOLE_SCRIPTS}
+    scripts = {name: read(name) for name in (HOSTED_CONSOLE_SCRIPTS if hosted else CONSOLE_SCRIPTS)}
     for name, text in [(CONSOLE_STYLE, style), *scripts.items()]:
         # Inline in the page, a closing tag would end the <style> or <script> element early.
         if re.search(r"</(?:style|script)", text, re.IGNORECASE):
             raise HydrateError(f"{_shown(CONSOLE_DIR / name)} holds a closing </style or </script tag, which would "
                                "end the page's inline element")
     script = "(function () {\n'use strict';\n" + "".join(scripts.values()) + "})();\n"
-    return {"body": read(CONSOLE_BODY), "style": style, "script": script}
+    body = read(CONSOLE_BODY)
+    stripped = without_raw_keys(body)                   # the markers are checked on both pages
+    return {"body": stripped if hosted else body, "style": style, "script": script}
 
 
 def _request_access(url: str) -> str:
@@ -643,14 +746,20 @@ def _request_access(url: str) -> str:
             '</div>')
 
 
-def console_html(parts: dict[str, str], console: dict[str, Any], relay_name: str) -> str:
+def console_html(parts: dict[str, str], console: dict[str, Any], relay_name: str, *, base: str = "",
+                 relay: str = "") -> str:
     """The Web Console's page: the body with this configuration's [console] settings written in,
     the style and script inline (the policy admits them by hash), and [console] extra_script, if
-    any, after them."""
+    any, after them. The hosted page also names its `base` (relay_path), its `relay` (the NIP-42
+    URL) and where its origin hands out the principal ([console] principal_url); the full page
+    leaves the first two empty, and its principal_url is empty by load_config's checks."""
     title = console["title"] or relay_name
     body = render(parts["body"], {
         "console_title_html": html.escape(title),
         "console_landing": console["landing"],
+        "console_base": html.escape(base),
+        "console_relay_url": html.escape(relay),
+        "console_principal_url": html.escape(console["principal_url"]),
         "request_access_block": _request_access(console["request_access_url"]),
     }, source="console/body.html")
     extra = console["extra_script"]
@@ -667,18 +776,20 @@ def _sha256_source(text: str) -> str:
     return "'sha256-" + base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode() + "'"
 
 
-def console_policy(parts: dict[str, str], console: dict[str, Any]) -> str:
+def console_policy(parts: dict[str, str], console: dict[str, Any], *, hosted: bool = False) -> str:
     """The Content-Security-Policy nginx sends with the page: its own script and style by hash,
-    images from itself, the relays the Org viewer dials, and the origins [console] extra_script
-    names (script, style, font, image and connect sources; its frame origins as frames)."""
+    images from itself, the relays the Org viewer dials (none on the hosted page, which connects
+    to its own origin only), and the origins [console] extra_script names (script, style, font,
+    image and connect sources; its frame origins as frames)."""
     extra = console["extra_script"]
     origins = "".join(f" {o}" for o in extra["origins"]) if extra else ""
+    relays = "" if hosted else f" {VIEWER_RELAYS}"
     directives = [
         "default-src 'none'",
         f"script-src {_sha256_source(parts['script'])}{origins}",
         f"style-src {_sha256_source(parts['style'])}{origins}",
         f"img-src 'self' data:{origins}",
-        f"connect-src 'self' {VIEWER_RELAYS}{origins}",
+        f"connect-src 'self'{relays}{origins}",
     ]
     if extra:
         directives.append(f"font-src{origins}")
@@ -713,6 +824,66 @@ _ROOT_ROUTES_WITH_CONSOLE = f"""\
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{console}}, port: {{port}} }}}}]"""
+# Under a `relay_path`, `<relay_path>` itself (exactly: not `<relay_path>/`, not `<relay_path>x`)
+# is the relay's root, which ncli answers at `/` only (ROOT_MIDDLEWARE). Only a WebSocket upgrade
+# and a NIP-11 request reach it there: ncli shows a browser a page of its own at `/` even with
+# `homepage: false`, and the rest of the host is someone else's. With the Web Console, a browser
+# at `<relay_path>` gets the console's `/`, and `<relay_path>/` and the join paths below it reach
+# the console with `<relay_path>` taken off (STRIP_MIDDLEWARE), so it serves the paths it always has.
+_PATH_ROOT_ROUTE = f"""\
+- match: 'Host(`{{host}}`) && Path(`{{path}}`) && ((Method(`GET`) && {_UPGRADE}) || ((Method(`GET`) || Method(`HEAD`)) && {_NIP11}))'
+  kind: Rule
+  priority: {{priority}}
+  services: [{{{{ name: {{relay}}, port: 5500 }}}}]
+  middlewares: [{{{{ name: {ROOT_MIDDLEWARE} }}}}]"""
+_PATH_CONSOLE_ROUTES = f"""\
+- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && Path(`{{path}}`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}'
+  kind: Rule
+  priority: {{priority}}
+  services: [{{{{ name: {{console}}, port: {{port}} }}}}]
+  middlewares: [{{{{ name: {ROOT_MIDDLEWARE} }}}}]
+- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && (Path(`{{path}}/`) || Path(`{{path}}/join`) || Path(`{{path}}/join/`))'
+  kind: Rule
+  priority: {{priority}}
+  services: [{{{{ name: {{console}}, port: {{port}} }}}}]
+  middlewares: [{{{{ name: {STRIP_MIDDLEWARE} }}}}]"""
+_PATH_MIDDLEWARES = f"""\
+---
+# relay_path: ncli answers its WebSocket and NIP-11 at `/` only. A request for `{{path}}` itself
+# reaches the relay (or the console) as `/` ...
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata: {{{{ name: {ROOT_MIDDLEWARE}, namespace: {{namespace}} }}}}
+spec:
+  replacePath: {{{{ path: "/" }}}}
+---
+# ... and one below it with `{{path}}` taken off: `{{path}}/upload` reaches the relay as
+# `/upload`, `{{path}}/<sha256>` as `/<sha256>`, and `{{path}}/join/` the console as `/join/`.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata: {{{{ name: {STRIP_MIDDLEWARE}, namespace: {{namespace}} }}}}
+spec:
+  stripPrefix: {{{{ prefixes: [{{path_json}}] }}}}"""
+
+
+def _middlewares(*names: str) -> str:
+    return f"middlewares: [{', '.join(f'{{ name: {name} }}' for name in names)}]"
+
+
+def relay_url(relay: dict[str, Any]) -> str:
+    """The relay's public URL, exactly as every client signs it in NIP-42 (NCLI_NIP11_URL)."""
+    return f"wss://{relay['relay_host']}{relay['relay_path']}"
+
+
+def relay_root(relay: dict[str, Any]) -> str:
+    """The public path of the relay's root: `/`, or `relay_path`."""
+    return relay["relay_path"] or "/"
+
+
+def _path_regexp(path: str) -> str:
+    """`path` inside a regular expression (Go RE2, for Traefik and Caddy): its only special
+    character, after base_path's checks, is '.'."""
+    return path.replace(".", "[.]")
 
 
 def _relay_ingress(k8s: dict[str, Any]) -> str:
@@ -768,7 +939,11 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
         resources.append("console.yaml")
     if k8s["traefik_egress_network_policy"]:
         resources.append("traefik-networkpolicy.yaml")
-    routes = _ROOT_ROUTES_WITH_CONSOLE if console else _ROOT_ROUTE
+    path = cfg["relay"]["relay_path"]
+    if path:
+        routes = _PATH_ROOT_ROUTE + ("\n" + _PATH_CONSOLE_ROUTES if console else "")
+    else:
+        routes = _ROOT_ROUTES_WITH_CONSOLE if console else _ROOT_ROUTE
     names = {"namespace": k8s["namespace"], "console": CONSOLE_NAME, "port": CONSOLE_PORT}
     values = {
         **common_values(cfg),
@@ -794,7 +969,14 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
         "traefik_pod_selector_flow": f"{{ matchLabels: {{ {_flow_labels(selector)} }} }}" if selector else "{}",
         "resources_block": "\n".join(f"- {name}" for name in resources),
         "root_routes_block": routes.format(host=cfg["relay"]["relay_host"], priority=k8s["ingress_priority"],
-                                           relay=STATEFULSET_NAME, console=CONSOLE_NAME, port=CONSOLE_PORT),
+                                           relay=STATEFULSET_NAME, console=CONSOLE_NAME, port=CONSOLE_PORT,
+                                           path=path),
+        "upload_middlewares_block": _middlewares(STRIP_MIDDLEWARE) if path else "",
+        "blob_middlewares_block": _middlewares(*([STRIP_MIDDLEWARE] if path else []), NO_STORE_MIDDLEWARE),
+        "no_store_middleware": NO_STORE_MIDDLEWARE,
+        "blob_cache_control_yaml": json.dumps(BLOB_CACHE_CONTROL),
+        "path_middlewares_block": _PATH_MIDDLEWARES.format(path=path, path_json=json.dumps(path),
+                                                           namespace=k8s["namespace"]) if path else "",
         "relay_ingress_block": _relay_ingress(k8s),
         "external_ips_block": _external_ips(k8s["external_ips"]),
         "traefik_to_console_block": _TRAEFIK_TO_CONSOLE.format(**names) if console else "",
@@ -807,18 +989,61 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
              for name in [*resources, "kustomization.yaml"]}
     files["relay.yaml"] = render(_template("shared", "relay.yaml"), values, source="shared/relay.yaml")
     if console:
-        parts = console_parts()
-        files["console/index.html"] = console_html(parts, cfg["console"], cfg["relay"]["relay_name"])
+        # Under a path, on a company's origin, the hosted page: no raw key or room key in the browser.
+        hosted = bool(path)
+        parts = console_parts(hosted)
+        files["console/index.html"] = console_html(parts, cfg["console"], cfg["relay"]["relay_name"], base=path,
+                                                   relay=relay_url(cfg["relay"]) if hosted else "")
         files["console/nginx.conf"] = render(
             _template("kubernetes", "console-nginx.conf"),
-            {"console_policy": console_policy(parts, cfg["console"]), "console_port": str(CONSOLE_PORT)},
+            {"console_policy": console_policy(parts, cfg["console"], hosted=hosted), "console_port": str(CONSOLE_PORT)},
             source="kubernetes/console-nginx.conf")
     return files
 
 
+# The Caddyfile's root. At the root of the host, one route: ncli tells a WebSocket, a NIP-11
+# client and a browser apart. Under a `relay_path`, `<relay_path>` exactly, rewritten to `/`, and
+# only for a WebSocket upgrade or a NIP-11 request, as on the IngressRoute (_PATH_ROOT_ROUTE).
+# path_regexp, not path: Caddy's path matcher ignores case, Traefik's Path does not.
+_CADDY_ROOT = """\
+@root {
+	path /
+	method GET HEAD
+}
+handle @root {
+	reverse_proxy relay:5500
+}"""
+_CADDY_PATH_ROOT = """\
+@wire {{
+	path_regexp ^{regexp}$
+	method GET
+	header_regexp Upgrade (?i)^websocket$
+}}
+handle @wire {{
+	rewrite /
+	reverse_proxy relay:5500
+}}
+
+@nip11 {{
+	path_regexp ^{regexp}$
+	method GET HEAD
+	header_regexp Accept (?i)application/nostr[+]json
+}}
+handle @nip11 {{
+	rewrite /
+	reverse_proxy relay:5500
+}}"""
+
+
 def compose_files(cfg: Config) -> dict[str, str]:
+    path = cfg["relay"]["relay_path"]
+    regexp = _path_regexp(path)
     values = {**common_values(cfg), "compose_cpus": cfg["compose"]["cpus"],
-              "compose_memory_limit": cfg["compose"]["memory_limit"]}
+              "compose_memory_limit": cfg["compose"]["memory_limit"],
+              "caddy_root_block": _CADDY_PATH_ROOT.format(regexp=regexp) if path else _CADDY_ROOT,
+              "caddy_upload_match": f"path_regexp ^{regexp}/(media/)?upload$" if path else "path /upload /media/upload",
+              "caddy_strip_block": f"uri strip_prefix {path}" if path else "",
+              "blob_cache_control_caddy": json.dumps(BLOB_CACHE_CONTROL)}
     return {
         "compose.yaml": render(_template("compose", "compose.yaml"), values, source="compose/compose.yaml"),
         "Caddyfile": render(_template("compose", "Caddyfile"), values, source="compose/Caddyfile"),
@@ -1361,19 +1586,21 @@ def verify_no_ingress(cfg: Config, k: list[str], ns: str) -> None:
         return
     if left:
         raise VerifyError(f"kubernetes.ingress_enabled is false, but {left} in {ns} still routes "
-                          f"https://{cfg['relay']['relay_host']}/ to the relay, and an apply never deletes "
-                          f"it: kubectl -n {ns} delete ingressroute {STATEFULSET_NAME}")
+                          f"https://{cfg['relay']['relay_host']}{relay_root(cfg['relay'])} to the relay, and an "
+                          f"apply never deletes it: kubectl -n {ns} delete ingressroute {STATEFULSET_NAME}")
     print(f"ingress: none. No IngressRoute in {ns} routes the relay")
 
 
 def nip11_url(cfg: Config) -> str:
-    """Where --verify asks for NIP-11 by default: the relay's hostname through its ingress or,
-    on Kubernetes without one, its first external IP on the relay's own port."""
+    """Where --verify asks for NIP-11 by default: the relay's root (its hostname, and its
+    relay_path if one is set) through its ingress or, on Kubernetes without one, its first
+    external IP on the relay's own port, where ncli answers at `/`."""
+    public = f"https://{cfg['relay']['relay_host']}{relay_root(cfg['relay'])}"
     if "kubernetes" not in cfg:
-        return f"https://{cfg['relay']['relay_host']}/"
+        return public
     k8s = cfg["kubernetes"]
     if k8s["ingress_enabled"]:
-        return f"https://{cfg['relay']['relay_host']}/"
+        return public
     if k8s["external_ips"]:
         address = ipaddress.ip_address(k8s["external_ips"][0])
         return f"http://{f'[{address}]' if address.version == 6 else address}:{RELAY_PORT}/"
@@ -1439,12 +1666,14 @@ _CONSOLE_MARK = b'<span id="relay-name">Relay console</span>'
 
 
 def verify_console(cfg: Config, origin: str | None = None) -> None:
-    """A browser at the root and join paths gets the Web Console under a policy that admits its
-    own script and style: the page a ConfigMap carries and the hashes nginx sends agree."""
+    """A browser at the relay's root and join paths (under its relay_path, if one is set) gets
+    the Web Console under a policy that admits its own script and style: the page a ConfigMap
+    carries and the hashes nginx sends agree."""
     origin = origin or f"https://{cfg['relay']['relay_host']}"
+    root, base = relay_root(cfg["relay"]), cfg["relay"]["relay_path"]
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     failures, pages = [], {}
-    for path in ("/", "/join/"):
+    for path in (root, f"{base}/join/"):
         url = origin + path
         request = urllib.request.Request(url, headers={"Accept": "text/html"})
         try:
@@ -1467,11 +1696,11 @@ def verify_console(cfg: Config, origin: str | None = None) -> None:
                 failures.append(f"{url}: its Content-Security-Policy does not admit the page's own {tag} "
                                 f"(the browser would block it): {policy!r}")
     for path, body in pages.items():
-        if body != pages["/"]:
-            failures.append(f"{origin}{path} is not the same page as {origin}/")
+        if body != pages[root]:
+            failures.append(f"{origin}{path} is not the same page as {origin}{root}")
     if failures:
         raise VerifyError("the Web Console does not answer as configured:\n  - " + "\n  - ".join(failures))
-    print(f"verify: OK the Web Console at {origin}/ and /join/")
+    print(f"verify: OK the Web Console at {origin}{root} and {base}/join/")
 
 
 # ================================================================================ init
@@ -1608,8 +1837,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="one more forbidden token for --check-clean (repeatable)")
     p.add_argument("--apply", action="store_true", help="apply the rendered manifests (needs --target kubernetes)")
     p.add_argument("--verify", action="store_true",
-                   help="check the NIP-11 document at https://<relay_host>/, or http://<external IP>:5500/ "
-                        "with ingress_enabled = false (and, with --target kubernetes, the StatefulSet rollout)")
+                   help="check the NIP-11 document at https://<relay_host>/ (https://<relay_host><relay_path> "
+                        "with a path), or http://<external IP>:5500/ with ingress_enabled = false (and, with "
+                        "--target kubernetes, the StatefulSet rollout)")
     p.add_argument("--verify-url", metavar="URL",
                    help="NIP-11 URL to check instead of the default one (e.g. a port-forward)")
     return p

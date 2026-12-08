@@ -2,11 +2,12 @@
 # itself, which is why ports 80 and 443 must reach this host.
 #
 # This table is the whole public surface. The Traefik IngressRoute of the kubernetes
-# target carries the same one, and a test holds the two together.
+# target carries the same one, and a test holds the two together. <root> is `/`, or
+# `relay_path` when relay.local.toml sets one (below).
 #
-#   GET  /                                  WebSocket upgrade      the relay (NIP-42 first)
-#   GET  /                                  NIP-11 document        Accept: application/nostr+json
-#   GET  HEAD /                             the relay's page       a browser (relay.yaml `homepage`)
+#   GET  <root>                             WebSocket upgrade      the relay (NIP-42 first)
+#   GET  <root>                             NIP-11 document        Accept: application/nostr+json
+#   GET  HEAD <root>                        the relay's page       a browser (relay.yaml `homepage`)
 #   PUT  /upload  /media/upload             blob upload            signed, members only
 #   GET  /<sha256>[.ext]                    blob download          signed, members only
 #   HEAD /media/<sha256>[.ext]              (both addresses, both methods)
@@ -15,31 +16,40 @@
 # query and metrics surfaces, DELETE on a blob, any other method or path. `/` itself is
 # one route: the relay tells a WebSocket, a NIP-11 client and a browser apart.
 #
+# Every blob download leaves with `Cache-Control: private, no-store` in place of the relay's
+# own `public, max-age=31536000, immutable`: a blob is for members only, and that header
+# would let a shared cache keep one and hand it to anyone (RFC 9111 section 3.5). `>` sets
+# it once the relay has answered, over the relay's own.
+#
 # `/join` and `/join/`, where nostr-mailbox's invite links point (…/join/#nm1_…), stay
 # shut too: the pinned ncli has no page there and answers 404 itself. On this target the
 # link works with `nostr-mailbox join '<link>'`, which reads the token from the link.
+#
+# With `relay_path` (say `/wire`), every route above sits under that path, and the request
+# reaches ncli, which answers at its own root paths only, with the path taken off: `/wire`
+# as `/` (rewrite), `/wire/upload` as `/upload` (uri strip_prefix). Matches are whole
+# segments: `/wire/` and `/wirex` are not the root, and at `/wire` only a WebSocket upgrade
+# and a NIP-11 request reach the relay, never a browser's page load. The rest of the host,
+# `/` included, answers 404 here.
 {$RELAY_HOST} {
-	@root {
-		path /
-		method GET HEAD
-	}
-	handle @root {
-		reverse_proxy relay:5500
-	}
+	{{ caddy_root_block }}
 
 	@upload {
 		method PUT
-		path /upload /media/upload
+		{{ caddy_upload_match }}
 	}
 	handle @upload {
+		{{ caddy_strip_block }}
 		reverse_proxy relay:5500
 	}
 
 	@blob {
 		method GET HEAD
-		path_regexp ^/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$
+		path_regexp ^{{ relay_path_regexp }}/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$
 	}
 	handle @blob {
+		{{ caddy_strip_block }}
+		header >Cache-Control {{ blob_cache_control_caddy }}
 		reverse_proxy relay:5500
 	}
 

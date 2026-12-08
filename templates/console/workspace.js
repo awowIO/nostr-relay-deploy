@@ -53,16 +53,84 @@ var REVOKE_ABOUT = 'They lose access to future messages immediately.';
 // or the room changes.
 var manage = { open: false, key: null, data: null, seq: 0, kind: 'email', inviting: false };
 function accountStatus(text, cls) { var p = $('account-status'); p.textContent = text; p.className = 'note' + (cls ? ' ' + cls : ''); }
+// ------------------------------------------------------ the gateway, from this page
+// Every call to the gateway goes through gatewayFetch, under BASE (core.js). On the full console
+// it is a same-origin fetch carrying the gateway's own cookie. On the hosted page (HOSTED: a company
+// origin, whose root and whose one browser session are its Console's) no cookie goes to the
+// gateway: the page asks the Console at PRINCIPAL_URL for a principal, a short-lived JWT for
+// `<origin><BASE>` that lives in `principal` below and nowhere else (never in storage), and sends
+// it as a bearer. A principal the gateway refuses (401 principal_invalid: expired, say) is asked
+// for again once and the request repeated. The Console answers its POST with {token}, or 401
+// (optionally {login_url}) when nobody is signed in to it; gateway/README.md states the contract.
+var principal = { token: null, expires: 0, asking: null };
+function principalExpiry(token) {
+  try {
+    var part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    var claims = JSON.parse(atob(part + '='.repeat((4 - part.length % 4) % 4)));
+    return typeof claims.exp === 'number' ? claims.exp : 0;
+  } catch (err) {
+    return 0;               // unreadable here: used once, and asked for again when the gateway refuses it
+  }
+}
+function consoleSignedOut(said) {
+  var err = new Error('Sign in to this workspace’s console first.');
+  err.code = 'console_signed_out';
+  err.loginUrl = samePath(said && said.login_url, '/');
+  return err;
+}
+async function askPrincipal() {
+  var res = await fetch(PRINCIPAL_URL, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Crosswire-Requested-With': '1' },
+    body: JSON.stringify({ audience: location.origin + BASE }) });
+  var said = null;
+  try { said = await res.json(); } catch (err) { said = null; }
+  if (res.status === 401) throw consoleSignedOut(said);
+  if (!res.ok || !said || typeof said.token !== 'string') {
+    throw new Error((said && said.message) || ('The console issued no sign-in for this workspace (HTTP ' + res.status + ').'));
+  }
+  principal.token = said.token;
+  principal.expires = principalExpiry(said.token);
+  return said.token;
+}
+function principalToken(fresh) {
+  if (!fresh && principal.token && principal.expires > now()) return Promise.resolve(principal.token);
+  if (!principal.asking) principal.asking = askPrincipal().finally(function () { principal.asking = null; });
+  return principal.asking;
+}
+function principalDrop() { principal.token = null; principal.expires = 0; }
+async function gatewayFetch(path, init) {
+  init = init || {};
+  var headers = Object.assign({ 'X-Crosswire-Requested-With': '1' }, init.headers || {});
+  if (!HOSTED) return fetch(BASE + path, Object.assign({}, init, { credentials: 'same-origin', headers: headers }));
+  for (var attempt = 0; ; attempt++) {
+    headers.Authorization = 'Bearer ' + await principalToken(attempt > 0);
+    var res = await fetch(BASE + path, Object.assign({}, init, { credentials: 'omit', headers: headers }));
+    if (res.status !== 401 || attempt > 0) return res;
+    var said = null;
+    try { said = await res.clone().json(); } catch (err) { said = null; }
+    if (!said || said.error !== 'principal_invalid') return res;
+  }
+}
+
 async function accountProbe() {
   var me = null;
   try {
-    var res = await fetch('/api/me', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    var res = await gatewayFetch('/api/me', { headers: { Accept: 'application/json' } });
     if (res.ok) me = await res.json();
+    else if (HOSTED) me = await hostedRefusal(res);
   } catch (err) {
-    me = null;              // nothing answers /api/me here: no gateway, nothing to show
+    if (!HOSTED) me = null;              // nothing answers /api/me here: no gateway, nothing to show
+    else if (err && err.code === 'console_signed_out') {
+      principalDrop();
+      me = { enabled: true, authenticated: false, principal: true, login_url: err.loginUrl };
+    } else {
+      me = { enabled: true, authenticated: false, principal: true, login_url: '/' };
+      accountStatus(err && err.message ? err.message : String(err), 'bad');
+    }
   }
   account.me = me && me.enabled === true ? me : null;
   renderAccount();
+  if (HOSTED) return;
   // With a gateway the Org viewer leaves the tabs, so a console that lands on it opens the
   // Relay tab instead, unless the address names a tab.
   var explicitTab = PAGES.indexOf(location.hash.slice(1)) >= 0;
@@ -70,6 +138,14 @@ async function accountProbe() {
     account.routed = true;
     route('relay');
   }
+}
+// The hosted page's /api/me refused: the gateway's own words (an address its allowlists do not
+// admit, say), and the sign-in card, since nothing of the account can be shown.
+async function hostedRefusal(res) {
+  var said = null;
+  try { said = await res.json(); } catch (err) { said = null; }
+  accountStatus((said && said.message) || ('The workspace answered HTTP ' + res.status + '.'), 'bad');
+  return { enabled: true, authenticated: false, principal: true, login_url: '/' };
 }
 function samePath(url, fallback) {
   return typeof url === 'string' && url.charAt(0) === '/' && url.charAt(1) !== '/' && url.charAt(1) !== '\\' ? url : fallback;
@@ -80,7 +156,7 @@ function accountRooms(me) {
 function renderAccount() {
   var me = account.me;
   var inside = !!(me && me.authenticated === true && me.user);
-  var loginHref = me ? samePath(me.login_url, '/auth/login') : '/auth/login';
+  var loginHref = me ? samePath(me.login_url, HOSTED ? '/' : '/auth/login') : HOSTED ? '/' : '/auth/login';
   $('account-card').hidden = !me || inside;
   var request = $('request-card');
   if (request) request.hidden = !!me;      // a gateway's sign-in takes its place
@@ -89,10 +165,14 @@ function renderAccount() {
   $('header-signin').hidden = !me || inside;
   $('header-signin').setAttribute('href', loginHref);
   $('header-account').hidden = !inside;
-  $('tab-relay').textContent = inside ? 'Dashboard' : 'Relay';
-  $('tab-viewer').hidden = !!me;
-  $('viewer-hosted').hidden = !inside;
-  $('viewer-signin-title').textContent = inside ? 'Inspect a self-hosted relay' : 'Sign in to your relay';
+  if (!HOSTED) {                           // the hosted page has no tabs and no Org viewer
+    $('tab-relay').textContent = inside ? 'Dashboard' : 'Relay';
+    $('tab-viewer').hidden = !!me;
+    $('viewer-hosted').hidden = !inside;
+    $('viewer-signin-title').textContent = inside ? 'Inspect a self-hosted relay' : 'Sign in to your relay';
+  }
+  // A Console principal is signed out at the Console, never here.
+  $('account-signout').hidden = !!(me && me.principal === true);
   if (me && !inside) $('account-login').setAttribute('href', loginHref);
   if (!inside) { account.room = null; account.who = null; accountSecretsClear(); connectDrawer(false); manageSync(); liveRoom(); return; }
   var user = me.user;
@@ -101,7 +181,7 @@ function renderAccount() {
   var displayName = user.name || user.email || 'Account';
   $('header-account-label').textContent = displayName;
   $('header-account').title = (user.name && user.email ? user.name + ' · ' + user.email : displayName) + ' — open Dashboard';
-  $('viewer-hosted-who').textContent = user.email || user.name || user.npub;
+  if (!HOSTED) $('viewer-hosted-who').textContent = user.email || user.name || user.npub;
   $('account-name').textContent = user.name || user.email || 'Signed in';
   $('account-email').textContent = user.name && user.email ? user.email : '';
   $('account-npub').textContent = user.npub;
@@ -203,15 +283,15 @@ function accountRefusal(res, data) {
   return err;
 }
 async function accountPost(path, body, signal) {
-  var res = await fetch(path, { method: 'POST', credentials: 'same-origin', signal: signal,
-    headers: { 'Content-Type': 'application/json', 'X-Crosswire-Requested-With': '1' }, body: JSON.stringify(body || {}) });
+  var res = await gatewayFetch(path, { method: 'POST', signal: signal,
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
   var data = null;
   try { data = await res.json(); } catch (err) { data = null; }
   if (!res.ok) throw accountRefusal(res, data);
   return data;
 }
 async function accountDelete(path) {
-  var res = await fetch(path, { method: 'DELETE', credentials: 'same-origin', headers: { 'X-Crosswire-Requested-With': '1' } });
+  var res = await gatewayFetch(path, { method: 'DELETE' });
   var data = null;
   try { data = await res.json(); } catch (err) { data = null; }     // a DELETE may answer with no body at all
   if (!res.ok) throw accountRefusal(res, data);
@@ -282,8 +362,8 @@ async function accountSignOut() {
   // Every invite leaves the page before the sign-out is asked for: a mint that answers while it
   // is under way, while account.me still names this account, puts nothing back.
   accountSecretsClear();
-  var res = await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin', redirect: 'manual',
-    headers: { 'X-Crosswire-Requested-With': '1' } });
+  if (HOSTED) throw new Error('Sign out at this workspace’s console.');
+  var res = await gatewayFetch('/auth/logout', { method: 'POST', redirect: 'manual' });
   if (!(res.ok || res.type === 'opaqueredirect')) throw new Error('Sign-out failed (HTTP ' + res.status + ').');
   accountSecretsClear();
   accountStatus('');
@@ -365,8 +445,7 @@ async function manageLoad(sync) {
   var seq = ++manage.seq;
   manageStatus('Loading the members of #' + slug + '…');
   var url = '/api/rooms/' + encodeURIComponent(slug) + '/access' + (sync === true ? '?sync=1' : '');
-  var res = await fetch(url, { credentials: 'same-origin',
-    headers: { Accept: 'application/json', 'X-Crosswire-Requested-With': '1' } });
+  var res = await gatewayFetch(url, { headers: { Accept: 'application/json' } });
   var data = null;
   try { data = await res.json(); } catch (err) { data = null; }     // judged below: by its status, then its shape
   if (seq !== manage.seq) return;
@@ -743,8 +822,8 @@ async function liveLoad() {
   live.busy = true;
   if (!live.stream) liveState('connecting', live.data ? 'Refreshing…' : 'Opening #' + slug + '…');
   try {
-    var res = await fetch('/api/rooms/' + encodeURIComponent(slug) + '/messages?limit=' + LIVE_LIMIT, { credentials: 'same-origin',
-      headers: { Accept: 'application/json', 'X-Crosswire-Requested-With': '1' } });
+    var res = await gatewayFetch('/api/rooms/' + encodeURIComponent(slug) + '/messages?limit=' + LIVE_LIMIT,
+      { headers: { Accept: 'application/json' } });
     var data = null;
     try { data = await res.json(); } catch (err) { data = null; }
     if (seq !== live.seq || slug !== live.room) return;
@@ -788,8 +867,8 @@ async function liveFollow(slug) {
   var ctl = new AbortController(), why = '', forGood = false;
   live.stream = ctl;
   try {
-    var res = await fetch('/api/rooms/' + encodeURIComponent(slug) + '/stream?limit=' + LIVE_LIMIT, { credentials: 'same-origin',
-      headers: { Accept: 'text/event-stream', 'X-Crosswire-Requested-With': '1' }, signal: ctl.signal });
+    var res = await gatewayFetch('/api/rooms/' + encodeURIComponent(slug) + '/stream?limit=' + LIVE_LIMIT,
+      { headers: { Accept: 'text/event-stream' }, signal: ctl.signal });
     if (live.stream !== ctl) return;
     if (res.status === 401) { live.stream = null; await accountProbe(); return; }
     if (!res.ok) {
@@ -1071,4 +1150,48 @@ async function liveSend() {
   roomStatus(sent && sent.status === 'duplicate' ? 'That message was already sent to #' + slug + '.' : 'Sent to #' + slug + '.', 'good');
   live.stick = true;                  // what you sent scrolls into view
   if (slug === live.room) await liveLoad();
+}
+
+// ------------------------------------------------------------- wiring
+// The account, room and Manage controls' handlers: boot.js calls this on the full console and
+// hosted.js on the hosted page.
+function accountWire() {
+  $('account-mint').addEventListener('click', accountAction(accountMint));
+  $('account-room-form').addEventListener('submit', accountAction(accountCreateRoom));
+  $('account-join-room-form').addEventListener('submit', accountAction(accountJoinRoom));
+  $('account-signout').addEventListener('click', accountAction(accountSignOut));
+  $('account-room').addEventListener('change', function () { roomSelect($('account-room').value); });
+  $('room-refresh').addEventListener('click', roomAction(liveRefresh));
+  $('room-compose').addEventListener('submit', roomAction(liveSend));
+  $('room-body').addEventListener('input', liveEdited);
+  $('room-body').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) roomAction(liveSend)(ev);
+  });
+  $('room-to').addEventListener('input', liveEdited);
+  $('room-reply-cancel').addEventListener('click', function () { liveReply(null); });
+  function connectToggle() { connectDrawer($('connect-drawer').hidden); }
+  $('connect-open').addEventListener('click', connectToggle);
+  $('room-connect').addEventListener('click', connectToggle);
+  $('connect-close').addEventListener('click', function () { connectDrawer(false); });
+  $('room-manage').addEventListener('click', function () { manageDrawer(!manage.open); });
+  $('manage-close').addEventListener('click', function () { manageDrawer(false); });
+  $('manage-reload').addEventListener('click', manageAction(function () { return manageLoad(true); }));
+  $('manage-kind-email').addEventListener('click', function () { manageKind('email'); });
+  $('manage-kind-bearer').addEventListener('click', function () { manageKind('bearer'); });
+  $('manage-invite-history').addEventListener('change', manageHistory);
+  $('manage-invite-role').addEventListener('change', manageHistory);
+  $('manage-invite-form').addEventListener('submit', manageAction(manageInvite));
+  copyButton($('manage-invite-cli-copy'), 'manage-invite-cli');
+  copyButton($('manage-invite-link-copy'), 'manage-invite-link');
+  // The invite form opens on its safest choices: locked to an email, read and write, from now on.
+  $('manage-invite-role').value = 'read-write';
+  $('manage-invite-history').value = 'from-now';
+  manageKind('email');
+  manageHistory();
+  document.addEventListener('visibilitychange', liveWake);
+  window.addEventListener('pagehide', liveStreamStop);
+  copyButton($('account-npub-copy'), 'account-npub');
+  copyButton($('account-mcp-copy'), 'account-mcp');
+  copyButton($('account-cli-copy'), 'account-cli');
+  copyButton($('account-join-copy'), 'account-join');
 }

@@ -81,7 +81,7 @@ function sortedJson(value) {
 // relayAuthUrl is for a token whose holder dials the relay by another address; the
 // console never sets it, since it dials the relay by the name it signs NIP-42 with.
 function packInvite(o) {
-  if (!/^wss?:\/\/[^/?#]+$/.test(String(o.relay))) throw new Error('Use ws:// or wss:// followed by the relay’s hostname.');
+  if (!/^wss?:\/\/[^/?#]+(\/[A-Za-z0-9._~-]+)*$/.test(String(o.relay))) throw new Error('Use ws:// or wss:// followed by the relay’s hostname and its path, if any, with no trailing slash.');
   if (!HEX64.test(String(o.campaignKey))) throw new Error('The room key must contain 64 lowercase hex digits.');
   if (typeof o.code !== 'string' || o.code === '') throw new Error('The relay invite code is missing.');
   var bundle = { schema: 'cf.transport/1', relay: o.relay, campaign: roomSlug(o.campaign),

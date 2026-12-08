@@ -39,7 +39,6 @@ function viewerAction(fn) {
   };
 }
 function shortNpub(hex) { var n = npubOf(hex); return n.slice(0, 12) + '…' + n.slice(-4); }
-function shortSession(id) { return id.length > 12 ? id.slice(0, 10) + '…' : id; }
 
 // --------------------------------------------------------------- its own socket
 function viewerSend(message) {
@@ -171,7 +170,7 @@ async function viewerSignIn(method) {
     signer = extensionSigner(window.nostr);
   } else {
     if (!state.member || !state.signer) throw new Error('Sign in on the Relay tab first, or use a key here.');
-    if (url !== RELAY_URL) throw new Error('The Relay tab’s session signs in to ' + RELAY_URL + ' only.');
+    if (canonicalRelay(url) !== RELAY_URL) throw new Error('The Relay tab’s session signs in to ' + RELAY_URL + ' only.');
     signer = state.signer;
     borrowed = true;
   }
@@ -252,8 +251,8 @@ function viewerResume() {
 }
 // The Relay tab's session, offered where it signs in: this relay, by this name.
 function viewerOffer() {
-  var typed = String($('viewer-relay').value || '').trim().replace(/\/$/, '');
-  $('viewer-session').hidden = !(state.member && state.signer && typed === RELAY_URL);
+  var typed = String($('viewer-relay').value || '').trim();
+  $('viewer-session').hidden = !(state.member && state.signer && canonicalRelay(typed) === RELAY_URL);
 }
 async function viewerImportRings() {
   var status = $('viewer-import-status'), rings;
@@ -307,7 +306,7 @@ async function viewerLoad() {
     if (stale()) return;
   }
   // Group state is the relay's to sign; on its own origin the page knows the relay's key.
-  var relayKey = viewer.url === RELAY_URL ? state.relayKey : null;
+  var relayKey = canonicalRelay(viewer.url) === RELAY_URL ? state.relayKey : null;
   var membership = newestByD(await viewerVerified(await viewerQuery({ kinds: [ORG.KIND.GROUP_MEMBERS], '#p': [me] }), 'group roster', rejected), relayKey);
   if (stale()) return;
   var ids = new Set(membership.keys());
@@ -557,15 +556,6 @@ function viewerMeasure() {
   viewer.bodies.forEach(function (pair) {
     if (pair.body.dataset.open !== 'true' && pair.body.scrollHeight <= pair.body.clientHeight) pair.button.hidden = true;
   });
-}
-function viewerCopy(label, text) {
-  var b = el('button', label);
-  b.type = 'button';
-  b.addEventListener('click', function () {
-    navigator.clipboard.writeText(text).then(function () { b.textContent = 'Copied'; }, function () { b.textContent = 'Select & copy'; });
-  });
-  b.addEventListener('blur', function () { b.textContent = label; });
-  return b;
 }
 function viewerPost(m, j) {
   var who = ORG.senderOf(m), urgency = ORG.effectiveUrgency(m), li = el('li', undefined, 'post');

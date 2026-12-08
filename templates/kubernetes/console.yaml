@@ -8,7 +8,8 @@
 # its contents (kustomization.yaml), so a changed page is a changed pod template here.
 #
 # The page talks to the relay from the visitor's browser (wss:// and NIP-11 on this host),
-# never from this pod: the pod accepts Traefik only and opens no connection at all.
+# or, as the hosted page under a relay_path, to its own origin only; never from this pod: the
+# pod accepts Traefik only and opens no connection at all.
 apiVersion: apps/v1
 kind: Deployment
 metadata: { name: {{ console_name }}, namespace: {{ namespace }} }

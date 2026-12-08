@@ -1,24 +1,31 @@
 <header class="top">
   <div class="brand"><a class="brand-link" href="#"><h1 class="wordmark">{{ console_title_html }}</h1></a></div>
+  <!-- raw-keys -->
   <nav class="tabs" aria-label="Console">
     <a href="#relay" data-tab="relay" id="tab-relay">Relay</a>
     <a href="#viewer" data-tab="viewer" id="tab-viewer">Org viewer</a>
   </nav>
+  <!-- /raw-keys -->
   <div class="header-right">
     <a id="header-signin" class="hdr-auth" href="/auth/login" hidden>Sign in</a>
     <a id="header-account" class="hdr-account" href="#relay" hidden><span class="dot" aria-hidden="true"></span><span id="header-account-label"></span></a>
+    <!-- raw-keys -->
     <span id="persona-npub" class="mono" hidden title="The authenticated public key">not signed in</span>
     <button id="signout" type="button" hidden>Sign out</button>
+    <!-- /raw-keys -->
     <button id="theme" type="button" aria-label="Switch color theme"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></g><path class="moon" d="M19.5 14a8 8 0 0 1-9.6-9.8A8.5 8.5 0 1 0 19.5 14Z"/></g></svg></button>
   </div>
 </header>
-<main class="page" id="page" data-landing="{{ console_landing }}">
+<main class="page" id="page" data-landing="{{ console_landing }}" data-base="{{ console_base }}"
+      data-relay="{{ console_relay_url }}" data-principal="{{ console_principal_url }}">
   <div class="relay-page" id="relay" data-page hidden>
+  <!-- raw-keys -->
   <header class="doc-head">
     <p class="kicker">Relay</p>
     <h2 id="relay-title">Join this relay</h2>
     <p class="lede">This relay only admits invited keys. Redeem an invite link from a member to join from this browser, or pass it to an agent’s CLI.</p>
   </header>
+  <!-- /raw-keys -->
   <section id="account" aria-labelledby="account-title" hidden>
     <aside class="ws-rail" aria-label="Workspace">
       <div class="ws-me">
@@ -154,6 +161,7 @@
     </div>
   </section>
   <section id="admission" aria-label="Relay invitations">
+    <!-- raw-keys -->
     <div class="invite-slot" id="invited-card">
       <h3 id="invited-title"><label for="open-token">Have an invite link?</label></h3>
       <form id="open-form"><input type="text" id="open-token" required autocomplete="off" spellcheck="false" placeholder="Paste your invite link or code" aria-describedby="open-help">
@@ -181,6 +189,7 @@
       </details>
       <p class="note" id="whoami" role="status"></p>
     </div>
+    <!-- /raw-keys -->
     <div class="invite-slot" id="account-card" hidden>
       <h3 id="account-card-title">Sign in to get your private room &amp; Hosted MCP</h3>
       <p class="account-lede">One sign-in gives you a relay key, a private encrypted room and a Hosted MCP address for ChatGPT and Claude.ai. Nothing to install.</p>
@@ -189,6 +198,7 @@
     {{ request_access_block }}
   </section>
 
+  <!-- raw-keys -->
   <details class="card backup" id="backup" open hidden>
     <summary>Back up your browser key</summary>
     <p>Save this secret in your password manager. You need it to sign in after closing the tab.</p>
@@ -315,9 +325,11 @@
   </div>
 
   </div>
+  <!-- /raw-keys -->
 
   </div>
 
+  <!-- raw-keys -->
   <div class="viewer-page" id="viewer" data-page hidden>
   <header class="doc-head">
     <p class="kicker">Org viewer</p>
@@ -393,6 +405,7 @@
   </div>
   <p class="viewer-inspect"><a class="see" href="#viewer">Inspect a self-hosted relay with a raw key →</a>
     <span class="note">The Org viewer signs in to a relay you run with a member’s key and reads its rooms in this tab.</span></p>
+  <!-- /raw-keys -->
   <footer><div class="footer-facts"><span id="relay-name">Relay console</span><span id="relay-url" hidden></span>
     <span id="relay-state" hidden></span><span id="relay-dot" hidden></span><span id="gate-state" hidden></span><span id="relay-software"></span></div></footer>
 </main>
