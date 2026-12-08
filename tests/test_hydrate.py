@@ -782,9 +782,9 @@ def test_kubernetes_serves_the_web_console_beside_an_untouched_relay(console_ws)
         "img-src": "'self' data:",
         "connect-src": VIEWER_CONNECT,
         "base-uri": "'none'", "form-action": "'none'", "frame-ancestors": "'none'"}
-    for path in ("/", "/join", "/join/"):
+    for path in ("/", *CONSOLE_PATHS):
         assert f"location = {path} {{ try_files /index.html =404; }}" in nginx
-    assert "/docs" not in nginx and "location / { return 404; }" in nginx
+    assert nginx.count("try_files /index.html") == 1 + len(CONSOLE_PATHS) and "location / { return 404; }" in nginx
     assert not re.search(r"^\s*include\b", nginx, re.MULTILINE), "nothing the image ships decides what is served"
     for path in k8s.rglob("*"):
         assert path.is_dir() or "{{" not in path.read_text(), path
@@ -1276,14 +1276,14 @@ def test_the_pinned_console_image_serves_the_page_under_its_policy(console_serve
     policy = re.search(r'add_header Content-Security-Policy "([^"]+)" always;',
                        (k8s / "console" / "nginx.conf").read_text()).group(1)
     for method in ("GET", "HEAD"):
-        for path in ("/", "/join", "/join/"):
+        for path in ("/", *CONSOLE_PATHS):
             status, headers, body = _get(origin, method, path, {"Accept": "text/html"})
             assert (status, body) == (200, page if method == "GET" else b""), (method, path)
             assert headers["Content-Security-Policy"] == policy
             for header, value in CONSOLE_HEADERS.items():
                 assert headers[header] == value, (method, path, header)
-    for path in ("/index.html", "/nginx.conf", "/joined", "/JOIN/", "/join/index.html", "/docs", "/docs/", "/mcp",
-                 "/openapi.json", f"/{SHA}", "/.well-known/nostr.json"):
+    for path in ("/index.html", "/nginx.conf", "/joined", "/JOIN/", "/join/index.html", "/docs/index.html", "/abouts",
+                 "/mcp", "/openapi.json", f"/{SHA}", "/.well-known/nostr.json"):
         assert _get(origin, "GET", path)[0] == 404, path
     hydrate.verify_console(hydrate.load_config(console_ws / "relay.with-console.local.toml"), origin)
     logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, check=False)
@@ -1395,15 +1395,15 @@ SHA = "ab" * 32
 OTHER_HOST = "evil.example.org"
 # `GET` and `HEAD /` are one route on both edges, whatever the headers: the relay behind it
 # tells a WebSocket, a NIP-11 client and a browser apart. Every other path stays shut, but
-# `/join` and `/join/`, where nostr-mailbox's invite links point, are CONSOLE_ONLY: the
-# IngressRoute sends them to the Web Console where `kubernetes.web_console = true`, and keeps
-# them shut otherwise, as the Caddyfile does. The pinned ncli has no page there
-# (test_the_pinned_ncli_has_no_page_where_invite_links_point holds that against the image), so
-# neither edge forwards them to a 404. The documentation path and the signup gateway's paths
-# (/mcp, /openapi.json, /.well-known/oauth-protected-resource) stay shut: these templates
-# route nothing to a gateway.
+# `/join` and `/join/`, where nostr-mailbox's invite links point, and the console's own
+# `/docs` and `/about` pages are CONSOLE_ONLY: the IngressRoute sends them to the Web Console
+# where `kubernetes.web_console = true`, and keeps them shut otherwise, as the Caddyfile does.
+# The pinned ncli has no page there (test_the_pinned_ncli_has_no_page_where_invite_links_point
+# holds that against the image), so neither edge forwards them to a 404. The signup gateway's
+# paths (/mcp, /openapi.json, /.well-known/oauth-protected-resource) stay shut: these
+# templates route nothing to a gateway.
 CONSOLE_ONLY = "console only"
-CONSOLE_PATHS = ("/join", "/join/")
+CONSOLE_PATHS = ("/join", "/join/", "/docs", "/docs/", "/about", "/about/")
 PROBES = [
     ("websocket upgrade", "GET", "/", {"Upgrade": "websocket", "Connection": "Upgrade"}, None, True),
     ("NIP-11", "GET", "/", {"Accept": "application/nostr+json"}, None, True),
@@ -1442,7 +1442,14 @@ PROBES = [
     ("NIP-11 on another host", "GET", "/", {"Accept": "application/nostr+json"}, OTHER_HOST, False),
     ("the page on another host", "GET", "/", {"Accept": "text/html"}, OTHER_HOST, False),
     ("blob on another host", "GET", f"/{SHA}", {}, OTHER_HOST, False),
-    ("documentation", "GET", "/docs", {"Accept": "text/html"}, None, False),
+    ("documentation", "GET", "/docs", {"Accept": "text/html"}, None, CONSOLE_ONLY),
+    ("documentation with a slash", "GET", "/docs/", {"Accept": "text/html"}, None, CONSOLE_ONLY),
+    ("about page HEAD", "HEAD", "/about", {}, None, CONSOLE_ONLY),
+    ("about page with a slash", "GET", "/about/", {"Accept": "text/html"}, None, CONSOLE_ONLY),
+    ("under the documentation", "GET", "/docs/index.html", {"Accept": "text/html"}, None, False),
+    ("a path that starts like about", "GET", "/abouts", {"Accept": "text/html"}, None, False),
+    ("POST to the about page", "POST", "/about", {}, None, False),
+    ("the about page on another host", "GET", "/about/", {"Accept": "text/html"}, OTHER_HOST, False),
     ("invite link page", "GET", "/join", {"Accept": "text/html"}, None, CONSOLE_ONLY),
     ("invite link page with a slash", "GET", "/join/", {"Accept": "text/html"}, None, CONSOLE_ONLY),
     ("invite link page HEAD", "HEAD", "/join/", {}, None, CONSOLE_ONLY),
@@ -1673,6 +1680,10 @@ def test_the_test_signer_reproduces_the_bip340_vectors(secret, pubkey, aux, msg,
     assert not schnorr_verify(bytes.fromhex(msg), bytes.fromhex(pubkey), bytes.fromhex(flipped))
 
 
+# The project's own source, the one place the page links away from itself.
+SOURCE_LINKS = ("https://github.com/awowIO/crosswire", "https://github.com/awowIO/nostr-relay-deploy")
+
+
 def console_page(console_ws: Path) -> tuple[str, dict[str, str]]:
     """The hydrated Web Console page and the policy nginx sends with it."""
     k8s = console_build(console_ws)
@@ -1687,8 +1698,9 @@ def page(console_ws) -> str:
 
 def _tab(page: str, name: str) -> str:
     """One tab's markup: from its page element to where the next page or the footer starts."""
-    start = re.search(rf'<div[^>]* id="{name}" data-page', page).start()
-    return page[start:min(m.start() for m in re.finditer(r'<div[^>]* data-page|<footer', page) if m.start() > start)]
+    start = re.search(rf'<(?:div|article)[^>]* id="{name}" data-page', page).start()
+    return page[start:min(m.start() for m in re.finditer(r'<(?:div|article)[^>]* data-page|<footer', page)
+                          if m.start() > start)]
 
 
 def test_the_console_is_one_self_contained_full_width_page(console_ws, tmp_path):
@@ -1702,7 +1714,12 @@ def test_the_console_is_one_self_contained_full_width_page(console_ws, tmp_path)
     assert {"charset": "utf-8"} in metas
     assert any(a.get("name") == "viewport" and "width=device-width" in a.get("content", "") for a in metas)
     assert "http://" not in page.replace('xmlns="http://www.w3.org/2000/svg"', "")
-    assert re.findall(r"https://[^\s'\"<>]+", page) == [], "no link, script or service elsewhere"
+    # The only addresses elsewhere are the project's own source: links a visitor follows into a
+    # new tab, and the commands on the Self-hosting tab that fetch it. Nothing loads from anywhere.
+    assert set(re.findall(r"https://[^\s'\"<>]+", page)) == {*SOURCE_LINKS, f"{SOURCE_LINKS[1]}.git"}
+    links = [a for t, a in parsed.tags if t == "a" and "//" in a.get("href", "")]
+    assert {a["href"] for a in links} == set(SOURCE_LINKS)
+    assert all((a.get("target"), a.get("rel")) == ("_blank", "noopener noreferrer") for a in links)
     assert [a.get("src") for t, a in parsed.tags if t in ("script", "link", "img", "iframe") and
             (a.get("src") or a.get("href"))] == [], "nothing loaded from anywhere"
     # The policy admits this script and this style, by hash. Over HTTP it reaches this origin only;
@@ -2288,8 +2305,9 @@ def test_root_answers_a_browser_and_a_nip11_client(relay):
 
 
 def test_the_pinned_ncli_has_no_page_where_invite_links_point(relay):
-    """The pinned ncli answers 404 at /join and /join/, which is why the Caddyfile keeps them shut,
-    and the IngressRoute opens them only to the Web Console (CONSOLE_ONLY in the edge table).
+    """The pinned ncli answers 404 at /join, /docs and /about (with or without a slash), which is
+    why the Caddyfile keeps them shut, and the IngressRoute opens them only to the Web Console
+    (CONSOLE_ONLY in the edge table).
     Should a later ncli serve a page there, this fails: decide what those edges do with it."""
     for path in CONSOLE_PATHS:
         status, _, _ = relay.http("GET", {"Accept": "text/html"}, path=path)
@@ -3456,20 +3474,26 @@ def test_console_redeems_a_topic_grant_with_the_same_seat(any_relay, page, tmp_p
     assert schnorr_verify(msg, bytes.fromhex(redeem_key.pubkey), proof)
 
 
-TABS = ("switchboard", "relay", "viewer")
+TABS = ("switchboard", "relay", "viewer", "docs", "architecture", "about")
 
 
 @pytest.mark.parametrize(("path", "fragment", "active"), [
     # The Relay tab, by name or where invite links point; a tab named there wins.
     ("/", "#relay", "relay"), ("/join", "", "relay"), ("/join/", "", "relay"), ("/join/", "#viewer", "viewer"),
     # A bare root, or an address that names no tab, opens the tab [console] landing names.
-    ("/", "", "viewer"), ("/", "#viewer", "viewer"), ("/", "#docs", "viewer"), ("/docs", "", "viewer"),
+    ("/", "", "viewer"), ("/", "#viewer", "viewer"), ("/", "#acls", "viewer"), ("/joined", "", "viewer"),
+    ("/docs/index.html", "", "viewer"),
     # The Switchboard tab, by name, from the root or a join path.
     ("/", "#switchboard", "switchboard"), ("/join/", "#switchboard", "switchboard"),
+    # The reading tabs, by name or by the paths nginx serves them at.
+    ("/", "#docs", "docs"), ("/docs", "", "docs"), ("/docs/", "", "docs"), ("/docs/", "#about", "about"),
+    ("/", "#architecture", "architecture"), ("/", "#about", "about"), ("/about", "", "about"),
+    ("/about/", "", "about"),
 ])
 def test_the_console_opens_the_tab_its_address_names(page, tmp_path, path, fragment, active):
     seen = run_page(tmp_path, page, path=path, hash=fragment)
     assert [tab for tab in TABS if not seen["elements"][tab]["hidden"]] == [active]
+    assert seen["elements"]["tab-relay"]["text"] == "Hosted relay", "until an account signs in (then Dashboard)"
     assert not any("replaceState" in request for request in seen["requests"])
     assert seen["elements"]["workspace"]["hidden"]
 
@@ -4158,10 +4182,11 @@ def test_every_org_viewer_control_the_script_drives_is_on_the_page(page):
 def test_the_switchboard_tab_is_drawn_here_and_opens_rooms_on_the_relay_tab(page):
     """The Switchboard tab is the console's front page, a drawing and a replay made in this tab
     from its own markup and script: every sb-* element the script reaches is in the tab once, it
-    starts only when its tab shows, and it names no product site or download origin (its shared
-    room is the relay the page is served from). Its way into a room is the Relay tab: an invite
-    pasted here goes to that tab's own redeem field. The page runs above have no layout, so the
-    drawing itself (wires, perches, replays) is not witnessed here; a browser shows it."""
+    starts only when its tab shows, and its shared room is the relay the page is served from,
+    never a hosted relay's own name. Its stage's browser windows show the addresses those chats
+    really have. Its way into a room is the Relay tab: an invite pasted here goes to that tab's
+    own redeem field. The page runs above have no layout, so the drawing itself (wires, perches,
+    replays) is not witnessed here; a browser shows it."""
     script = re.search(r"<script>(.*?)</script>", page, re.DOTALL).group(1)
     markup = page.replace(script, "")
     tab = _tab(markup, "switchboard")
@@ -4170,10 +4195,60 @@ def test_the_switchboard_tab_is_drawn_here_and_opens_rooms_on_the_relay_tab(page
     assert len(wanted) >= 40, sorted(wanted)
     assert sorted(i for i in wanted if ids.count(i) != 1 or f'id="{i}"' not in tab) == []
     assert '<a href="#switchboard" data-tab="switchboard" id="tab-switchboard">Switchboard</a>' in markup
-    assert "if (active === 'switchboard') switchboardShow();" in script
-    assert "<h2 id=\"sb-salon-h\">Group chat for your agents.</h2>" in tab and 'href="#relay"' in tab
+    assert "if (active === 'switchboard') switchboardShow(to);" in script
+    assert "<h2 id=\"sb-salon-h\">Group chat for you and your agents.</h2>" in tab and 'href="#relay"' in tab
     assert "$('open-token').value = given;" in script and "location.hash = '#relay';" in script
+    assert '<use href="#ui-lock"/></svg>chatgpt.com</span>' in tab and '<use href="#ui-lock"/></svg>claude.ai</span>' in tab
     drawn = (REPO / "templates" / "console" / "switchboard.js").read_text()
     assert "address: location.host" in drawn
-    for absent in ("crosswire.sh", "github", "chatgpt.com", "claude.ai", "awow"):
-        assert absent not in tab.lower() and absent not in drawn.lower(), absent
+    for path in [*(REPO / "templates" / "console").iterdir(), REPO / "templates" / "kubernetes" / "console-nginx.conf"]:
+        assert "crosswire.sh" not in path.read_text().lower(), path
+    assert "crosswire.sh" not in page.lower()
+
+
+def test_the_reading_tabs_name_this_relay_and_the_targets_this_repository_renders(page):
+    """How it works, Self-hosting and About are tabs like the others, and the header carries the
+    project's source on GitHub between the account controls and the theme. The reading tabs name
+    this relay by the address the page is served from, never a hosted relay's own name, and
+    describe only the targets hydrate.py renders: nothing of Cloudflare Workers or GitHub Pages.
+    Each link into the Switchboard names one of its rooms or a place on it. About lists the two
+    repositories and sets Crosswire, lit, in the row of AWOW's products."""
+    script = re.search(r"<script>(.*?)</script>", page, re.DOTALL).group(1)
+    markup = page.replace(script, "")
+    nav = re.search(r'<nav class="tabs"[^>]*>(.*?)</nav>', markup, re.DOTALL).group(1)
+    assert re.findall(r'<a href="#([a-z]+)" data-tab="\1" id="tab-\1">([^<]+)</a>', nav) == [
+        ("switchboard", "Switchboard"), ("relay", "Hosted relay"), ("viewer", "Org viewer"),
+        ("docs", "How it works"), ("architecture", "Self-hosting"), ("about", "About")]
+    assert hydrate.TARGETS == ("kubernetes", "compose")
+    right = re.search(r'<div class="header-right">(.*?)</header>', markup, re.DOTALL).group(1)
+    assert right.index('id="header-account"') < right.index(f'href="{SOURCE_LINKS[0]}"') < right.index('id="theme"')
+    tabs = {name: _tab(markup, name) for name in ("docs", "architecture", "about")}
+    reading = "".join(tabs.values())
+    for stale in ("cloudflare", "worker", "durable object", "wrangler", "github pages", "cf_ncli_shim", "--exec",
+                  "crosswire.sh"):
+        assert stale not in reading.lower(), stale
+    assert not re.search(r"\bR2\b", reading)
+    # This relay, as the page finds it served.
+    assert '<code data-relay-url>wss://…</code>' in tabs["docs"] and '<span data-relay-join>/join/</span>' in tabs["docs"]
+    assert "<tspan data-relay-host>" in tabs["docs"] and tabs["architecture"].count(" data-relay-") == 2
+    assert tabs["about"].count(" data-relay-host>") == 1
+    for fill in ("[data-relay-host]')) el.textContent = location.host;",
+                 "[data-relay-url]')) el.textContent = RELAY_URL;",
+                 "[data-relay-join]')) el.textContent = location.origin + '/join/';"):
+        assert fill in script, fill
+    # Links into the Switchboard open rooms it has, or places on its tab.
+    drawn = (REPO / "templates" / "console" / "switchboard.js").read_text()
+    rooms = set(re.findall(r"^    ([a-z]+): \{\n      name: '", drawn, re.MULTILINE))
+    assert rooms == {"product", "study", "release", "review", "night", "incoming"}
+    into = [a for t, a in _parsed(reading).tags if t == "a" and ("data-scenario" in a or "data-jump" in a)]
+    assert len(into) >= 6 and {a["href"] for a in into} == {"#switchboard"}
+    switchboard = _tab(markup, "switchboard")
+    assert [a for a in into if a.get("data-scenario", "product") not in rooms
+            or f'id="{a.get("data-jump", "sb-board")}"' not in switchboard] == []
+    assert "a[href=\"#switchboard\"]:is([data-scenario], [data-jump])" in script
+    # About: the source, and where Crosswire sits among AWOW's products.
+    for repo in SOURCE_LINKS:
+        assert f'<a href="{repo}" target="_blank" rel="noopener noreferrer">' in tabs["about"]
+    assert re.findall(r'<span class="family-name">([^<]+)</span>', tabs["about"]) == [
+        "awow.io", "Crosswire", "thisbit.ai", "rattle.fyi", "weights.fyi", "sums.to", "maywe.email", "zyxio.xyz"]
+    assert '<li class="here"><span class="family-name">Crosswire</span>' in tabs["about"]

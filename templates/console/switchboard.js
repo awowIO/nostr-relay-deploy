@@ -4,12 +4,13 @@
 // setup for each agent; and the way into a room, which is the Relay tab. Nothing here reads from
 // or sends to the relay: every figure, line and message is drawn and played in this tab, and it
 // builds its nodes one by one, never from markup. It starts on the first frame after its tab
-// first shows, when the board has a size to wire.
+// first shows, when the board has a size to wire. A link from another tab may ask it to open
+// one of its rooms ({ scenario }) or go to a place on it ({ jump }).
 var switchboard = null;
-function switchboardShow() {
+function switchboardShow(to) {
   requestAnimationFrame(function () {
     if (!switchboard) switchboard = switchboardStart();
-    switchboard.show();
+    switchboard.show(to);
   });
 }
 
@@ -1358,14 +1359,17 @@ function switchboardStart() {
     },
   };
 
+  // In-page jumps scroll by hand: the address names tabs, not places on a tab.
+  function jumpTo(id) {
+    const target = $(id);
+    target.scrollIntoView({ behavior: still() ? 'auto' : 'smooth', block: 'start' });
+    if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+    target.focus({ preventScroll: true });
+  }
   page.addEventListener('click', e => {
-    // In-page jumps scroll by hand: the address names tabs, not places on a tab.
     const jump = e.target.closest('[data-jump]');
     if (jump) {
-      const target = document.getElementById(jump.dataset.jump);
-      target.scrollIntoView({ behavior: still() ? 'auto' : 'smooth', block: 'start' });
-      if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
-      target.focus({ preventScroll: true });
+      jumpTo(jump.dataset.jump);
       return;
     }
     const t = e.target.closest('[data-act]');
@@ -1446,7 +1450,15 @@ function switchboardStart() {
   }, { threshold: 0.35 }).observe($('sb-map-scroll'));
   STILL.addEventListener('change', () => { if (still() && X.on) finishExchange(); wake(); });
   return {
-    // The tab shows again: its seams and board take the page's width as it is now.
-    show() { layout(); wake(); },
+    // The tab shows again: its seams and board take the page's width as it is now. Asked for
+    // a room, the board turns to it and comes into view; asked for a place, the page goes there.
+    show(to) {
+      layout();
+      wake();
+      if (to && Object.hasOwn(SCENARIOS, to.scenario || '')) {
+        acts.topology({ id: to.scenario });
+        $('sb-board').scrollIntoView({ behavior: still() ? 'auto' : 'smooth', block: 'start' });
+      } else if (to && to.jump && page.contains($(to.jump))) jumpTo(to.jump);
+    },
   };
 }

@@ -712,7 +712,7 @@ _ROOT_ROUTES_WITH_CONSOLE = f"""\
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{relay}}, port: 5500 }}}}]
-- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && ((Path(`/`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}) || Path(`/join`) || Path(`/join/`))'
+- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && ((Path(`/`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}) || Path(`/join`) || Path(`/join/`) || Path(`/docs`) || Path(`/docs/`) || Path(`/about`) || Path(`/about/`))'
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{console}}, port: {{port}} }}}}]"""

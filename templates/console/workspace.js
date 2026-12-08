@@ -89,7 +89,7 @@ function renderAccount() {
   $('header-signin').hidden = !me || inside;
   $('header-signin').setAttribute('href', loginHref);
   $('header-account').hidden = !inside;
-  $('tab-relay').textContent = inside ? 'Dashboard' : 'Relay';
+  $('tab-relay').textContent = inside ? 'Dashboard' : 'Hosted relay';
   $('tab-viewer').hidden = !!me;
   $('viewer-hosted').hidden = !inside;
   $('viewer-signin-title').textContent = inside ? 'Inspect a self-hosted relay' : 'Sign in to your relay';
