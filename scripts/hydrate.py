@@ -79,7 +79,7 @@ CONSOLE_DIR = TEMPLATES / "console"
 CONSOLE_BODY = "body.html"
 CONSOLE_STYLE = "style.css"
 CONSOLE_SCRIPTS = ("core.js", "ui.js", "nm1.js", "secp256k1.js", "org-engine.js", "member.js", "workspace.js",
-                   "viewer.js", "boot.js")
+                   "viewer.js", "switchboard.js", "boot.js")
 # The hosted page, which a relay under a path of a company origin (`relay_path`) serves instead:
 # the signed-in workspace and nothing that takes, reads or keeps a secret key or a room key. Its
 # body is body.html without the regions between RAW_KEYS lines, and its script these files only.
@@ -328,7 +328,7 @@ _HTTPS_ORIGIN = r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z](?:[a-z0-9-
 _SCRIPT_URL = re.compile(rf"(?P<origin>{_HTTPS_ORIGIN})/[A-Za-z0-9._~%/+-]*")
 _LINK_URL = re.compile(rf"{_HTTPS_ORIGIN}(?:/[A-Za-z0-9._~%/+-]*)?(?:\?[A-Za-z0-9._~%/+=&-]*)?"
                        r"|mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
-LANDINGS = ("relay", "viewer")
+LANDINGS = ("switchboard", "relay", "viewer")
 _EXTRA_SCRIPT_KEYS = ("src", "origins", "frame_origins")
 
 
@@ -766,7 +766,7 @@ def console_html(parts: dict[str, str], console: dict[str, Any], relay_name: str
     loaded = f'<script src="{html.escape(extra["src"])}" defer></script>' if extra else ""
     return ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-            '<meta name="color-scheme" content="light dark">\n'
+            '<meta name="color-scheme" content="light">\n'
             f'<meta name="referrer" content="no-referrer">\n<title>{html.escape(title)}</title>\n'
             f'<style>{parts["style"]}</style>\n</head>\n<body>{body}'
             f'<script>{parts["script"]}</script>{loaded}\n</body>\n</html>\n')
@@ -780,15 +780,18 @@ def console_policy(parts: dict[str, str], console: dict[str, Any], *, hosted: bo
     """The Content-Security-Policy nginx sends with the page: its own script and style by hash,
     images from itself, the relays the Org viewer dials (none on the hosted page, which connects
     to its own origin only), and the origins [console] extra_script names (script, style, font,
-    image and connect sources; its frame origins as frames)."""
+    image and connect sources; its frame origins as frames). With an extra script, images may
+    also be blob: URLs, the in-memory images such a script draws (a review widget's screenshot)
+    and shows on this page; they come from no origin."""
     extra = console["extra_script"]
     origins = "".join(f" {o}" for o in extra["origins"]) if extra else ""
+    blobs = " blob:" if extra else ""
     relays = "" if hosted else f" {VIEWER_RELAYS}"
     directives = [
         "default-src 'none'",
         f"script-src {_sha256_source(parts['script'])}{origins}",
         f"style-src {_sha256_source(parts['style'])}{origins}",
-        f"img-src 'self' data:{origins}",
+        f"img-src 'self' data:{blobs}{origins}",
         f"connect-src 'self'{relays}{origins}",
     ]
     if extra:
@@ -806,8 +809,8 @@ def console_policy(parts: dict[str, str], console: dict[str, Any], *, hosted: bo
 # `GET`/`HEAD /` on the IngressRoute. With the relay alone behind it, one route: ncli tells a
 # WebSocket, a NIP-11 client and a browser apart. With the Web Console beside it, two: a
 # WebSocket upgrade and any Accept naming NIP-11's type (ncli answers a list of types 400)
-# reach the relay; a browser at `/` or a join path reaches the console. The two rules exclude
-# each other.
+# reach the relay; a browser at `/`, a join path or one of the console's own pages (/docs,
+# /managed, /about) reaches the console. The two rules exclude each other.
 _UPGRADE = "HeaderRegexp(`Upgrade`, `(?i)^websocket$`)"
 _NIP11 = "HeaderRegexp(`Accept`, `(?i)application/nostr\\+json`)"
 _ROOT_ROUTE = """\
@@ -820,7 +823,7 @@ _ROOT_ROUTES_WITH_CONSOLE = f"""\
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{relay}}, port: 5500 }}}}]
-- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && ((Path(`/`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}) || Path(`/join`) || Path(`/join/`))'
+- match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && ((Path(`/`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}) || Path(`/join`) || Path(`/join/`) || Path(`/docs`) || Path(`/docs/`) || Path(`/managed`) || Path(`/managed/`) || Path(`/about`) || Path(`/about/`))'
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{console}}, port: {{port}} }}}}]"""

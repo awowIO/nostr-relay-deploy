@@ -329,6 +329,14 @@ function facts(info) {
   $('gate-state').textContent = gated ? 'invite-only' : 'unconfirmed';
   $('rooms-status').textContent = (info.supported_nips || []).includes(29) ? 'NIP-29 rooms' : 'NIP-29 not advertised';
 }
+function relaySoftwareLabel(info) {
+  var sw = String(info.software || '').trim();
+  if (/^(?:git\+)?https?:\/\//i.test(sw)) {
+    sw = sw.replace(/\.git$/i, '').replace(/\/+$/, '').split('/').pop() || '';
+  }
+  var ver = String(info.version || '').trim().split('+')[0];
+  return [sw, ver].filter(Boolean).join(' ');
+}
 async function readInfo() {
   var r = await fetch('/', { headers: { Accept: 'application/nostr+json' } });
   if (!r.ok) throw new Error('NIP-11 answered HTTP ' + r.status);
@@ -336,7 +344,10 @@ async function readInfo() {
   state.relayKey = info.self || info.pubkey || null;
   const name = info.name || 'Relay console';
   $('relay-name').textContent = name.startsWith(location.host + ' · ') ? location.host : name;
-  $('relay-software').textContent = [info.software, info.version].filter(Boolean).join(' ');
+  var swEl = $('relay-software');
+  swEl.textContent = relaySoftwareLabel(info);
+  var rawSw = [info.software, info.version].filter(Boolean).join(' ');
+  if (rawSw) swEl.title = rawSw;
   $('relay-state').textContent = 'online';
   facts(info);
 }

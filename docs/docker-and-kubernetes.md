@@ -89,8 +89,8 @@ repository root unless a step names another directory.
    dropping a socket.
 
    The console needs `[console]` in the configuration. `title` names its header and page
-   (`""` shows `relay_name`), and `landing` is the tab a bare address opens (`"viewer"` or
-   `"relay"`). `request_access_url` (`""` for none) shows a visitor without an invite where
+   (`""` shows `relay_name`), and `landing` is the tab a bare address opens (`"viewer"`,
+   `"relay"` or `"switchboard"`). `request_access_url` (`""` for none) shows a visitor without an invite where
    to ask for one: an `https://` URL or a `mailto:` address. `extra_script` (`{}` for none)
    loads one more script, `{ src = "https://…", origins = [...], frame_origins = [...] }`.
    Its `origins` must include the origin of `src`, and they are added to the policy's script,
@@ -113,7 +113,8 @@ repository root unless a step names another directory.
    that these routes leave out.
 
    With `web_console = true` and a path, the console serves the hosted page at `/wire`,
-   `/wire/`, `/wire/join` and `/wire/join/` (nginx still serves `/`, `/join` and `/join/`). It is
+   `/wire/`, `/wire/join` and `/wire/join/` (nginx still serves `/`, `/join` and `/join/`). It has
+   no tabs, so the full console's `/docs`, `/managed` and `/about` stay shut under the path. It is
    assembled from `core.js`, `ui.js`, `workspace.js` and `hosted.js` only, and from `body.html`
    without the regions between `<!-- raw-keys -->` and `<!-- /raw-keys -->`. The page shows the
    signed-in workspace and never takes, reads or keeps a secret key or a room key. It asks its

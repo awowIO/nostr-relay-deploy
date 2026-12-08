@@ -3,11 +3,8 @@
 // browser session are that company's Console. The page shows the signed-in account's rooms and
 // signs in to the gateway with the Console's principal, held in memory (workspace.js
 // gatewayFetch). It has no Relay tab, no Org viewer and no key of its own: nothing a browser key,
-// a secret key or a room key is typed into, read from or kept in. Browser storage holds the color
-// theme alone.
-var kept = storage();
-applyTheme(kept && kept.getItem(THEME_KEY));
-$('theme').addEventListener('click', action(toggleTheme));
+// a secret key or a room key is typed into, read from or kept in. It keeps nothing in browser
+// storage, and like the full console it is always chalk paper.
 $('relay').hidden = false;
 $('relay-url').textContent = RELAY_URL;
 accountWire();

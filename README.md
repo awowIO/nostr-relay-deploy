@@ -56,7 +56,8 @@ relay from the visitor's browser and keeps every key in the tab.
 `[console]` is the page's only seam. `title` names the header and the page (empty shows
 `relay_name`), `landing` picks the tab a bare address opens, `request_access_url` adds a
 "Need an invite?" link, and `extra_script` loads one more script whose origins, and no
-others, the page's Content-Security-Policy admits. The page's own script and style are
+others, the page's Content-Security-Policy admits (with the `blob:` images such a script
+draws). The page's own script and style are
 admitted by SHA-256, which `hydrate.py` computes when it assembles `templates/console/`.
 
 ## A relay under a path
@@ -75,10 +76,11 @@ the blob's public address with the path. Without one, `publicURL` stays `""` and
 derives it from the relay's host.
 
 With `web_console = true` and a path, the console is the hosted page: the signed-in
-workspace, without the Relay tab's key and invite forms or the Org viewer. No secret key or
-room key is typed into, read from or kept in the browser on that origin. The page asks its
-origin for a principal at `[console] principal_url`, a path on the same origin such as
-`/api/v1/principal`, and its Content-Security-Policy lets it connect to that origin only.
+workspace, without the other tabs, the Rooms tab's key and invite forms or the Org viewer. No
+secret key or room key is typed into, read from or kept in the browser on that origin. The
+page asks its origin for a principal at `[console] principal_url`, a path on the same origin
+such as `/api/v1/principal`, and its Content-Security-Policy lets it connect to that origin
+only.
 
 Blob downloads are members-only, but ncli marks them `public, max-age=31536000,
 immutable`, which lets a shared cache keep one. Both edges replace that header with
@@ -124,6 +126,7 @@ mailbox commands for a workstation in both, see
 - **Docker and Kubernetes** — Start a Compose stack with Caddy, or deploy and verify a single-writer StatefulSet behind Traefik. [Self-hosted deployment](docs/docker-and-kubernetes.md)
 - **Relay behavior** — Routes, member-issued invites, private groups and client compatibility. [Relay protocol and onboarding](docs/relay-protocol.md)
 - **Signup and Hosted MCP gateway** — Let people sign in with your OpenID Connect provider and get a relay key, a private room and an MCP endpoint, beside a Kubernetes relay. [Gateway](gateway/README.md)
+- **Managed and Azure BYOC** — Where the line runs between a control plane and a relay in the customer's own Azure subscription, with a Container Apps starter. [Managed and Azure BYOC relays](docs/managed-azure-byoc.md)
 
 ## Keeping settings out of Git
 

@@ -166,7 +166,7 @@ function renderAccount() {
   $('header-signin').setAttribute('href', loginHref);
   $('header-account').hidden = !inside;
   if (!HOSTED) {                           // the hosted page has no tabs and no Org viewer
-    $('tab-relay').textContent = inside ? 'Dashboard' : 'Relay';
+    $('tab-relay').textContent = inside ? 'Dashboard' : 'Rooms';
     $('tab-viewer').hidden = !!me;
     $('viewer-hosted').hidden = !inside;
     $('viewer-signin-title').textContent = inside ? 'Inspect a self-hosted relay' : 'Sign in to your relay';

@@ -1,21 +1,10 @@
-// The page's own furniture, shared by the full console and the hosted page: the color theme (the
-// one thing this file keeps in browser storage), copy buttons and short labels. Nothing here holds
-// or reads a key.
+// The page's own furniture, shared by the full console and the hosted page: browser storage, copy
+// buttons and short labels. Nothing here holds or reads a key, and nothing here writes to storage.
+// The page is always chalk paper: the full console's boot clears THEME_KEY, an older stored
+// preference, so browsers that kept one open on chalk paper too.
 var THEME_KEY = 'nostr-relay-deploy/theme';
 function storage() {
   try { return window.localStorage; } catch (err) { log('Browser storage is unavailable. ' + err.message, 'bad'); return null; }
-}
-function applyTheme(theme) {
-  if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
-  else delete document.documentElement.dataset.theme;
-}
-function toggleTheme() {
-  var set = document.documentElement.dataset.theme;
-  var dark = set ? set === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
-  var next = dark ? 'light' : 'dark';
-  applyTheme(next);
-  var store = storage();
-  if (store) store.setItem(THEME_KEY, next);
 }
 function copier(id) {
   return function (ev) {
