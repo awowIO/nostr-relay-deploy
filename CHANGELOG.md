@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The gateway enrolls its signed-in people in a Thisbit review: with `THISBIT_IDENTITY_SECRET` and
+  `THISBIT_SITE_KEY` (and optionally `THISBIT_SITE_ID`), `GET /api/thisbit-identity` signs a
+  15-minute host assertion for the browser's account that Thisbit's `verify` admits, and
+  `[console] extra_script.identity_url` puts `data-identity-url` on the widget's tag.
+- The hosted page on a company origin is Crosswire: its own title and mark, a crumb back to the
+  workspace at the origin's root, a quiet account pill, and a sign-in card that says which of
+  signed out, refused or unavailable it is (with Try again), never a bare 401.
+- A gateway under a base path keeps every redirect under it: the base is the request's ASGI
+  `root_path`, so `/wire/api/me/` redirects to `/wire/api/me` (it went to the origin's `/api/me`),
+  and `/wire/auth/login` sends a browser to the hosted page at `/wire/`.
 - `docs/managed-azure-byoc.md` specifies the managed and Azure BYOC tiers: the trust boundary
   between a control plane and a relay in the customer's subscription (AKS StatefulSet preferred,
   reusing `--target kubernetes`, or a dedicated Azure Linux VM with an encrypted Managed Disk),

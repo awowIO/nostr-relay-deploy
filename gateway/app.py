@@ -4,6 +4,8 @@
     GET  /healthz                                    {ok: true}
     GET  /.well-known/oauth-protected-resource[/mcp] RFC 9728: /mcp and who signs in for it
     GET  /auth/login                                 302 to the provider, PKCE S256 + state + nonce
+                                                     (303 to <base>/ on the Console's origin, whose
+                                                     sign-in is the Console's)
     GET  /auth/callback                              code → tokens → ID token checked → account
                                                      provisioned → cw_session → 302 /#relay; or
                                                      a page saying why not, with Try again
@@ -11,6 +13,9 @@
     GET  /auth/logout                                a page whose button posts the logout
     GET  /api/me                                     the console's account panel; each room with
                                                      keeper, role, epoch and held_epochs
+    GET  /api/thisbit-identity                       {identity}: a short-lived Thisbit host assertion
+                                                     for the signed-in account, when THISBIT_IDENTITY_SECRET
+                                                     and THISBIT_SITE_KEY are set (gateway/thisbit.py)
     POST /api/rooms        {slug}                    a new private room
     POST /api/rooms/join   {token}                   a room joined from another keeper's invite
                                                      (410 one its keeper cancelled, 403 one minted
@@ -46,8 +51,9 @@ runs; behind a tenant edge, it also carries that edge's attestation (gateway/per
 request then acts for that origin alone, its own origin below. On PUBLIC_ORIGIN with PUBLIC_PATH
 (e.g. /wire on a company origin whose root is the Console's), every route above is under that path,
 the RFC 9728 metadata is at /.well-known/oauth-protected-resource<PUBLIC_PATH>/mcp, and anything
-else is 404; there the /auth routes and cookies do not exist, and a browser's credential is the
-Console's principal, a bearer on /api (gateway/principal.py). Its account is keyed on the principal's
+else is 404; there the /auth routes and cookies do not exist (GET /auth/login only sends a browser on
+to the hosted page at <PUBLIC_PATH>/), and a browser's credential is the Console's principal, a bearer
+on /api (gateway/principal.py). Its account is keyed on the principal's
 `account_id`: the first one takes over the one account a provider sign-in made with its address,
 or makes one (store.Store.principal_sub). A provider bearer reaches the account its `sub` made, or
 the principal-made account it is linked to (store.Store.bearer_sub).
@@ -152,6 +158,7 @@ from .principal import ACCOUNT_PREFIX, Principal, PrincipalRefused
 from .provisioning import Provisioner, not_a_member, npub, refused_membership
 from .room_watch import RoomWatch
 from .store import QuotaExceeded, Room, Sealer, Store, User
+from .thisbit import ASSERTION_LIFETIME_S, IdentityRefused
 
 log = logging.getLogger("gateway")
 
@@ -561,6 +568,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         room_slots.cap = settings.room_streams_per_user
         log.info("per account: %d live room streams (MAX_ROOM_STREAMS_PER_USER), %d MCP sessions and GET /mcp "
                  "streams (MAX_MCP_SESSIONS_PER_USER); homes in %s", room_slots.cap, sessions.cap, settings.homes_dir)
+        if settings.thisbit is not None:
+            log.info("Thisbit host identity on: GET /api/thisbit-identity signs the signed-in account for site %s "
+                     "(aud %s), each identity for at most %d s and never past its session", settings.thisbit.site_key,
+                     settings.thisbit.site_id or "unset", ASSERTION_LIFETIME_S)
         loop, opened = asyncio.get_running_loop(), asyncio.Event()
         sessions.opened = partial(loop.call_soon_threadsafe, opened.set)
         sweeper = loop.create_task(sweep_sessions(opened))
@@ -895,8 +906,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/auth/login")
     async def login(request: Request):
         """A sign-in at the origin asked: the provider returns to that origin's /auth/callback,
-        where the state cookie this sets (host-only) is sent back. Not on the Console's origin."""
-        cookie_routes_only(request)
+        where the state cookie this sets (host-only) is sent back. On the Console's origin the
+        sign-in is the Console's: a browser that comes here (an old link, a bookmark, a client that
+        names `<base>/auth/login`) is sent to the hosted page at `<base>/`, which takes it to the
+        Console's sign-in and back. That sets no cookie and starts nothing here."""
+        if embedded(request):
+            return RedirectResponse(f"{base(request)}/", status_code=303, headers=NO_STORE)
         now = time.time()
         state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         verifier_text, challenge = pkce_pair()
@@ -1084,6 +1099,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.cookies.get(session_cookie):
             forget(response, session_cookie, "/")
         return response
+
+    def credential_expiry(request: Request) -> int | None:
+        """When the request's browser credential stops vouching for its account: the Console
+        principal's `exp` on the Console's origin, else the session cookie's (the ID token's)."""
+        if embedded(request):
+            held = principal_of(request)
+            return None if held is None else held.expires_at
+        session = codec.decode(request.cookies.get(session_cookie), now=time.time())
+        return session["exp"] if session is not None else None
+
+    @app.get("/api/thisbit-identity")
+    async def thisbit_identity(request: Request):
+        """The browser's account as a Thisbit signed-in reviewer (gateway/thisbit.py): `{identity}`,
+        a short-lived HS256 assertion a Thisbit widget reads from its page's `data-identity-url` and
+        joins with. The account is the one the request's own credential names, checked as every
+        browser read is: the session cookie (on a private gateway, its admission too), or on the
+        Console's origin the principal. A GET without the console's request header, since the widget
+        sends none; a request a browser marks as from another site (Sec-Fetch-Site) is refused, the
+        answer is never cached and no other site may embed it. 404 while the route is off, 401
+        signed out, 422 for an account Thisbit would refuse (no usable name)."""
+        if settings.thisbit is None:
+            raise ApiError("not_found", f"Thisbit review is off on {here(request)}: this gateway signs no Thisbit "
+                           "identity without THISBIT_IDENTITY_SECRET and THISBIT_SITE_KEY.", status=404)
+        fetch_site = request.headers.get("sec-fetch-site")
+        if fetch_site is not None and fetch_site not in ("same-origin", "none"):
+            raise ApiError("cross_site", "A Thisbit identity is handed to pages of this origin only.", status=403)
+        user = await signed_in(request)
+        expires = await blocking(credential_expiry, request) if user is not None else None
+        if user is None or expires is None:
+            raise ApiError("signed_out", "Sign in first: Thisbit enrolls the person signed in here.", status=401)
+        now = int(time.time())
+        try:
+            assertion, exp = settings.thisbit.sign(npub=npub(user.pubkey), name=user.name, email=user.email,
+                                                   verified_email=admission.restricted, now=now, expires_at=expires)
+        except IdentityRefused as exc:
+            log.info("Thisbit identity of %s refused: %s", subject(user.sub), exc)
+            raise ApiError("identity_refused", str(exc), status=422) from exc
+        log.info("Thisbit identity signed for %s, %d s (site %s)", subject(user.sub), exp - now, settings.thisbit.site_key)
+        return JSONResponse({"identity": assertion},
+                            headers={**NO_STORE, "Cross-Origin-Resource-Policy": "same-origin"})
 
     @app.post("/api/rooms", status_code=201)
     async def rooms(request: Request):

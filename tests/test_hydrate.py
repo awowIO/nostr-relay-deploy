@@ -2366,6 +2366,52 @@ def test_the_console_takes_its_title_landing_request_link_and_extra_script_from_
         hydrate.load_config(tmp_path / "relay.local.toml", ["kubernetes"])
 
 
+def test_an_extra_script_names_where_it_asks_for_the_signed_in_persons_identity(tmp_path):
+    """[console] extra_script may also say identity_url, a path on the page's own origin. Its tag then
+    carries it as data-identity-url, where a review widget (Thisbit's) reads the signed-in person's
+    signed identity: the gateway's GET /api/thisbit-identity on the full console, the Console's own
+    route on the hosted page (the gateway there sees no cookie). The policy does not change: the page
+    already reaches its own origin. Without it, or with "", the tag says none. Anything but a path on
+    the page's own origin is refused, by name, and so is a key the table does not know."""
+    widget = {"src": "https://widgets.example.com/w/pk_k1.js", "origins": ["https://widgets.example.com"],
+              "frame_origins": []}
+
+    def built(extra: dict, **relay) -> dict[str, str]:
+        data = example_dict()
+        data.update(relay)
+        data["kubernetes"]["web_console"] = True
+        data["console"]["extra_script"] = extra
+        if relay.get("relay_path"):
+            data["console"]["principal_url"] = PRINCIPAL
+        (tmp_path / "relay.local.toml").write_text(dump_toml(data))
+        return hydrate.kubernetes_files(hydrate.load_config(tmp_path / "relay.local.toml", ["kubernetes"]))
+
+    def loaded(page: str) -> dict:
+        return next(a for t, a in _parsed(page).tags if t == "script" and a.get("src"))
+
+    full = built({**widget, "identity_url": "/api/thisbit-identity"})
+    assert full["console/index.html"].endswith(
+        '})();\n</script><script src="https://widgets.example.com/w/pk_k1.js" defer '
+        'data-identity-url="/api/thisbit-identity"></script>\n</body>\n</html>\n')
+    assert loaded(full["console/index.html"]) == {"src": widget["src"], "defer": None,
+                                                  "data-identity-url": "/api/thisbit-identity"}
+    for unasked in (widget, {**widget, "identity_url": ""}):
+        plain = built(unasked)
+        assert loaded(plain["console/index.html"]) == {"src": widget["src"], "defer": None}
+        assert csp_of(plain["console/nginx.conf"]) == csp_of(full["console/nginx.conf"])
+    assert "connect-src 'self'" in full["console/nginx.conf"], "the widget reaches its identity on the page's origin"
+    hosted = built({**widget, "identity_url": "/api/v1/review/identity"}, relay_path=WIRE)
+    assert loaded(hosted["console/index.html"])["data-identity-url"] == "/api/v1/review/identity"
+    assert csp_of(hosted["console/nginx.conf"])["connect-src"] == "'self' https://widgets.example.com"
+    for bad in ("https://relay.example.com/api/thisbit-identity", "//widgets.example.com/id", "api/thisbit-identity",
+                "/api/id#x", "/api//id", "/api/id\"onload=\"x", 7):
+        with pytest.raises(hydrate.ConfigError, match=r"console.extra_script.identity_url must be a path on the "
+                                                      r"page's own origin|console.extra_script.identity_url must be"):
+            built({**widget, "identity_url": bad})
+    with pytest.raises(hydrate.ConfigError, match=r"optionally identity_url; unknown: identity"):
+        built({**widget, "identity": "/api/thisbit-identity"})
+
+
 # The console's invite-link reader, between these two lines.
 READER = re.compile(r"^// BEGIN invite-link reader\n.*?^// END invite-link reader\n", re.DOTALL | re.MULTILINE)
 
@@ -3417,6 +3463,151 @@ def test_the_hosted_page_signs_in_with_the_consoles_principal_and_sends_the_gate
         assert out["elements"]["account"]["hidden"] is True and out["elements"]["account-card"]["hidden"] is False
         assert out["elements"]["account-login"]["attrs"]["href"] == href
         assert not any("replaceState" in r for r in out["requests"])
+
+
+HOSTED_ME = {**{k: v for k, v in {
+    "enabled": True, "authenticated": True, "relay_url": WIRE_URL, "mcp_url": f"https://{RELAY_HOST}{WIRE}/mcp",
+    "user": {"email": "ada@example.com", "name": "Ada", "npub": NIP19_NPUB, "pubkey": NIP19_HEX},
+    "rooms": [{"slug": "main", "group_id": "main-7e7e9c42a91b", "created_at": 1}],
+    "quotas": {"rooms": {"used": 1, "limit": 5, "remaining": 4},
+               "invites_today": {"used": 0, "limit": 20, "remaining": 20, "resets_at": 86400}}}.items()},
+             "principal": True}
+
+
+def test_the_hosted_page_is_crosswire_with_a_way_back_to_its_workspace(hosted_ws, console_ws, tmp_path):
+    """On a company's origin the page is Crosswire, never a bare relay console: its title and mark say
+    Crosswire unless [console] names a title (the relay's NIP-11 name is no page title there), the mark
+    leads to the page's own root (/wire/), a crumb before it leads back to the origin's root (the
+    company workspace), and the footer names it too. Signed in, the header shows the account as a
+    quiet pill that only says who is signed in. The full console, the root of its own origin, has no
+    crumb, and its mark stays where it was. Both pages are the same chalk paper: one stylesheet, light
+    only, so a system in dark mode changes neither."""
+    page = (hosted_ws / ".build" / "kubernetes" / "console" / "index.html").read_text()
+    full = console_page(console_ws)[0]
+    tags = _parsed(page).tags
+    assert "<title>Crosswire</title>" in page and '<h1 class="wordmark">Crosswire</h1>' in page
+    crumb = next(a for _, a in tags if a.get("id") == "workspace-home")
+    assert crumb == {"class": "crumb", "id": "workspace-home", "href": "/", "title": "Back to your workspace"}
+    brand = next(a for _, a in tags if a.get("class") == "brand-link")
+    assert brand == {"class": "brand-link", "href": f"{WIRE}/"}
+    assert page.index('id="workspace-home"') < page.index('class="brand-link"') < page.index('class="wordmark"')
+    assert 'id="workspace-home"' not in full and next(
+        a for _, a in _parsed(full).tags if a.get("class") == "brand-link") == {"class": "brand-link", "href": "#"}
+    cfg = hydrate.load_config(hosted_ws / "relay.local.toml")
+    named = hydrate.console_html(hydrate.console_parts(hosted=True), {**cfg["console"], "title": "Acme rooms"},
+                                 cfg["relay"]["relay_name"], base=WIRE, relay=WIRE_URL)
+    assert "<title>Acme rooms</title>" in named and '<h1 class="wordmark">Acme rooms</h1>' in named
+    assert cfg["relay"]["relay_name"] not in page, "the relay's NIP-11 name is no title on the company's origin"
+    # One paper: the hosted page's stylesheet is the full console's, light only.
+    style = re.search(r"<style>(.*?)</style>", page, re.DOTALL).group(1)
+    assert style == re.search(r"<style>(.*?)</style>", full, re.DOTALL).group(1)
+    assert "prefers-color-scheme" not in style and "color-scheme: dark" not in style
+    assert '<meta name="color-scheme" content="light">' in page
+    signed_in = run_page(tmp_path, page, path=f"{WIRE}/", replies={
+        PRINCIPAL: [{"status": 200, "body": json.dumps({"token": _principal_jwt(4102444800)})}],
+        f"{WIRE}/api/me": [{"status": 200, "body": json.dumps(HOSTED_ME)}]})["elements"]
+    assert signed_in["relay-name"]["text"] == "Crosswire"
+    assert (signed_in["header-account"]["hidden"], signed_in["header-account-label"]["text"]) == (False, "Ada")
+    assert signed_in["header-account"]["attrs"]["title"] == "Signed in as Ada · ada@example.com"
+    assert signed_in["header-signin"]["hidden"] is True and signed_in["account-signout"]["hidden"] is True
+
+
+def test_the_hosted_page_signs_in_alike_at_wire_and_at_wire_slash(hosted_ws, tmp_path):
+    """The edge serves the hosted page at /wire, /wire/ and /wire/join/. Wherever it opened, it asks
+    the Console for a principal for the one base `<origin>/wire` and calls the gateway at /wire/api/…,
+    with the same requests in the same order: no path of its own address leaks into either."""
+    page = (hosted_ws / ".build" / "kubernetes" / "console" / "index.html").read_text()
+    token = _principal_jwt(4102444800)
+    calls, shown = {}, {}
+    for path in (WIRE, f"{WIRE}/", f"{WIRE}/join/"):
+        ran = run_page(tmp_path, page, path=path, replies={
+            PRINCIPAL: [{"status": 200, "body": json.dumps({"token": token})}],
+            f"{WIRE}/api/me": [{"status": 200, "body": json.dumps(HOSTED_ME)}]})
+        calls[path] = [(r["url"], r["method"], r["headers"].get("Authorization"), r["credentials"],
+                        json.loads(r["body"]) if r["body"] else None) for r in ran["requests"] if "url" in r]
+        shown[path] = (ran["elements"]["account"]["hidden"], ran["elements"]["account-card"]["hidden"])
+    assert calls[WIRE] == calls[f"{WIRE}/"] == calls[f"{WIRE}/join/"], calls
+    assert calls[WIRE][0] == (PRINCIPAL, "POST", None, "same-origin", {"audience": f"https://{RELAY_HOST}{WIRE}"})
+    assert calls[WIRE][1] == (f"{WIRE}/api/me", "GET", f"Bearer {token}", "omit", None)
+    assert all(url.startswith(f"{WIRE}/api/") for url, *_ in calls[WIRE][1:])
+    assert set(shown.values()) == {(False, True)}, "signed in at every one of its addresses"
+
+
+def test_the_hosted_page_never_strands_a_person_on_a_bare_refusal(hosted_ws, console_ws, tmp_path):
+    """Nobody signed in to the Console: one action, the Console's sign-in, which comes back here. The
+    Console or the gateway refusing this person (403): their words on the card, and a sign-in as
+    someone else; the header offers no sign-in that would come back to the same refusal. Anything
+    else (a principal the gateway still refuses after a fresh one, a Console that answers 500): what
+    happened on the card and Try again, which asks for a fresh principal and opens the account once
+    it holds. No state shows a bare status code, and none is written where it cannot be seen (the
+    workspace's own status line, hidden while there is no account). The full console's card keeps the
+    words of its markup: its gateway signs in with its own provider."""
+    page = (hosted_ws / ".build" / "kubernetes" / "console" / "index.html").read_text()
+    me_url = f"{WIRE}/api/me"
+
+    def card(els: dict) -> dict:
+        return {"title": els["account-card-title"]["text"], "action": els["account-login"]["text"],
+                "href": els["account-login"]["attrs"].get("href"), "status": els["account-card-status"]["text"],
+                "sign-in": not els["account-login"]["hidden"], "retry": not els["account-retry"]["hidden"],
+                "header": not els["header-signin"]["hidden"], "card": not els["account-card"]["hidden"],
+                "account": not els["account"]["hidden"],
+                "hidden-status": els.get("account-status", {}).get("text", "")}
+
+    def principal_reply(n: int) -> dict:
+        return {"status": 200, "body": json.dumps({"token": _principal_jwt(4102444800 + n)})}
+
+    signed_out = run_page(tmp_path, page, path=f"{WIRE}/", replies={
+        PRINCIPAL: [{"status": 401, "body": json.dumps({"login_url": "/login?next=/wire/"})}]})
+    assert card(signed_out["elements"]) == {
+        "title": "Sign in to Crosswire", "action": "Sign in with your work account", "href": "/login?next=/wire/",
+        "status": "", "sign-in": True, "retry": False, "header": True, "card": True, "account": False,
+        "hidden-status": ""}
+    assert signed_out["elements"]["header-signin"]["attrs"]["href"] == "/login?next=/wire/"
+
+    not_member = "Your account is not a member of this company."
+    console_refused = run_page(tmp_path, page, path=f"{WIRE}/", replies={
+        PRINCIPAL: [{"status": 403, "body": json.dumps({"message": not_member})}]})
+    assert [r["url"] for r in console_refused["requests"] if "url" in r] == [PRINCIPAL], "the gateway is not asked"
+    assert card(console_refused["elements"]) == {
+        "title": "This account can’t open Crosswire here", "action": "Sign in with another account", "href": "/",
+        "status": not_member, "sign-in": True, "retry": False, "header": False, "card": True, "account": False,
+        "hidden-status": ""}
+
+    unlisted = "This relay admits addresses at acme.example only."
+    gateway_refused = run_page(tmp_path, page, path=f"{WIRE}/", replies={
+        PRINCIPAL: [principal_reply(0)],
+        me_url: [{"status": 403, "body": json.dumps({"error": "not_admitted", "message": unlisted})}]})
+    assert card(gateway_refused["elements"]) == {**card(console_refused["elements"]), "status": unlisted}
+
+    refused = "the Console principal was refused: Signature verification failed. Ask the Console for a new principal."
+    invalid = {"status": 401, "body": json.dumps({"error": "principal_invalid", "message": refused})}
+    stuck = run_page(tmp_path, page, path=f"{WIRE}/", replies={
+        PRINCIPAL: [principal_reply(0), principal_reply(1), principal_reply(2)],
+        me_url: [invalid, invalid, {"status": 200, "body": json.dumps(HOSTED_ME)}]},
+        steps=[["until", "account-card-title", "couldn’t open"], ["peek", "account-card-status"],
+               ["peek", "account-retry"], ["peek", "account-login"], ["peek", "header-signin"],
+               ["click", "account-retry"]])
+    peeks = {r["peek"]: r for r in stuck["requests"] if "peek" in r}
+    assert peeks["account-card-status"]["text"] == "Crosswire did not accept this workspace’s sign-in: " + refused
+    assert (peeks["account-retry"]["hidden"], peeks["account-login"]["hidden"], peeks["header-signin"]["hidden"]) == (
+        False, True, True), "Try again, and no sign-in that would come back to the same answer"
+    asked = [r["url"] for r in stuck["requests"] if r.get("url") == PRINCIPAL]
+    assert len(asked) == 3, "the retry asks the Console for a fresh principal"
+    after = card(stuck["elements"])
+    assert (after["account"], after["card"], after["retry"], after["status"]) == (True, False, False, "")
+
+    down = run_page(tmp_path, page, path=f"{WIRE}/", replies={PRINCIPAL: [{"status": 500, "body": "<html>oops"}]})
+    assert card(down["elements"]) == {
+        "title": "Crosswire couldn’t open your rooms", "action": "Sign in", "href": "/",
+        "status": "The console issued no sign-in for this workspace (HTTP 500).", "sign-in": False, "retry": True,
+        "header": False, "card": True, "account": False, "hidden-status": ""}
+
+    full = run_page(tmp_path, console_page(console_ws)[0], path="/", replies={
+        "/api/me": [{"status": 200, "body": json.dumps(SIGNED_OUT)}]})["elements"]
+    assert "account-card-title" not in full and "account-card-lede" not in full and full["account-login"]["text"] == "", \
+        "the full console's card says what its markup says: the script writes none of its words"
+    assert (full["account-retry"]["hidden"], full["account-login"]["hidden"], full["account-card-status"]["text"]) == (
+        True, False, "")
 
 
 def test_a_pasted_invite_gets_the_preview_a_clicked_link_gets(console_ws, tmp_path):

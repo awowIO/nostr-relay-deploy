@@ -84,6 +84,9 @@ CONSOLE_SCRIPTS = ("core.js", "ui.js", "nm1.js", "secp256k1.js", "org-engine.js"
 # the signed-in workspace and nothing that takes, reads or keeps a secret key or a room key. Its
 # body is body.html without the regions between RAW_KEYS lines, and its script these files only.
 HOSTED_CONSOLE_SCRIPTS = ("core.js", "ui.js", "workspace.js", "hosted.js")
+# What the hosted page is called where [console] names no title: the product, on a company's origin
+# whose root is that company's workspace. The relay's NIP-11 name (relay_name) is no page title there.
+HOSTED_TITLE = "Crosswire"
 RAW_KEYS = ("<!-- raw-keys -->", "<!-- /raw-keys -->")
 # The relays the Org viewer may dial: any relay over wss:, so one relay's console reads another,
 # and ws: on this machine for a relay under development. HTTP stays shut beyond the page's own
@@ -330,6 +333,10 @@ _LINK_URL = re.compile(rf"{_HTTPS_ORIGIN}(?:/[A-Za-z0-9._~%/+-]*)?(?:\?[A-Za-z0-
                        r"|mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
 LANDINGS = ("switchboard", "relay", "viewer")
 _EXTRA_SCRIPT_KEYS = ("src", "origins", "frame_origins")
+# What an extra script may also be told, each key optional: `identity_url`, a path on the page's own
+# origin that answers the signed-in person as a signed identity (`data-identity-url`, which a review
+# widget such as Thisbit's reads to enroll that person as a signed-in reviewer).
+_EXTRA_SCRIPT_OPTIONAL = ("identity_url",)
 
 
 def link_url(value: Any, where: str) -> str:
@@ -360,16 +367,22 @@ def _origins(value: Any, where: str) -> list[str]:
 
 def extra_script(value: Any, where: str) -> dict[str, Any]:
     """One more script the console loads, and the origins its Content-Security-Policy admits for
-    it: `{}` for none, or `{ src, origins, frame_origins }`. `origins` (which must include the
-    origin of `src`) are added to script, style, font, image and connect sources, and
-    `frame_origins` (which may be empty) are the frames the page may show. Nothing else is."""
+    it: `{}` for none, or `{ src, origins, frame_origins }`, optionally with `identity_url`.
+    `origins` (which must include the origin of `src`) are added to script, style, font, image and
+    connect sources, and `frame_origins` (which may be empty) are the frames the page may show.
+    `identity_url`, a path on the page's own origin (same_origin_path), is written on the script's
+    tag as `data-identity-url`: where the script asks for the signed-in person's signed identity
+    (the gateway's /api/thisbit-identity on the full console; on a company origin, the Console's own
+    identity route, since the gateway there sees no cookie). "" or absent writes none. Nothing else
+    is admitted."""
     _require(dict, value, where, "an inline table: {} or { src = ..., origins = [...], frame_origins = [...] }")
     if not value:
         return {}
-    unknown = sorted(value.keys() - set(_EXTRA_SCRIPT_KEYS))
+    unknown = sorted(value.keys() - set(_EXTRA_SCRIPT_KEYS) - set(_EXTRA_SCRIPT_OPTIONAL))
     missing = [key for key in _EXTRA_SCRIPT_KEYS if key not in value]
     if unknown or missing:
-        raise ConfigError(f"{where} must have exactly the keys {', '.join(_EXTRA_SCRIPT_KEYS)}"
+        raise ConfigError(f"{where} must have exactly the keys {', '.join(_EXTRA_SCRIPT_KEYS)}, and optionally "
+                          f"{', '.join(_EXTRA_SCRIPT_OPTIONAL)}"
                           + (f"; unknown: {', '.join(unknown)}" if unknown else "")
                           + (f"; missing: {', '.join(missing)}" if missing else ""))
     src = value["src"]
@@ -380,7 +393,9 @@ def extra_script(value: Any, where: str) -> dict[str, Any]:
     origins = _origins(value["origins"], f"{where}.origins")
     if found.group("origin") not in origins:
         raise ConfigError(f"{where}.origins must include {found.group('origin')}, the origin of {where}.src")
-    return {"src": src, "origins": origins, "frame_origins": _origins(value["frame_origins"], f"{where}.frame_origins")}
+    identity_url = optional(same_origin_path)(value.get("identity_url", ""), f"{where}.identity_url")
+    return {"src": src, "origins": origins, "frame_origins": _origins(value["frame_origins"], f"{where}.frame_origins"),
+            **({"identity_url": identity_url} if identity_url else {})}
 
 
 # A segment of `relay_path`: RFC 3986 unreserved characters only, so the path is the same
@@ -746,16 +761,30 @@ def _request_access(url: str) -> str:
             '</div>')
 
 
+def _workspace_crumb(base: str) -> str:
+    """The hosted page's way back to its origin's root, the company workspace whose Console signs it
+    in: a crumb before the Crosswire mark. The full console, which is its origin's root, has none."""
+    if not base:
+        return ""
+    return ('<a class="crumb" id="workspace-home" href="/" title="Back to your workspace">Workspace</a>'
+            '<span class="crumb-sep" aria-hidden="true">/</span>')
+
+
 def console_html(parts: dict[str, str], console: dict[str, Any], relay_name: str, *, base: str = "",
                  relay: str = "") -> str:
     """The Web Console's page: the body with this configuration's [console] settings written in,
     the style and script inline (the policy admits them by hash), and [console] extra_script, if
-    any, after them. The hosted page also names its `base` (relay_path), its `relay` (the NIP-42
-    URL) and where its origin hands out the principal ([console] principal_url); the full page
-    leaves the first two empty, and its principal_url is empty by load_config's checks."""
-    title = console["title"] or relay_name
+    any, after them (with `data-identity-url` where it names an identity_url). The hosted page also
+    names its `base` (relay_path), its `relay` (the NIP-42 URL) and where its origin hands out the
+    principal ([console] principal_url); the full page leaves the first two empty, and its
+    principal_url is empty by load_config's checks. The hosted page is Crosswire on a company's
+    origin: without a [console] title it is called Crosswire (never relay_name, the relay's NIP-11
+    name), its mark leads to its own root (`<base>/`) and a crumb before it back to the origin's."""
+    title = console["title"] or (HOSTED_TITLE if base else relay_name)
     body = render(parts["body"], {
         "console_title_html": html.escape(title),
+        "console_home_href": html.escape(f"{base}/" if base else "#"),
+        "console_crumb_block": _workspace_crumb(base),
         "console_landing": console["landing"],
         "console_base": html.escape(base),
         "console_relay_url": html.escape(relay),
@@ -763,7 +792,9 @@ def console_html(parts: dict[str, str], console: dict[str, Any], relay_name: str
         "request_access_block": _request_access(console["request_access_url"]),
     }, source="console/body.html")
     extra = console["extra_script"]
-    loaded = f'<script src="{html.escape(extra["src"])}" defer></script>' if extra else ""
+    identity = (f' data-identity-url="{html.escape(extra["identity_url"])}"'
+                if extra and extra.get("identity_url") else "")
+    loaded = f'<script src="{html.escape(extra["src"])}" defer{identity}></script>' if extra else ""
     return ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             '<meta name="color-scheme" content="light">\n'

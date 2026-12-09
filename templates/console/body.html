@@ -1,5 +1,8 @@
 <header class="top">
-  <div class="brand"><a class="brand-link" href="#"><svg class="mark" viewBox="0 0 38 38" aria-hidden="true"><path d="M3 10H11V28H20V10H28V28H35" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/><circle cx="33" cy="6" r="3.2" fill="#e0492f"/></svg><h1 class="wordmark">{{ console_title_html }}</h1></a></div>
+  <div class="brand">
+    {{ console_crumb_block }}
+    <a class="brand-link" href="{{ console_home_href }}"><svg class="mark" viewBox="0 0 38 38" aria-hidden="true"><path d="M3 10H11V28H20V10H28V28H35" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/><circle cx="33" cy="6" r="3.2" fill="#e0492f"/></svg><h1 class="wordmark">{{ console_title_html }}</h1></a>
+  </div>
   <!-- raw-keys -->
   <nav class="tabs" aria-label="Console">
     <a href="#switchboard" data-tab="switchboard" id="tab-switchboard">Switchboard</a>
@@ -718,8 +721,10 @@
     <!-- /raw-keys -->
     <div class="invite-slot" id="account-card" hidden>
       <h3 id="account-card-title">Sign in to get your private room &amp; Hosted MCP</h3>
-      <p class="account-lede">One sign-in gives you a relay key, a private encrypted room and a Hosted MCP address for ChatGPT and Claude.ai. Nothing to install.</p>
-      <a class="account-go" id="account-login" href="#relay">Sign in</a>
+      <p class="account-lede" id="account-card-lede">One sign-in gives you a relay key, a private encrypted room and a Hosted MCP address for ChatGPT and Claude.ai. Nothing to install.</p>
+      <p class="note bad" id="account-card-status" role="alert"></p>
+      <div class="account-actions"><a class="account-go" id="account-login" href="#relay">Sign in</a>
+        <button type="button" class="go" id="account-retry" hidden>Try again</button></div>
     </div>
     {{ request_access_block }}
   </section>

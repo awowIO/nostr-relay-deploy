@@ -17,8 +17,9 @@ connection a client reuses for another host under one wildcard certificate (HTTP
 proxy that routes a foreign host here by mistake. On an origin with a base path, a request must also
 name a path under it (`<path>` or `<path>/...`, matched by whole segments, so `/wirex` is not under
 `/wire`) or the RFC 9728 metadata of its MCP resource (`/.well-known/oauth-protected-resource<path>/mcp`);
-anything else is 404 before a route runs. The base path is then taken off, so the routes are the same
-on every origin. A request that passes acts for its own origin and base alone: the Origin its
+anything else is 404 before a route runs. The base path is then the request's ASGI `root_path`, so
+the routes are the same on every origin and a URL built from the request (a trailing-slash redirect)
+stays under the base. A request that passes acts for its own origin and base alone: the Origin its
 browser routes must send, its RFC 9728 metadata, the audience its bearer must name, and how its
 browser signs in (gateway/principal.py on an origin with a base path, the provider's sign-in and a
 host-only cookie on one without).
@@ -312,7 +313,7 @@ def ingress_policy(keys_raw: str | None, policy_raw: str | None, container_raw: 
 class Perimeter:
     """ASGI middleware: binds each request to the served origin its Host names (421 otherwise),
     when an ingress policy is configured checks its attestation (403 otherwise), and on an origin
-    with a base path takes the base off the path (404 for a path outside it). The request's origin
+    with a base path makes the base its ASGI root_path (404 for a path outside it). The request's origin
     is `request.state.origin`, its base URL `request.state.base` and the ServedOrigin
     `request.state.served`."""
 
@@ -332,7 +333,14 @@ class Perimeter:
         except Refused as exc:
             await _refuse(send, exc)
             return
-        if route != scope["path"]:
+        path = scope["path"]
+        if origin.path and (path == origin.path or path.startswith(origin.path + "/")):
+            # Under the base: the base is the app's ASGI root_path, so routing sees `route` while the
+            # path stays whole, and a URL built from the request keeps the base. Starlette's
+            # trailing-slash redirect (`<base>/api/me/` to `<base>/api/me`) is one: built from a path
+            # with the base taken off, it would send the browser to the Console's `/api/me`.
+            scope = {**scope, "root_path": origin.path}
+        elif route != path:
             scope = {**scope, "path": route, "raw_path": route.encode("ascii", "surrogateescape")}
         state = scope.setdefault("state", {})
         state.update(origin=origin.url, base=origin.base, served=origin)

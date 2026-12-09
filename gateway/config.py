@@ -8,8 +8,9 @@ RELAY_TIMEOUT_SECONDS, OIDC_STATE_TTL_SECONDS, MCP_SSE_KEEPALIVE_SECONDS,
 ROOM_STREAM_POLL_SECONDS, ROOM_STREAM_KEEPALIVE_SECONDS, ALLOWED_EMAIL_DOMAINS, ALLOWED_EMAILS,
 TRUSTED_ROOM_AUTHORITIES, CROSSWIRE_META_KEYS (nostr-mailbox's own: which `meta` keys hosted
 posts carry; never machine), LEGACY_PUBLIC_ORIGINS, PUBLIC_PATH, TENANT_DOMAIN, together
-INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID (gateway/perimeter.py), and
-together CONSOLE_PRINCIPAL_KEYS and CONSOLE_PRINCIPAL_ISSUER (gateway/principal.py).
+INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID (gateway/perimeter.py),
+together CONSOLE_PRINCIPAL_KEYS and CONSOLE_PRINCIPAL_ISSUER (gateway/principal.py), and together
+THISBIT_IDENTITY_SECRET and THISBIT_SITE_KEY, with THISBIT_SITE_ID beside them (gateway/thisbit.py).
 gateway/README.md says what each one does. A value that is missing or malformed stops the
 process with a message naming it; nothing is guessed. ALLOWED_EMAIL_DOMAINS and ALLOWED_EMAILS
 make the gateway private (gateway/admission.py). Either one set but empty also stops the process:
@@ -35,7 +36,7 @@ from nostr_mailbox.errors import NostrError
 from nostr_mailbox.event import DEFAULT_WAIT_S
 from nostr_mailbox.profile import ProfileError, canonical_relay_url, slug
 
-from . import perimeter, principal
+from . import perimeter, principal, thisbit
 from .admission import DOMAINS_ENV, EMAILS_ENV, PUBLIC, Admission, parse_addresses, parse_domains
 from .perimeter import (
     LEGACY_ENV,
@@ -46,6 +47,7 @@ from .perimeter import (
     ServedOrigin,
 )
 from .principal import PrincipalPolicy
+from .thisbit import ThisbitIdentity
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 # RFC 2104 §3: an HMAC key shorter than the hash's output (32 bytes for SHA-256) weakens it.
@@ -270,6 +272,14 @@ def _principal(env: Mapping[str, str]) -> PrincipalPolicy | None:
         raise ConfigError(str(exc)) from exc
 
 
+def _thisbit(env: Mapping[str, str]) -> ThisbitIdentity | None:
+    try:
+        return thisbit.thisbit_identity(env.get(thisbit.SECRET_ENV), env.get(thisbit.SITE_KEY_ENV),
+                                        env.get(thisbit.SITE_ID_ENV))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
 def _embedded(path: str, policy: PrincipalPolicy | None, admission: Admission) -> None:
     """A gateway under a base path lives on an origin whose root, and whose one browser session, are
     another application's (the Console's): it takes that application's principal and sets no cookie
@@ -390,6 +400,9 @@ class Settings:
     # What a tenant edge's attestation must say (INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY,
     # TENANT_CONTAINER_ID). None: no attestation is checked.
     ingress: IngressPolicy | None = None
+    # Thisbit host identity (THISBIT_IDENTITY_SECRET, THISBIT_SITE_KEY, THISBIT_SITE_ID): GET
+    # /api/thisbit-identity signs the browser's account for a Thisbit review widget. None: the route is off.
+    thisbit: ThisbitIdentity | None = None
 
     def __repr__(self) -> str:                  # never the secrets
         return f"Settings(public_origin={self.public_origin!r}, relay={self.relay_public_url!r})"
@@ -523,6 +536,7 @@ class Settings:
             public_path=path,
             principal=policy,
             ingress=_ingress(env),
+            thisbit=_thisbit(env),
             meta_keys=_meta_keys(env),
             public_origin=public_origin,
             relay_public_url=relay_public,

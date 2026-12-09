@@ -68,7 +68,11 @@ title = ""                             # header and page title; "" shows relay_n
 landing = "viewer"                     # the tab a bare address opens: "viewer" (Org viewer), "relay" or "switchboard"
 request_access_url = ""                # optional https:// or mailto: link shown as "Need an invite?"; "" shows none
 extra_script = {}                      # optional { src = "https://…/x.js", origins = ["https://…"], frame_origins = [] }:
-                                       # one more script, and the origins the page's policy admits for it
+                                       # one more script, and the origins the page's policy admits for it. With a
+                                       # review widget, add identity_url = "<path on this origin>": its tag then says
+                                       # data-identity-url, where the widget asks for the signed-in person's signed
+                                       # identity. "/api/thisbit-identity" is the gateway's (gateway/README.md); a hosted
+                                       # page under relay_path names its Console's own, e.g. "/api/v1/review/identity"
 principal_url = ""                     # the path on the page's own origin the hosted page POSTs to for its principal,
                                        # e.g. "/api/v1/principal". Required with relay_path and web_console = true, where
                                        # the console is the hosted page, which holds no raw key; "" without relay_path

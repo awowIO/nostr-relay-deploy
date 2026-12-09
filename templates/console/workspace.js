@@ -61,7 +61,8 @@ function accountStatus(text, cls) { var p = $('account-status'); p.textContent =
 // `<origin><BASE>` that lives in `principal` below and nowhere else (never in storage), and sends
 // it as a bearer. A principal the gateway refuses (401 principal_invalid: expired, say) is asked
 // for again once and the request repeated. The Console answers its POST with {token}, or 401
-// (optionally {login_url}) when nobody is signed in to it; gateway/README.md states the contract.
+// (optionally {login_url}) when nobody is signed in to it, or 403 when the person signed in there
+// may not open this workspace; gateway/README.md states the contract.
 var principal = { token: null, expires: 0, asking: null };
 function principalExpiry(token) {
   try {
@@ -78,6 +79,13 @@ function consoleSignedOut(said) {
   err.loginUrl = samePath(said && said.login_url, '/');
   return err;
 }
+function consoleRefused(said) {
+  var err = new Error((said && typeof said.message === 'string' && said.message) ||
+    'The account signed in to this workspace may not open Crosswire here.');
+  err.code = 'console_refused';
+  err.loginUrl = samePath(said && said.login_url, '/');
+  return err;
+}
 async function askPrincipal() {
   var res = await fetch(PRINCIPAL_URL, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Crosswire-Requested-With': '1' },
@@ -85,6 +93,7 @@ async function askPrincipal() {
   var said = null;
   try { said = await res.json(); } catch (err) { said = null; }
   if (res.status === 401) throw consoleSignedOut(said);
+  if (res.status === 403) throw consoleRefused(said);
   if (!res.ok || !said || typeof said.token !== 'string') {
     throw new Error((said && said.message) || ('The console issued no sign-in for this workspace (HTTP ' + res.status + ').'));
   }
@@ -112,6 +121,16 @@ async function gatewayFetch(path, init) {
   }
 }
 
+// What the hosted page shows in place of the account when there is none to show, as `gate` on the
+// account answer it makes up itself: 'signed-out' (nobody is signed in to the Console: one action,
+// its sign-in, which brings the person back here), 'refused' (the Console or the gateway said this
+// person may not open this workspace: their words, and a sign-in as someone else) or 'unavailable'
+// (an answer that is neither: what went wrong, and Try again). Never a bare 401, never a sign-in
+// that would only come back to the same refusal.
+function hostedGate(gate, message, loginUrl) {
+  return { enabled: true, authenticated: false, principal: true, login_url: loginUrl || '/', gate: gate,
+           message: message || '' };
+}
 async function accountProbe() {
   var me = null;
   try {
@@ -122,12 +141,15 @@ async function accountProbe() {
     if (!HOSTED) me = null;              // nothing answers /api/me here: no gateway, nothing to show
     else if (err && err.code === 'console_signed_out') {
       principalDrop();
-      me = { enabled: true, authenticated: false, principal: true, login_url: err.loginUrl };
+      me = hostedGate('signed-out', '', err.loginUrl);
+    } else if (err && err.code === 'console_refused') {
+      principalDrop();
+      me = hostedGate('refused', err.message, err.loginUrl);
     } else {
-      me = { enabled: true, authenticated: false, principal: true, login_url: '/' };
-      accountStatus(err && err.message ? err.message : String(err), 'bad');
+      me = hostedGate('unavailable', err && err.message ? err.message : String(err));
     }
   }
+  if (HOSTED && me && me.enabled === true && me.authenticated !== true && !me.gate) me.gate = 'signed-out';
   account.me = me && me.enabled === true ? me : null;
   renderAccount();
   if (HOSTED) return;
@@ -139,13 +161,41 @@ async function accountProbe() {
     route('relay');
   }
 }
-// The hosted page's /api/me refused: the gateway's own words (an address its allowlists do not
-// admit, say), and the sign-in card, since nothing of the account can be shown.
+// The hosted page's /api/me refused: the gateway's own words, on the card that stands in for the
+// account. 403 is this person (an address its allowlists do not admit, say): a sign-in as someone
+// else. Anything else (a principal it still refuses after a fresh one, an outage) is no reason to
+// sign in again, which would come back to the same answer: the card says what happened, and Try again.
 async function hostedRefusal(res) {
   var said = null;
   try { said = await res.json(); } catch (err) { said = null; }
-  accountStatus((said && said.message) || ('The workspace answered HTTP ' + res.status + '.'), 'bad');
-  return { enabled: true, authenticated: false, principal: true, login_url: '/' };
+  var told = said && typeof said.message === 'string' && said.message ? said.message : '';
+  if (res.status === 403) return hostedGate('refused', told || 'This account may not open Crosswire here.', '/');
+  principalDrop();
+  return hostedGate('unavailable', told ? 'Crosswire did not accept this workspace’s sign-in: ' + told
+    : 'Crosswire answered HTTP ' + res.status + '.');
+}
+// The card's words for each gate. The full console keeps its markup's own (its gateway signs in
+// with its own provider); the hosted page's sign-in is its Console's, one action that returns here.
+var GATE_COPY = {
+  'signed-out': { title: 'Sign in to Crosswire', action: 'Sign in with your work account',
+    lede: 'Private rooms for you and your agents, inside this workspace. Sign in with the same work account you use here.' },
+  refused: { title: 'This account can’t open Crosswire here', action: 'Sign in with another account',
+    lede: 'You are signed in to this workspace, but Crosswire does not admit this account.' },
+  unavailable: { title: 'Crosswire couldn’t open your rooms', action: 'Sign in',
+    lede: 'Crosswire could not confirm your sign-in to this workspace just now.' } };
+function accountGate(me) {
+  var gate = HOSTED && me && me.authenticated !== true ? GATE_COPY[me.gate] || GATE_COPY['signed-out'] : null;
+  if (gate) {
+    $('account-card-title').textContent = gate.title;
+    $('account-card-lede').textContent = gate.lede;
+    $('account-login').textContent = gate.action;
+  }
+  $('account-card-status').textContent = gate && me.gate !== 'signed-out' ? me.message || '' : '';
+  // Unavailable, signing in again would come back to the same answer: Try again takes its place.
+  $('account-retry').hidden = !(gate && me.gate === 'unavailable');
+  $('account-login').hidden = !!(gate && me.gate === 'unavailable');
+  // Signed out, the header offers the sign-in too; refused or unavailable, the card says why instead.
+  return !gate || me.gate === 'signed-out';
 }
 function samePath(url, fallback) {
   return typeof url === 'string' && url.charAt(0) === '/' && url.charAt(1) !== '/' && url.charAt(1) !== '\\' ? url : fallback;
@@ -162,7 +212,8 @@ function renderAccount() {
   if (request) request.hidden = !!me;      // a gateway's sign-in takes its place
   $('account').hidden = !inside;
   $('admission').hidden = state.member || inside;
-  $('header-signin').hidden = !me || inside;
+  var offerSignIn = accountGate(me);
+  $('header-signin').hidden = !me || inside || !offerSignIn;
   $('header-signin').setAttribute('href', loginHref);
   $('header-account').hidden = !inside;
   if (!HOSTED) {                           // the hosted page has no tabs and no Org viewer
@@ -180,7 +231,9 @@ function renderAccount() {
   account.who = user.pubkey;
   var displayName = user.name || user.email || 'Account';
   $('header-account-label').textContent = displayName;
-  $('header-account').title = (user.name && user.email ? user.name + ' · ' + user.email : displayName) + ' — open Dashboard';
+  var who = user.name && user.email ? user.name + ' · ' + user.email : displayName;
+  // The hosted page's pill only says who is signed in: its sign-out and account are the Console's.
+  $('header-account').setAttribute('title', HOSTED ? 'Signed in as ' + who : who + ' — open Dashboard');
   if (!HOSTED) $('viewer-hosted-who').textContent = user.email || user.name || user.npub;
   $('account-name').textContent = user.name || user.email || 'Signed in';
   $('account-email').textContent = user.name && user.email ? user.email : '';
@@ -1160,6 +1213,13 @@ function accountWire() {
   $('account-room-form').addEventListener('submit', accountAction(accountCreateRoom));
   $('account-join-room-form').addEventListener('submit', accountAction(accountJoinRoom));
   $('account-signout').addEventListener('click', accountAction(accountSignOut));
+  // Try again, on the hosted page's card when Crosswire could not open the account: a fresh
+  // principal, then the account read again.
+  $('account-retry').addEventListener('click', action(async function () {
+    principalDrop();
+    $('account-retry').disabled = true;
+    try { await accountProbe(); } finally { $('account-retry').disabled = false; }
+  }));
   $('account-room').addEventListener('change', function () { roomSelect($('account-room').value); });
   $('room-refresh').addEventListener('click', roomAction(liveRefresh));
   $('room-compose').addEventListener('submit', roomAction(liveSend));

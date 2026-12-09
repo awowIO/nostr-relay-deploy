@@ -83,6 +83,7 @@ from gateway.oidc import CLOCK_LEEWAY_S, Verifier
 from gateway.perimeter import ATTESTATION_HEADER, POLICIES, TRANSPORTS, IngressPolicy, Refused
 from gateway.provisioning import INVITE_TTL_S, PERSONA, Provisioner, ring_covers
 from gateway.store import DAY_S, QuotaExceeded, Sealer, SealError, Store, day_start
+from gateway.thisbit import ASSERTION_LIFETIME_S
 from gateway.tokens import TokenRewriter
 
 RELAY_HOST = "relay.example.com"                 # the example configuration's relay
@@ -4556,11 +4557,15 @@ def test_on_its_company_origin_the_gateway_answers_only_under_its_path(make_gate
     me = client.get(f"{WIRE}/api/me").json()
     assert me == {"enabled": True, "authenticated": False, "principal": True, "relay_url": TENANT_RELAY,
                   "mcp_url": TENANT_MCP}
-    for method, path in (("GET", "/auth/login"), ("GET", "/auth/callback"), ("GET", "/auth/logout"),
-                         ("POST", "/auth/logout")):
+    for method, path in (("GET", "/auth/callback"), ("GET", "/auth/logout"), ("POST", "/auth/logout")):
         answer = client.request(method, f"{WIRE}{path}", headers={**CSRF, "Origin": TENANT_ORIGIN})
         assert (answer.status_code, answer.json()["error"]) == (404, "not_found"), path
         assert "set-cookie" not in answer.headers
+    # A browser sent to the gateway's own sign-in there is sent on to the hosted page, whose sign-in is
+    # the Console's: nothing is started, no state is kept and no cookie is set.
+    login = client.get(f"{WIRE}/auth/login", follow_redirects=False)
+    assert (login.status_code, login.headers["location"]) == (303, f"{TENANT_BASE}/")
+    assert "set-cookie" not in login.headers and login.headers["cache-control"] == "no-store"
     metadata = client.get(f"/.well-known/oauth-protected-resource{WIRE}/mcp")
     assert metadata.json()["resource"] == TENANT_MCP and metadata.headers["access-control-allow-origin"] == "*"
     assert client.get(f"{WIRE}/openapi.json").json()["servers"] == [{"url": TENANT_BASE}]
@@ -4840,3 +4845,216 @@ def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_ad
             Settings.from_env(changed)
         assert said in str(refused.value), (change, str(refused.value))
     assert Settings.from_env(env).ingress is None
+
+
+# ============================================================================ Thisbit host identity
+# A Thisbit site as the gateway is told it: the site's identity secret (made here, never written down),
+# its publishable key and its id. THISBIT is the pair that turns GET /api/thisbit-identity on.
+THISBIT_SECRET = "is_" + secrets.token_urlsafe(32)
+THISBIT_SITE_KEY = "pk_" + "relaytest" + "01"
+THISBIT_SITE_ID = "6f1c2a52-6d0e-4b8a-9f3e-0c8d2b7a4e15"
+THISBIT = {"THISBIT_IDENTITY_SECRET": THISBIT_SECRET, "THISBIT_SITE_KEY": THISBIT_SITE_KEY}
+IDENTITY = "/api/thisbit-identity"
+
+
+def thisbit_claims(answer: httpx.Response) -> dict:
+    """The assertion of a 200 answer, read as Thisbit's app/host_identity.py `verify` reads one: a
+    JSON {identity}, signed HS256 (the one algorithm it takes) under the site's secret, `exp` and
+    `sub` required. `aud` is compared by each witness, as `verify` compares it with the site's id."""
+    assert answer.status_code == 200, answer.text
+    assert set(answer.json()) == {"identity"}
+    token = answer.json()["identity"]
+    assert jwt.get_unverified_header(token)["alg"] == "HS256"
+    return jwt.decode(token, THISBIT_SECRET, algorithms=["HS256"],
+                      options={"require": ["exp", "sub", "iat"], "verify_aud": False})
+
+
+def test_thisbit_identity_is_configured_whole_or_not_at_all(tmp_path, issuer):
+    """THISBIT_IDENTITY_SECRET and THISBIT_SITE_KEY turn the route on together, THISBIT_SITE_ID
+    beside them; one without the other, a key that is not a publishable one, or an id that is not a
+    UUID stops the process naming the variable. The secret never shows in the settings' repr."""
+    base = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())
+    assert Settings.from_env(base).thisbit is None
+    on = Settings.from_env({**base, **THISBIT})
+    assert (on.thisbit.site_key, on.thisbit.site_id) == (THISBIT_SITE_KEY, None)
+    assert THISBIT_SECRET not in repr(on.thisbit) and THISBIT_SECRET not in repr(on)
+    # Thisbit compares `aud` with str(site.id): the id is kept in that one lowercase form.
+    named = Settings.from_env({**base, **THISBIT, "THISBIT_SITE_ID": THISBIT_SITE_ID.upper()})
+    assert named.thisbit.site_id == THISBIT_SITE_ID
+    for change, said in (
+            ({"THISBIT_IDENTITY_SECRET": None}, "set THISBIT_IDENTITY_SECRET too"),
+            ({"THISBIT_SITE_KEY": None}, "set THISBIT_SITE_KEY too"),
+            ({"THISBIT_SITE_KEY": "  "}, "set THISBIT_SITE_KEY too"),
+            ({"THISBIT_IDENTITY_SECRET": ""}, "set THISBIT_IDENTITY_SECRET too"),
+            ({"THISBIT_SITE_KEY": THISBIT_SITE_ID}, "THISBIT_SITE_KEY must be the site's publishable key"),
+            ({"THISBIT_SITE_KEY": "pk_two words"}, "THISBIT_SITE_KEY must be the site's publishable key"),
+            ({"THISBIT_SITE_ID": THISBIT_SITE_KEY}, "THISBIT_SITE_ID must be the site's id, a UUID"),
+            ({"THISBIT_IDENTITY_SECRET": "is_\u00e9t\u00e9"}, "THISBIT_IDENTITY_SECRET must be the site's identity secret"),
+            ({"THISBIT_IDENTITY_SECRET": None, "THISBIT_SITE_KEY": None, "THISBIT_SITE_ID": THISBIT_SITE_ID},
+             "THISBIT_SITE_ID is set, but THISBIT_IDENTITY_SECRET and THISBIT_SITE_KEY are not")):
+        changed = {k: v for k, v in {**base, **THISBIT, **change}.items() if v is not None}
+        with pytest.raises(ConfigError) as refused:
+            Settings.from_env(changed)
+        assert said in str(refused.value), (change, str(refused.value))
+
+
+def test_a_signed_in_browser_gets_a_short_lived_thisbit_identity_for_its_own_account(make_gateway):
+    """GET /api/thisbit-identity answers the Thisbit widget's own same-origin GET (no console header,
+    no Origin) for the browser's signed-in account: `sub` its public address (never the provider's
+    subject), `name` its display name trimmed (else its email), no `email` where the address is only
+    the provider's word, no `aud` unless THISBIT_SITE_ID names the site. It lives ASSERTION_LIFETIME_S
+    and never past the session that vouched for it, is never cached or embedded elsewhere, and a
+    request a browser marks as from another site is refused. Signed out it is 401, and an account
+    Thisbit would refuse (no name it can show) is 422; with the route off it is 404."""
+    gw = make_gateway(**THISBIT)
+    client = gw.client
+    signed_out = client.get(IDENTITY)
+    assert (signed_out.status_code, signed_out.json()["error"]) == (401, "signed_out")
+    sub = new_sub()
+    assert gw.sign_in(sub, email="ada@example.com", name="  Ada Lovelace ").status_code == 302
+    me = client.get("/api/me").json()
+    before = int(time.time())
+    answer = client.get(IDENTITY)
+    claims, after = thisbit_claims(answer), int(time.time())
+    assert answer.headers["cache-control"] == "no-store"
+    assert answer.headers["cross-origin-resource-policy"] == "same-origin"
+    assert (claims["sub"], claims["name"]) == (me["user"]["npub"], "Ada Lovelace")
+    assert sub not in answer.text, "the provider's subject stays inside the gateway"
+    assert "email" not in claims, "a public gateway's address is the provider's word alone: never signed"
+    assert "aud" not in claims
+    assert before <= claims["iat"] <= after and claims["exp"] - claims["iat"] == ASSERTION_LIFETIME_S
+    for site, status in (("same-origin", 200), ("none", 200), ("same-site", 403), ("cross-site", 403)):
+        marked = client.get(IDENTITY, headers={"Sec-Fetch-Site": site})
+        assert marked.status_code == status, (site, marked.text)
+        if status == 403:
+            assert marked.json()["error"] == "cross_site"
+    # A session that ends sooner than ASSERTION_LIFETIME_S ends its identity with it.
+    soon = int(time.time()) + 120
+    browser_as(gw, None)
+    assert gw.sign_in(new_sub(), email="grace@example.com", name=None, exp=soon).status_code == 302
+    claims = thisbit_claims(client.get(IDENTITY))
+    assert (claims["exp"], claims["name"]) == (soon, "grace@example.com"), "no name: the email is shown"
+    # No name Thisbit can show (1 character, or one with an invisible format character) and no email.
+    for name in ("X", "Ada\u200b Lovelace"):
+        browser_as(gw, None)
+        assert gw.sign_in(new_sub(), email=None, name=name).status_code == 302
+        refused = client.get(IDENTITY)
+        assert (refused.status_code, refused.json()["error"]) == (422, "identity_refused"), name
+    browser_as(gw, None)
+    assert client.get(IDENTITY).status_code == 401
+    # Off: a gateway without the pair signs nobody, signed in or not.
+    off = make_gateway()
+    assert off.sign_in(new_sub(), email="ada@example.com", name="Ada").status_code == 302
+    assert (off.client.get(IDENTITY).status_code, off.client.get(IDENTITY).json()["error"]) == (404, "not_found")
+
+
+def test_a_private_gateway_signs_its_admitted_address_for_the_site_its_id_names(make_gateway):
+    """On a private gateway the account's address is one the provider verified and the allowlists
+    admitted: it is signed as `email`, lower-cased, which Thisbit matches to a workspace member;
+    THISBIT_SITE_ID is `aud`. An address under a special-use domain, which Thisbit's address check
+    refuses, is left out so the person still joins as their `sub`. A session whose admission was
+    withdrawn gets no identity."""
+    gw = make_gateway(**PRIVATE, **THISBIT, THISBIT_SITE_ID=THISBIT_SITE_ID)
+    sub = new_sub()
+    session = private_sign_in(gw, sub, "ada@work.example")
+    claims = thisbit_claims(gw.client.get(IDENTITY))
+    me = gw.client.get("/api/me").json()
+    assert (claims["sub"], claims["email"], claims["name"], claims["aud"]) == (
+        me["user"]["npub"], "ada@work.example", "ada@work.example", THISBIT_SITE_ID)
+    # The same subject refused at a later sign-in (an address the lists do not admit) loses its
+    # admission, and with it every session it held: the old cookie vouches for nobody.
+    browser_as(gw, None)
+    assert gw.sign_in(sub, email="mallory@elsewhere.example", **VOUCHED).status_code == 403
+    browser_as(gw, session)
+    assert gw.client.get(IDENTITY).status_code == 401
+    special = make_gateway(ALLOWED_EMAIL_DOMAINS="corp.test", **THISBIT)
+    private_sign_in(special, new_sub(), "lin@corp.test")
+    claims = thisbit_claims(special.client.get(IDENTITY))
+    assert "email" not in claims and claims["name"] == "lin@corp.test"
+
+
+def test_on_the_company_origin_the_identity_follows_the_principal_and_redirects_stay_under_wire(
+        make_gateway, tenant_relay):
+    """Under /wire the browser's credential is the Console's principal, so the identity is signed
+    for the account a principal names, and never past its `exp`. A widget's own GET there carries
+    no bearer (and the edge strips cookies toward the gateway): 401, which is why a hosted page
+    names its Console's identity route instead (relay.toml.example). Every redirect the gateway makes
+    from a /wire request stays under /wire, trailing slash or not: `/wire/api/me/` is
+    `/wire/api/me`, never the Console's `/api/me`, and `/wire/auth/login/` reaches the hosted page."""
+    gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, **ACME, **THISBIT)
+    client = gw.client
+    widget = client.get(f"{WIRE}{IDENTITY}", headers={"Cookie": "__Host-cw_session=x"})
+    assert (widget.status_code, widget.json()["error"]) == (401, "signed_out")
+    held = principal("42", name="Ada")
+    me = client.get(f"{WIRE}/api/me", headers=held).json()
+    claims = thisbit_claims(client.get(f"{WIRE}{IDENTITY}", headers=held))
+    assert (claims["sub"], claims["name"], claims["email"]) == (me["user"]["npub"], "Ada", "ada@acme.example")
+    issued = jwt.decode(held["Authorization"].split(" ", 1)[1], options={"verify_signature": False})
+    assert claims["exp"] == min(claims["iat"] + ASSERTION_LIFETIME_S, issued["exp"])
+    stale = client.get(f"{WIRE}{IDENTITY}", headers=principal("42", exp=int(time.time()) - 5))
+    assert (stale.status_code, stale.json()["error"]) == (401, "signed_out")
+    for asked, location in ((f"{WIRE}/api/me/", f"{TENANT_BASE}/api/me"),
+                            (f"{WIRE}{IDENTITY}/", f"{TENANT_BASE}{IDENTITY}"),
+                            (f"{WIRE}/auth/login/", f"{TENANT_BASE}/auth/login"),
+                            (f"{WIRE}/auth/login", f"{TENANT_BASE}/")):
+        answer = client.get(asked, headers=held, follow_redirects=False)
+        assert answer.headers.get("location") == location, (asked, answer.status_code, answer.headers)
+        assert answer.status_code in (303, 307) and "set-cookie" not in answer.headers
+    followed = client.get(f"{WIRE}/api/me/", headers=held)
+    assert followed.status_code == 200 and followed.json()["user"]["npub"] == me["user"]["npub"]
+    # The gateway itself is no page at /wire or /wire/: the edge serves the hosted page there.
+    for path in (WIRE, f"{WIRE}/"):
+        assert client.get(path, follow_redirects=False).status_code == 404, path
+
+
+def thisbit_verify(assertion: str, *, site_id: str, require_aud: bool) -> dict:
+    """Thisbit's own `verify` (app/host_identity.py), run in a Thisbit checkout's interpreter: the
+    person it admits, or {"refused": why}. Skipped without THISBIT_SRC (a checkout of Thisbit whose
+    `.venv`, or THISBIT_PYTHON, imports it): then only the rules thisbit_claims and gateway/thisbit.py
+    restate are held, and Thisbit's own reading of an assertion is not exercised."""
+    src = os.environ.get("THISBIT_SRC")
+    if not src:
+        pytest.skip("THISBIT_SRC is not set: Thisbit's own host-identity verifier is not run here")
+    python = os.environ.get("THISBIT_PYTHON") or str(Path(src) / ".venv" / "bin" / "python")
+    program = (
+        "import json, sys, uuid\n"
+        "from app.host_identity import HostIdentityError, verify\n"
+        "asked = json.load(sys.stdin)\n"
+        "try:\n"
+        "    user = verify(asked['assertion'], asked['secret'], site_id=uuid.UUID(asked['site_id']),\n"
+        "                  require_aud=asked['require_aud'])\n"
+        "except HostIdentityError as exc:\n"
+        "    print(json.dumps({'refused': str(exc)}))\n"
+        "else:\n"
+        "    print(json.dumps({'subject': user.subject, 'name': user.name, 'email': user.email,\n"
+        "                      'expires_at': int(user.expires_at.timestamp())}))\n")
+    done = subprocess.run([python, "-c", program], cwd=src, capture_output=True, text=True, check=False,
+                          input=json.dumps({"assertion": assertion, "secret": THISBIT_SECRET, "site_id": site_id,
+                                            "require_aud": require_aud}))
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_thisbit_admits_the_identities_this_gateway_signs(make_gateway):
+    """The real-contract witness: Thisbit's own `verify` admits what the gateway signs, as the
+    person the gateway named. With THISBIT_SITE_ID it holds on an identity_only site (`aud`
+    required) and is refused for another site; without it, an ordinary site admits it."""
+    gw = make_gateway(**PRIVATE, **THISBIT, THISBIT_SITE_ID=THISBIT_SITE_ID)
+    private_sign_in(gw, new_sub(), "ada@work.example")
+    signed = gw.client.get(IDENTITY).json()["identity"]
+    claims = thisbit_claims(gw.client.get(IDENTITY))
+    admitted = thisbit_verify(signed, site_id=THISBIT_SITE_ID, require_aud=True)
+    me = gw.client.get("/api/me").json()
+    assert admitted == {"subject": me["user"]["npub"], "name": "ada@work.example", "email": "ada@work.example",
+                        "expires_at": admitted["expires_at"]}
+    assert abs(admitted["expires_at"] - claims["exp"]) <= 1
+    elsewhere = thisbit_verify(signed, site_id="00000000-0000-4000-8000-000000000000", require_aud=False)
+    assert elsewhere == {"refused": "the signed identity is for a different site"}
+    plain = make_gateway(**THISBIT)
+    assert plain.sign_in(new_sub(), email="ada@example.com", name="Ada").status_code == 302
+    ordinary = thisbit_verify(plain.client.get(IDENTITY).json()["identity"], site_id=THISBIT_SITE_ID,
+                              require_aud=False)
+    assert (ordinary.get("name"), ordinary.get("email")) == ("Ada", None), ordinary
+    assert "refused" in thisbit_verify(plain.client.get(IDENTITY).json()["identity"], site_id=THISBIT_SITE_ID,
+                                       require_aud=True), "an identity_only site needs THISBIT_SITE_ID"
+

@@ -61,6 +61,8 @@ environment.
 | `CONSOLE_PRINCIPAL_KEYS`, `CONSOLE_PRINCIPAL_ISSUER` | with `PUBLIC_PATH`, both | The Console's Ed25519 public keys (64 hex each, separated by commas or spaces, more than one while it rotates) and its issuer, compared byte for byte with a principal's `iss`. See [The Console's principal](#the-consoles-principal). One without the other, or either without `PUBLIC_PATH`, the gateway does not start. |
 | `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY`, `TENANT_CONTAINER_ID` | no, but all three or none | Behind a tenant edge: the edge's Ed25519 public keys (64 hex each, separated by commas or spaces, more than one while it rotates), the company's access policy (`sso`, `sso+network` or `private`) and the company container this gateway serves. Every request but `/healthz` must then carry the edge's attestation (see [The tenant edge's attestation](#the-tenant-edges-attestation)), and a Console principal must name the same container. One or two of them set, the gateway does not start. |
 | `TRUSTED_ROOM_AUTHORITIES` | no | Private gateways only: keeper keys (`npub1…` or 64 hex, separated by commas or spaces) whose signed grants are redeemed for rooms no account of this gateway created. Unset, a private gateway takes no such grant. Set but empty or malformed, the gateway does not start. |
+| `THISBIT_IDENTITY_SECRET`, `THISBIT_SITE_KEY` | no, but both or neither | A Thisbit site's identity secret (`is_…`, shown once when signed-in reviewers are turned on) and its publishable key (`pk_…`). Together they turn on `GET /api/thisbit-identity` (see [Thisbit review](#thisbit-review)). One without the other, or a key that is not a `pk_` key, the gateway does not start. |
+| `THISBIT_SITE_ID` | no | The same site's id (a UUID). With it every identity names the site in `aud`, which Thisbit compares with the site's id (never its key) and requires on an `identity_only` site. Without the two above, the gateway does not start. |
 
 A value that is missing or malformed stops the process with a message naming it.
 
@@ -193,8 +195,9 @@ setting either cookie.
   to `PUBLIC_ORIGIN` must name `/wire` or a path under `/wire/` (whole segments: `/wirex` is not
   under it), or `/.well-known/oauth-protected-resource/wire/mcp`, the RFC 9728 §3.1 metadata of the
   resource `<PUBLIC_ORIGIN>/wire/mcp`. Anything else is `404` `not_found` before any route runs: the
-  rest of the origin is the Console's. The gateway takes the base off itself, so the proxy forwards
-  these paths unchanged. Legacy origins are served at their root, as before.
+  rest of the origin is the Console's. The gateway takes the base off itself (it is the request's
+  ASGI `root_path`, so a redirect it makes, such as `/wire/api/me/` to `/wire/api/me`, stays under
+  it), so the proxy forwards these paths unchanged. Legacy origins are served at their root, as before.
 - **The request then acts for that origin and base alone.** Its `Origin` check takes that origin,
   so a page of the gateway's other origin is another site. Its RFC 9728 metadata, OpenAPI `servers`
   and `WWW-Authenticate` name that base's `/mcp`. A bearer must name that base (or its `/mcp`; on a
@@ -203,7 +206,8 @@ setting either cookie.
   that origin's `/mcp` and returns to its `/auth/callback`, and its session cookie holds there
   alone. A session from before sessions named their origin counts as `PUBLIC_ORIGIN`'s. On the
   origin with a base path there is no sign-in, cookie or `/auth/*` route of the gateway's
-  (`404`): browsers sign in with [the Console's principal](#the-consoles-principal).
+  (`404`; `GET /wire/auth/login` alone is a `303` to the hosted page at `/wire/`): browsers sign in
+  with [the Console's principal](#the-consoles-principal).
 - **A company's Crosswire.** With `TENANT_DOMAIN` set, the gateway serves one company on that
   company's origin, `https://<company>.<TENANT_DOMAIN>` (one lowercase DNS label, no port), under
   `PUBLIC_PATH` (`/wire`), with `RELAY_PUBLIC_URL = wss://<company>.<TENANT_DOMAIN>/wire`. The
@@ -275,6 +279,42 @@ the account its `sub` made, or a principal-made account it is linked to. The lin
 issuer and account, by the first bearer whose verified, admitted address is that account's recorded
 one, and never moved. A bearer whose `sub` is written as a Console account's (`console:…`) is refused.
 
+### Thisbit review
+
+With `THISBIT_IDENTITY_SECRET` and `THISBIT_SITE_KEY` set, the gateway enrolls its signed-in people in
+a Thisbit review of the console as signed-in reviewers: no review link and no name prompt, and the
+same person is the same reviewer in every browser. Thisbit's widget reads a same-origin URL named by
+its tag's `data-identity-url`, which `[console] extra_script.identity_url` writes
+(`relay.toml.example`), and joins with what it answers.
+
+`GET /api/thisbit-identity` answers `200 {"identity": "<JWT>"}` for the browser's signed-in account,
+read as every browser read is (the session cookie, and on a private gateway its admission; on the
+company origin, the Console's principal). The JWT is HS256 under the site's identity secret, the one
+algorithm Thisbit takes, with:
+
+- `sub`: the account's public address (its `npub1…`), the same whichever way the account signs in,
+  and never the provider's subject;
+- `name`: the account's display name, else its email, as Thisbit shows a reviewer: 2 to 60 characters
+  with no control or invisible formatting characters. An account with neither gets `422`
+  `identity_refused`, since Thisbit would refuse it;
+- `email`: on a private gateway only, where every account's address is one the provider verified and
+  the allowlists admitted. Thisbit matches it to a member of its workspace, so a public gateway, whose
+  addresses are the provider's word alone, signs none. An address under a special-use domain
+  (`.test`, `.local` and the like), which Thisbit's address check refuses, is left out too;
+- `aud`: `THISBIT_SITE_ID`, when set;
+- `iat` and `exp`: 15 minutes, the lifetime the company Console gives the review identities it signs
+  for the same widget, and never past the session or principal that vouched for it. The widget asks
+  again once it has passed, so a session that ended stops vouching then.
+
+It needs no `X-Crosswire-Requested-With` header, since the widget sends none. A request the browser
+marks as from another site (`Sec-Fetch-Site: cross-site` or `same-site`) is `403` `cross_site`, and the
+answer carries `Cache-Control: no-store` and `Cross-Origin-Resource-Policy: same-origin`. Signed out it
+is `401` `signed_out`; with the two variables unset, `404`.
+
+On a company origin the edge strips the cookie jar toward `/wire/*`, and the widget's own request
+carries no principal, so the gateway cannot tell who it is for: there, point `identity_url` at the
+Console's own review identity route, which signs the person its session holds for the company's site.
+
 ### The tenant edge's attestation
 
 With `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY` and `TENANT_CONTAINER_ID` set, the edge
@@ -312,11 +352,12 @@ enforcement starts. With none of the three set, the header is ignored.
 |---|---|
 | `GET /healthz` | `{ok: true}` |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata for `<origin>/mcp` of the origin asked |
-| `GET /auth/login` | 302 to the provider with PKCE S256, a single-use `state` bound to this browser by a cookie (`cw_oauth`: HttpOnly, SameSite=Lax, Secure on HTTPS, `Path=/auth`), a `nonce`, and one audience, `<PUBLIC_ORIGIN>/mcp` |
+| `GET /auth/login` | 302 to the provider with PKCE S256, a single-use `state` bound to this browser by a cookie (`cw_oauth`: HttpOnly, SameSite=Lax, Secure on HTTPS, `Path=/auth`), a `nonce`, and one audience, `<PUBLIC_ORIGIN>/mcp`. On the origin with a base path, whose sign-in is the Console's, it is a `303` to the hosted page at `<base>/` instead, which takes the person to the Console's sign-in; nothing is started and no cookie is set. |
 | `GET /auth/callback` | Exchanges the code, checks the ID token (signature, `iss`, `aud`, `exp`, `nonce`), on a private relay checks the address, provisions the account, sets `cw_session` (HttpOnly, SameSite=Lax, Secure on HTTPS), and redirects to `/#relay`. A sign-in that cannot finish ends on a page that says why, with Try again and a link back to the console. The page runs no script and loads nothing. |
 | `POST /auth/logout` | Clears the session, then redirects to `/#relay`. |
 | `GET /auth/logout` | A page whose one button posts the sign-out; visiting it signs nobody out, so a cross-site link cannot end a session. It runs no script and loads nothing. It is the one answer sent with `Referrer-Policy: same-origin` (every other is `no-referrer`): under `no-referrer` a browser posts its form with `Origin: null`, which the same-origin check refuses. |
 | `GET /api/me` | The console's account panel: `{enabled, authenticated, relay_url, mcp_url}`, with `login_url` when signed out, and `logout_url`, `user`, `rooms` and `quotas` when signed in. On the origin with a base path it says `principal: true` instead of the two URLs: without a principal it answers `{authenticated: false}`; a principal that does not hold is `401` `principal_invalid`; and the first principal for a Console account makes or takes over its account. Each room is `{slug, group_id, created_at, keeper, role, epoch, held_epochs}`: `keeper` says the account holds the room's keeper registry, `role` is `read-write`, `read-only` or `write-only`, `epoch` the newest epoch its ring holds (0 for none) and `held_epochs` all of them. |
+| `GET /api/thisbit-identity` | `{identity}`: a short-lived Thisbit host assertion for the signed-in account, when `THISBIT_IDENTITY_SECRET` and `THISBIT_SITE_KEY` are set. See [Thisbit review](#thisbit-review). |
 | `POST /api/rooms` `{slug}` | Creates a room. |
 | `POST /api/rooms/join` `{token}` | Joins a room from another keeper's invite: an `nm1_` token or a join link that carries one. The invite must be for this relay, with no blob server of its own, and for this gateway's `CAMPAIGN`; it must give the room's keys (`read-write` or `read-only`); its NIP-29 `group`, `keyring` and `topic` must be one topic id; and its grant must be well formed. Anything else is refused with 400 before anything is sent. A room whose group is `bus` is refused with 400 `reserved_room` (MCP's `channel=bus` is the account's own campaign bus). The room quota, and a room the account already keeps (409 `room_exists`), are checked before the invite is spent. The token reaches nostr-mailbox's `join` after `--`, so no text a person sends reaches a command line. An invite this gateway minted is held to its terms first: one its keeper cancelled is 410 `invite_cancelled`, and one minted for another email address is 403 `invite_email_mismatch` (the address is not said). When the room's keeper is an account of this gateway, the keeper's home admits the new member at once, in the invite's role and history (`topic approve`): the ncli relay keeps no record of a join that spent an invite's code, so nostr-mailbox's keeper would not learn of it by itself. If that admission fails, the join answers 502 `keeper_admission_failed`, the member keeps the room, and the keeper's next access read with `?sync=1` admits it. |
 | `GET /api/rooms/<slug>/messages?limit=` | The room's newest messages, decrypted, oldest first (default 50, 1 to 200): `{room, group_id, limit, total, messages, senders, rejected}`. Each message has `id`, `created_at`, `at_iso`, `pubkey`, `npub`, `mine`, `meta` (`harness`, `machine`, `session_id`), `kind`, `subject`, `body`, `urgency`, `action`, `to`, `reply_to` and `refs`. A post this gateway signed for a client elsewhere (the console, a hosted MCP or OpenAPI client) shows no `machine`. `senders` has one row per key and harness: `pubkey`, `npub`, `mine`, `harness`, `machines`, `sessions` (how many), `messages` and `message_count` (both how many messages it wrote in the room, not only on this page), `last_at` and `last_at_iso`. A key the relay no longer lets into the room (its keeper removed it) gets 403 `not_a_member`, never 502. |
