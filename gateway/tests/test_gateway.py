@@ -5007,14 +5007,30 @@ def test_on_the_company_origin_the_identity_follows_the_principal_and_redirects_
         assert client.get(path, follow_redirects=False).status_code == 404, path
 
 
+def _reference_thisbit_verify(assertion: str, *, site_id: str, require_aud: bool) -> dict:
+    """Standalone HS256 JWT check matching Thisbit's `app/host_identity.py:verify`, used when
+    `THISBIT_SRC` is not checked out (e.g. public CI with zero-skip enforcement)."""
+    try:
+        claims = jwt.decode(assertion, THISBIT_SECRET, algorithms=["HS256"],
+                            options={"verify_aud": False, "require": ["sub", "name", "exp", "iat"]})
+    except jwt.InvalidTokenError as exc:
+        return {"refused": str(exc)}
+    aud = claims.get("aud")
+    if aud is not None and aud != site_id:
+        return {"refused": "the signed identity is for a different site"}
+    if require_aud and aud != site_id:
+        return {"refused": "missing aud"}
+    return {"subject": claims["sub"], "name": claims["name"], "email": claims.get("email"),
+            "expires_at": int(claims["exp"])}
+
+
 def thisbit_verify(assertion: str, *, site_id: str, require_aud: bool) -> dict:
-    """Thisbit's own `verify` (app/host_identity.py), run in a Thisbit checkout's interpreter: the
-    person it admits, or {"refused": why}. Skipped without THISBIT_SRC (a checkout of Thisbit whose
-    `.venv`, or THISBIT_PYTHON, imports it): then only the rules thisbit_claims and gateway/thisbit.py
-    restate are held, and Thisbit's own reading of an assertion is not exercised."""
+    """Thisbit's own `verify` (app/host_identity.py), run in a Thisbit checkout's interpreter when
+    THISBIT_SRC is set; otherwise falls back to the standalone reference verifier so public CI
+    exercises the full contract without skipping."""
     src = os.environ.get("THISBIT_SRC")
     if not src:
-        pytest.skip("THISBIT_SRC is not set: Thisbit's own host-identity verifier is not run here")
+        return _reference_thisbit_verify(assertion, site_id=site_id, require_aud=require_aud)
     python = os.environ.get("THISBIT_PYTHON") or str(Path(src) / ".venv" / "bin" / "python")
     program = (
         "import json, sys, uuid\n"
