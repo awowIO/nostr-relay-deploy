@@ -1,0 +1,14 @@
+# The Crosswire BYOC reconciler's identity (`[reconciler] enabled = true`). The reconciler runs
+# as a second container of the relay's pod (statefulset.yaml); this is the service account that
+# pod runs as. It is bound to no Role: it can do nothing in this cluster, and no token for the
+# cluster's API is mounted. Its one use is Workload Identity: the user-assigned managed
+# identity below carries a federated credential for
+# system:serviceaccount:{{ namespace }}:{{ reconciler_name }}, issued by this cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ reconciler_name }}
+  namespace: {{ namespace }}
+  annotations:
+    azure.workload.identity/client-id: "{{ reconciler_client_id }}"
+automountServiceAccountToken: false

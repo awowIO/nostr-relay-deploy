@@ -18,14 +18,16 @@ a local POSIX block disk (requiring Azure Files NFS).
 ## Status
 
 This is a specification. It builds on what the relay, the gateway and nostr-mailbox already do,
-and says where it goes beyond them.
+and says where it goes beyond them. The [reconciler](../reconciler/README.md) is built, and its
+page specifies the two documents (`crosswire.control/v1`) field by field.
 
 | Exists today | Specified here, not built |
 | --- | --- |
 | The digest-pinned ncli relay and its three gates (`templates/shared/relay.yaml`) | The control plane's directory sync, attribution registry, release catalogue and receipt store |
-| Tested Kubernetes StatefulSet (`--target kubernetes`, ready for AKS) and Docker Compose (`--target compose`) templates | The reconciler |
-| The [signup gateway](../gateway/README.md): private relays, a company's own host, the tenant edge's attestation, a keeper's room administration | The Marketplace offer (no-publisher-access plan first) |
-| nostr-mailbox's keeper and relay-admin commands, epoch keys in NIP-59 gift wraps, person-signed seat certificates | Everything under [Open points](#open-points) |
+| Tested Kubernetes StatefulSet (`--target kubernetes`, ready for AKS) and Docker Compose (`--target compose`) templates | The Marketplace offer (no-publisher-access plan first) |
+| The [reconciler](../reconciler/README.md) (v1), an optional second container on both targets (`[reconciler] enabled = true`), tested against the pinned ncli | A client that signs a sealed room's approvals |
+| The [signup gateway](../gateway/README.md): private relays, a company's own host, the tenant edge's attestation, a keeper's room administration | Everything under [Open points](#open-points) |
+| nostr-mailbox's keeper and relay-admin commands, epoch keys in NIP-59 gift wraps, person-signed seat certificates | |
 | The dedicated Azure VM starter (`examples/azure-vm/`), compiled with Bicep and not yet deployed | |
 
 ## Two tiers, one split
@@ -83,7 +85,7 @@ No arrow enters the virtual network from outside the customer's own networks.
 | --- | --- | --- |
 | ncli relay | The pinned image, one replica, reachable only inside the virtual network | Events as stored: ciphertext, and who wrote to which room or key and when. Group rosters. Blobs. |
 | crosswire-gateway (optional) | Sign-in, hosted rooms and Hosted MCP for people without a CLI | Each hosted account's sealed key and room keyrings, and the plaintext of a hosted room while it serves it |
-| Reconciler | One process with outbound access only. Relay administrator, and keeper of the rooms the directory manages | The directory keeper's key and the epoch keys of those rooms |
+| Reconciler | One process with outbound access only. Relay administrator, and keeper of the rooms the directory manages | The directory keeper's key, the epoch keys of those rooms, and the relay's signing key, which ncli's admin CLI signs with |
 | Azure Managed Disk | Encrypted Premium SSD attached directly to the AKS StatefulSet pod (CSI) or the dedicated Azure VM (local POSIX ext4, native snapshots — no NFS locking risk) | The relay's store and blobs; the gateway's database |
 | Key Vault | The customer's | The relay signing key, the gateway's secrets, the directory keeper's key |
 | Managed identity | User-assigned, with no secret to hold | Reads its secrets in the vault. Proves the data plane to the control plane. |
@@ -194,7 +196,10 @@ needed:
   removals automatically, backed by Entra-signed `npub` binding receipts on every enrolled key.
 - **Sealed rooms (opt-in per room, e.g. `#sec-incidents`, `#exec`):** Removals and epoch
   rotations still run immediately on group exit, while new admissions wait for an existing human
-  room owner to approve before the room's NIP-44 key is wrapped to the new seat.
+  room owner to approve before the room's NIP-44 key is wrapped to the new seat. The approval is
+  the owner's own signature (a NIP-29 put-user event), which the control plane carries and cannot
+  make. The room's owners are pinned in the data plane: the control plane can take one away,
+  and can neither add one nor unseal the room ([Rooms](../reconciler/README.md#rooms)).
 
 ### Human-to-agent attribution
 
@@ -220,8 +225,9 @@ disabled or deleted, their keys leave every room and the relay. In order:
    to it, and the room rotates to a new epoch whose NIP-44 key is gift-wrapped (NIP-59) to the
    remaining readers only.
 3. For a person who left the tenant, the relay administrator evicts each key
-   (`ncli relay members remove`) and revokes the open relay invite codes those keys minted,
-   which eviction alone leaves valid until they expire.
+   (`ncli relay members remove`) and revokes every open relay invite code, which eviction alone
+   leaves valid until they expire. Every one, because the pinned ncli records no minter with a
+   code: it cannot say which the departed keys minted.
 4. The gateway withdraws the account's admission: its sessions end, its bearers are refused and
    its open streams close.
 5. The receipt records each key, each room, the epoch rotated to, and when it was ordered and
@@ -253,7 +259,9 @@ own logs, so the control plane's audit trail can be checked against them.
 
 ## v1: the pull-based reconciler
 
-The reconciler is one process in the customer's environment with no ingress.
+The reconciler is one process in the customer's environment with no ingress. It is built:
+[`reconciler/`](../reconciler/README.md), rendered beside the relay by `hydrate.py` with
+`[reconciler] enabled = true`.
 
 1. It takes a token as the managed identity and asks the control plane for the desired state.
 2. It checks the signature against the pinned key, that the document is for this tenant and
@@ -266,7 +274,8 @@ What that gives, and how a customer checks it:
 
 - **Zero inbound holes.** Every connection starts inside. The environment is internal and the
   storage account's public endpoint is off, so there is no rule to open and no address to scan.
-  Outbound, the reconciler needs one destination: the control plane.
+  Outbound, the reconciler needs the control plane and the endpoint that proves its identity:
+  Entra's token endpoint on AKS, the instance metadata service on a VM.
 - **Zero Azure Resource Manager permissions.** AWOW has no principal with a role in the
   subscription, and the data plane's identity holds one data-plane role, on its own secrets.
   `az role assignment list --all --assignee <identityPrincipalId>` shows exactly that.
@@ -282,7 +291,15 @@ What it costs:
   pipeline deploys the template again.
 - **Offboarding waits for a poll.** The data plane asks; nothing can be pushed to it.
 - **The reconciler holds the directory keeper's key.** It is in the customer's vault and never
-  leaves, and it is one more secret in the data plane.
+  leaves, and it is one more secret in the data plane. It holds the relay's signing key too.
+- **It shares the relay's pod.** ncli's admin CLI reaches a relay only at `localhost`, so the
+  reconciler is a second container of the relay's pod (or a Compose service in its network
+  namespace). The pod's readiness is then both containers', and its NetworkPolicy opens DNS and
+  HTTPS out, where the relay alone opens nothing.
+- **The keeper works at the relay's pace.** It is one key under the relay's per-key budgets, and
+  one admission is some seventy to a hundred reads: with `events_per_minute = 60` a first sync
+  of a large directory takes hours, not seconds. Removals go first in every pass
+  ([The relay's budget](../reconciler/README.md#the-relays-budget)).
 
 ## v2: the Azure Marketplace Managed Application
 
@@ -352,11 +369,21 @@ Still to decide or witness on a real deployment:
 - **Where the directory is read.** Specified here: by the control plane, by consent. A stricter
   variant gives the data plane's identity the read in its own tenant, so the control plane holds
   the mapping and never the membership.
-- **The reconciler's reach to the relay's admin CLI.** On AKS, the reconciler runs as a sidecar
-  in the `StatefulSet` pod sharing the `ncli` volume; on the dedicated Azure VM, it runs beside
-  `ncli` in Docker Compose. That `ncli`'s admin CLI operates cleanly from a sibling container on
-  the same volume still needs a live witness.
-- **Which open invite codes a departed key minted.** Whether `ncli relay invites list` names the
-  minter decides whether step 3 of offboarding can be exact.
+- **The control plane's half of `crosswire.control/v1`.** The reconciler's contract and its test
+  vector are in [`reconciler/`](../reconciler/README.md); the two implementations have not yet
+  been run against each other.
+- **Who signs a sealed room's approvals.** No client does yet: nostr-mailbox has no command for
+  an owner who is not the room's keeper, and the gateway no route. Until one does, a sealed room
+  admits its pinned owners and nobody else.
 - **Live Azure deployment smoke test** for [`examples/azure-vm/`](../examples/azure-vm/README.md)
-  (and AKS Workload Identity + Key Vault CSI wiring).
+  and for the reconciler on AKS: Workload Identity's token exchange, Key Vault CSI for the two
+  Secrets, and the pod's egress under the cluster's own network policy engine.
+
+Witnessed since, against the pinned ncli image in Docker (`reconciler/tests`):
+
+- **The reconciler's reach to the relay's admin CLI.** It works from a sibling container that
+  shares the relay's network namespace, with `relay.yaml` and the relay's signing key and none
+  of the relay's volume. It does not work from a container that is only on the same network:
+  the CLI dials `localhost:5500` whatever `--admin-url` says.
+- **Which open invite codes a departed key minted.** `ncli relay invites list` names no minter,
+  so offboarding revokes every open code.

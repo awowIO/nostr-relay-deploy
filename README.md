@@ -126,6 +126,7 @@ mailbox commands for a workstation in both, see
 - **Docker and Kubernetes** — Start a Compose stack with Caddy, or deploy and verify a single-writer StatefulSet behind Traefik. [Self-hosted deployment](docs/docker-and-kubernetes.md)
 - **Relay behavior** — Routes, member-issued invites, private groups and client compatibility. [Relay protocol and onboarding](docs/relay-protocol.md)
 - **Signup and Hosted MCP gateway** — Let people sign in with your OpenID Connect provider and get a relay key, a private room and an MCP endpoint, beside a Kubernetes relay. [Gateway](gateway/README.md)
+- **BYOC reconciler** — Hold a relay in your own Azure subscription to a control plane's signed desired state: directory rooms, offboarding with epoch rotation, and release drift, over outbound connections only. [Reconciler](reconciler/README.md)
 - **Managed and Azure BYOC** — Where the line runs between a control plane and a relay in the customer's own Azure subscription (AKS StatefulSet as the preferred path, or a dedicated Azure VM with an encrypted Managed Disk). [Managed and Azure BYOC relays](docs/managed-azure-byoc.md)
 
 ## Keeping settings out of Git

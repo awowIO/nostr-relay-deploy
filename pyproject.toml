@@ -1,7 +1,7 @@
 [project]
 name = "nostr-relay-deploy"
 version = "0.1.0"
-description = "Deployment templates and hydration tool for a private, invite-gated Nostr + Blossom relay (Kubernetes, Docker Compose), with its Web Console and a signup gateway."
+description = "Deployment templates and hydration tool for a private, invite-gated Nostr + Blossom relay (Kubernetes, Docker Compose), with its Web Console, a signup gateway and a BYOC reconciler."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
@@ -17,7 +17,12 @@ gateway = [
     "cryptography==51.0.0",
     "coincurve==21.0.0",
 ]
-dev = ["pytest>=8", "ruff>=0.11", { include-group = "gateway" }]
+# The BYOC reconciler's direct dependencies, at the versions its image installs (reconciler/requirements.txt).
+reconciler = [
+    "cryptography==51.0.0",
+    "coincurve==21.0.0",
+]
+dev = ["pytest>=8", "ruff>=0.11", { include-group = "gateway" }, { include-group = "reconciler" }]
 
 [tool.uv]
 # Every package of the gateway's image at the version it installs (gateway/requirements.txt), so
@@ -48,7 +53,8 @@ constraint-dependencies = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "gateway/tests"]
+testpaths = ["tests", "gateway/tests", "reconciler/tests"]
+markers = ["relay_settings: relay.toml.example settings a test's ncli relay is hydrated with instead"]
 
 [tool.ruff]
 line-length = 108

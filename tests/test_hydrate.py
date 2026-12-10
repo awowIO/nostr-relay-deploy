@@ -486,10 +486,11 @@ INIT_HOST = "relay.init-test.example"
 
 
 def only_for(target: str, data: dict | None = None) -> dict:
-    """A configuration without the sections of the targets other than `target`, and without
-    [console], which only a Kubernetes relay with its Web Console renders from."""
+    """A configuration without the sections of the targets other than `target`, without
+    [console], which only a Kubernetes relay with its Web Console renders from, and without
+    [reconciler], which is always optional."""
     data = example_dict() if data is None else data
-    for section in (*TARGET_SECTION_NAMES, "console"):
+    for section in (*TARGET_SECTION_NAMES, "console", "reconciler"):
         if section != hydrate.TARGET_SECTIONS[target]:
             del data[section]
     return data
@@ -517,6 +518,7 @@ def test_a_configuration_needs_only_the_sections_of_the_targets_it_renders(tmp_p
     assert [s for s in (*TARGET_SECTION_NAMES, "console")
             if f"missing section [{s}]: --target all renders every section" in message] \
         == [s for s in (*TARGET_SECTION_NAMES, "console") if s != hydrate.TARGET_SECTIONS[target]]
+    assert "[reconciler]" not in message, "no target needs a reconciler"
 
 
 def test_a_section_kept_for_another_target_is_still_checked_in_full(tmp_path):

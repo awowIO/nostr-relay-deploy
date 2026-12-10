@@ -1,5 +1,7 @@
 # The relay opens no connection of its own: it needs no DNS, no upstream and no egress
-# at all. It accepts connections on 5500 from Traefik, when it has an IngressRoute
+# at all. (With `[reconciler] enabled = true` its pod has a second container that does: the
+# egress below then opens DNS and HTTPS for it, and for nothing else in this namespace.)
+# It accepts connections on 5500 from Traefik, when it has an IngressRoute
 # (`kubernetes.ingress_enabled`), and from the networks in `kubernetes.direct_sources`,
 # which reach the Service or its external IPs (service.yaml) with no Traefik in between.
 # With neither, nothing reaches it but `kubectl port-forward`, which enters the pod
@@ -11,7 +13,7 @@ spec:
   podSelector: { matchLabels: { app: {{ app_label }} } }
   policyTypes: [Ingress, Egress]
   {{ relay_ingress_block }}
-  egress: []
+  {{ relay_egress_block }}
 ---
 # Every pod of this namespace, including any added later, starts with no ingress and no
 # egress. Policies add up: the relay's (above) and the console's (console.yaml) are the

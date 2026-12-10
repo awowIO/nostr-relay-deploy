@@ -15,7 +15,8 @@
 
 Targets: kubernetes, compose (or all). A configuration needs the top-level relay settings,
 [hygiene] and the section of each target it renders, and [console] with
-kubernetes.web_console = true; --target all needs every section. Output goes to
+kubernetes.web_console = true; --target all needs every section but [reconciler], which is
+always optional. Output goes to
 .build/<target>/ or .build/<profile>/<target>/. Both .build/ and *.local.toml are gitignored.
 Standard library only, Python 3.12+.
 """
@@ -93,6 +94,21 @@ RAW_KEYS = ("<!-- raw-keys -->", "<!-- /raw-keys -->")
 # origin and the origins of [console] extra_script. The hosted page has no Org viewer and dials
 # no relay: it connects to its own origin only.
 VIEWER_RELAYS = "wss: ws://localhost:* ws://127.0.0.1:*"
+
+# The Crosswire BYOC reconciler (reconciler/README.md), with `[reconciler] enabled = true`: one
+# more container beside the relay. ncli's admin CLI signs with the relay's key and dials
+# `localhost:5500` and nothing else, so it shares the relay's network namespace: a second
+# container of the StatefulSet's pod, or a Compose service with network_mode "service:relay".
+RECONCILER_NAME = "nostr-relay-reconciler"     # its ServiceAccount, and the Secret of its keeper key
+RECONCILER_DATA = "/app/ncli/data"             # the relay's data mount, as the relay sees it
+RECONCILER_STATE = f"{RECONCILER_DATA}/reconciler"
+KEEPER_HOME = "/run/crosswire-keeper"          # memory-backed: the keeper's key never reaches the volume
+FEDERATED_TOKEN_DIR = "/var/run/secrets/azure/tokens"
+FEDERATED_TOKEN = "azure-identity-token"
+FEDERATED_AUDIENCE = "api://AzureADTokenExchange"   # the audience Entra takes a federated token for
+# The window of the relay's per-key budgets: `per: 1m` in templates/shared/relay.yaml. After the
+# relay rate-limits its key, the keeper stays quiet this long, so the budget is full again.
+LIMIT_WINDOW_SECONDS = 60
 
 # The Traefik Middlewares of the IngressRoute (ingressroute.yaml), in the relay's namespace.
 # Under a `relay_path`, the relay's root is `<relay_path>` and ncli answers only at `/`: ROOT
@@ -434,6 +450,67 @@ def same_origin_path(value: Any, where: str) -> str:
     return value
 
 
+_IMAGE_BY_DIGEST = re.compile(r"[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}")
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def pinned_image(value: Any, where: str) -> str:
+    """An image reference that carries its digest: nothing is pulled by tag."""
+    _require(str, value, where, "an image reference pinned by digest")
+    if not _IMAGE_BY_DIGEST.fullmatch(value):
+        raise ConfigError(f"{where} must be an image pinned by digest, such as "
+                          f"registry.example.com/crosswire-reconciler@sha256:<64 hex>, got {value!r}")
+    return value
+
+
+def https_origin(value: Any, where: str) -> str:
+    _require(str, value, where, "an https:// origin")
+    if not re.fullmatch(_HTTPS_ORIGIN, value):
+        raise ConfigError(f"{where} must be an https:// origin (a lowercase host and an optional port, no path or "
+                          f"trailing '/'), got {value!r}")
+    return value
+
+
+def public_keys(value: Any, where: str) -> list[str]:
+    _require(list, value, where, "a list of Ed25519 public keys, 64 lowercase hex characters each")
+    if not value or not all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in value):
+        raise ConfigError(f"{where} must hold at least one Ed25519 public key of 64 lowercase hex characters, "
+                          f"got {value!r}")
+    if len(set(value)) != len(value):
+        raise ConfigError(f"{where} lists a key twice")
+    return list(value)
+
+
+def uuid_text(value: Any, where: str) -> str:
+    _require(str, value, where, "a lowercase UUID")
+    if not _UUID.fullmatch(value):
+        raise ConfigError(f"{where} must be a lowercase UUID such as 00000000-0000-0000-0000-000000000000, "
+                          f"got {value!r}")
+    return value
+
+
+def relay_id(value: Any, where: str) -> str:
+    _require(str, value, where, "a relay id")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
+        raise ConfigError(f"{where} must be letters, digits, '.', '_' or '-' (at most 128), got {value!r}")
+    return value
+
+
+def token_audience(value: Any, where: str) -> str:
+    _require(str, value, where, "a token audience")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:/._-]*", value):
+        raise ConfigError(f"{where} must be a token audience such as api://crosswire-control (letters, digits, "
+                          f"':', '/', '.', '_' and '-'), got {value!r}")
+    return value
+
+
+def campaign_slug(value: Any, where: str) -> str:
+    _require(str, value, where, "a campaign slug")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", value):
+        raise ConfigError(f"{where} must be a campaign slug (a-z, 0-9, '.', '_' and '-', at most 64), got {value!r}")
+    return value
+
+
 # ============================================================================== schema
 @dataclass(frozen=True)
 class Field:
@@ -488,6 +565,20 @@ SCHEMA: dict[str, dict[str, Field]] = {
         "cpus": Field(compose_cpus),
         "memory_limit": Field(compose_bytes),
     },
+    "reconciler": {
+        "enabled": Field(boolean),
+        "image": Field(pinned_image, identifying=True),
+        "gateway_image": Field(optional(pinned_image), identifying=True),
+        "control_url": Field(https_origin, identifying=True),
+        "control_keys": Field(public_keys, identifying=True),
+        "control_audience": Field(token_audience, identifying=True),
+        "authority_host": Field(https_origin),
+        "tenant_id": Field(uuid_text, identifying=True),
+        "relay_id": Field(relay_id, identifying=True),
+        "identity_client_id": Field(uuid_text, identifying=True),
+        "campaign": Field(campaign_slug),
+        "poll_seconds": Field(positive_int),
+    },
     "hygiene": {
         "forbidden_tokens": Field(token_list),
     },
@@ -496,9 +587,11 @@ SCHEMA: dict[str, dict[str, Field]] = {
 
 # Every configuration has the top-level relay settings and [hygiene]; each target renders
 # from one section more, and a Kubernetes relay with its Web Console from [console] too. A file
-# may leave out the section of a target it never renders.
+# may leave out the section of a target it never renders, and [reconciler] always: without it
+# no reconciler is rendered, exactly as with `enabled = false`.
 BASE_SECTIONS = ("relay", "hygiene")
 TARGET_SECTIONS = {"kubernetes": "kubernetes", "compose": "compose"}
+OPTIONAL_SECTIONS = ("reconciler",)
 
 
 @dataclass
@@ -533,6 +626,8 @@ def _section_needed_by(section: str, targets: Iterable[str] | None) -> str | Non
     """Why `section` is required for `targets`, or None when it may be left out."""
     if section in BASE_SECTIONS:
         return "every configuration has it"
+    if section in OPTIONAL_SECTIONS:
+        return None
     if targets is None:
         return "--target all renders every section"
     named = [target for target in targets if TARGET_SECTIONS[target] == section]
@@ -679,6 +774,94 @@ def common_values(cfg: Config) -> dict[str, str]:
         "max_blob_bytes": str(relay["max_blob_bytes"]),
         "max_uploads_per_signer": str(relay["max_uploads_per_signer"]),
     }
+
+
+def reconciler_of(cfg: Config) -> dict[str, Any] | None:
+    """The [reconciler] settings when one is rendered, else None."""
+    return cfg["reconciler"] if "reconciler" in cfg and cfg["reconciler"]["enabled"] else None
+
+
+def reconciler_environment(cfg: Config, identity: str) -> dict[str, str]:
+    """The reconciler's own settings (reconciler/README.md), the secrets aside: the same on
+    both targets but for how it proves the managed identity (`identity`)."""
+    rec, relay = cfg["reconciler"], cfg["relay"]
+    env = {
+        "CONTROL_URL": rec["control_url"], "CONTROL_KEYS": " ".join(rec["control_keys"]),
+        "CONTROL_AUDIENCE": rec["control_audience"], "TENANT_ID": rec["tenant_id"], "RELAY_ID": rec["relay_id"],
+        "AZURE_IDENTITY": identity, "AZURE_CLIENT_ID": rec["identity_client_id"],
+        # The relay as NIP-42 names it, and where this container reaches it: its own loopback.
+        "RELAY_PUBLIC_URL": relay_url(relay), "RELAY_DIAL_URL": f"ws://127.0.0.1:{RELAY_PORT}",
+        # ncli's admin CLI reads relay.yaml as the relay does, with the relay's own name for itself.
+        "NCLI_CONFIG": "/app/ncli/relay.yaml", "NCLI_NIP11_URL": relay_url(relay), "CAMPAIGN": rec["campaign"],
+        "POLL_SECONDS": str(rec["poll_seconds"]), "RELAY_LIMIT_WINDOW_SECONDS": str(LIMIT_WINDOW_SECONDS),
+        "STATE_DIR": RECONCILER_STATE, "KEEPER_HOME": KEEPER_HOME,
+        "HOME": "/tmp",                             # where ncli's admin CLI keeps its own logs
+        # What this data plane runs, for the receipt's comparison with the release.
+        "RELEASE_NCLI_IMAGE": NCLI_IMAGE, "RELEASE_RECONCILER_IMAGE": rec["image"],
+    }
+    if rec["gateway_image"]:
+        env["RELEASE_GATEWAY_IMAGE"] = rec["gateway_image"]
+    if identity == "workload":
+        env["AZURE_AUTHORITY_HOST"] = rec["authority_host"]
+        env["AZURE_FEDERATED_TOKEN_FILE"] = f"{FEDERATED_TOKEN_DIR}/{FEDERATED_TOKEN}"
+    return env
+
+
+_RECONCILER_CONTAINER = """\
+- name: reconciler
+  # The Crosswire BYOC reconciler ([reconciler] in the configuration), pinned by digest. It
+  # opens no port. It reaches the relay at this pod's localhost:5500 and nowhere else, which is
+  # the one place ncli's admin CLI dials; it signs those requests with the relay's own key.
+  # It sets no resource requests or limits of its own: it takes what the node has spare.
+  image: {image}
+  env:
+{env}
+    - name: NCLI_NIP11_PRIVKEY
+      valueFrom:
+        secretKeyRef: {{ name: {signing_secret}, key: RELAY_SIGNING_KEY }}
+    # The directory keeper's key: 64 hex or nsec1. `--apply` makes one if the Secret is missing.
+    - name: KEEPER_KEY
+      valueFrom:
+        secretKeyRef: {{ name: {name}, key: KEEPER_KEY }}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: {{ drop: [ALL] }}
+  volumeMounts:
+    - {{ name: config, mountPath: /app/ncli/relay.yaml, subPath: relay.yaml, readOnly: true }}
+    # Its state file (the last generation applied, each sealed room's owners) lives in
+    # {state} on the relay's volume, so it outlives the pod.
+    - {{ name: data, mountPath: {data} }}
+    - {{ name: keeper-home, mountPath: {keeper_home} }}
+    - {{ name: reconciler-tmp, mountPath: /tmp }}
+    - {{ name: {token}, mountPath: {token_dir}, readOnly: true }}"""
+_RECONCILER_VOLUMES = """\
+# The keeper's nostr-mailbox home, in memory: its key file never reaches the volume or a
+# snapshot of it. Each room's keyring comes back from the keeper's own backup on the relay.
+- name: keeper-home
+  emptyDir: {{ medium: Memory }}
+- name: reconciler-tmp
+  emptyDir: {{}}
+# Workload Identity: a service account token for Entra alone, which the reconciler exchanges
+# for a token as the managed identity. It grants nothing in this cluster.
+- name: {token}
+  projected:
+    sources:
+      - serviceAccountToken: {{ audience: {audience}, path: {token} }}"""
+# With a reconciler the pod opens connections: DNS, and HTTPS to the control plane and to
+# Entra's token endpoint. A NetworkPolicy names no host, so 443 is open to any address; an
+# FQDN-aware policy (Cilium, Azure Firewall) can narrow it to those two.
+_RECONCILER_EGRESS = """\
+egress:
+  - to:
+      - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+        podSelector: { matchLabels: { k8s-app: kube-dns } }
+    ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+  - ports: [{ protocol: TCP, port: 443 }]"""
+
+
+def _yaml_env(env: dict[str, str], indent: str) -> str:
+    return "\n".join(f"{indent}- {{ name: {name}, value: {json.dumps(value)} }}" for name, value in env.items())
 
 
 AVOID_CONTROL_PLANE = """\
@@ -971,6 +1154,9 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
                  *(["ingressroute.yaml"] if k8s["ingress_enabled"] else []), "networkpolicy.yaml"]
     if console:
         resources.append("console.yaml")
+    reconciler = reconciler_of(cfg)
+    if reconciler:
+        resources.append("reconciler.yaml")
     if k8s["traefik_egress_network_policy"]:
         resources.append("traefik-networkpolicy.yaml")
     path = cfg["relay"]["relay_path"]
@@ -1018,6 +1204,18 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
         "console_name": CONSOLE_NAME,
         "console_image": CONSOLE_IMAGE,
         "console_port": str(CONSOLE_PORT),
+        # Without a reconciler these four are empty and the relay's egress is `[]`: the pod
+        # template and the policy are byte for byte what they were before there was one.
+        "reconciler_name": RECONCILER_NAME,
+        "reconciler_client_id": reconciler["identity_client_id"] if reconciler else "",
+        "reconciler_pod_block": f"serviceAccountName: {RECONCILER_NAME}" if reconciler else "",
+        "reconciler_container_block": _RECONCILER_CONTAINER.format(
+            image=reconciler["image"], env=_yaml_env(reconciler_environment(cfg, "workload"), "    "),
+            signing_secret=SIGNING_SECRET, name=RECONCILER_NAME, state=RECONCILER_STATE, data=RECONCILER_DATA,
+            keeper_home=KEEPER_HOME, token=FEDERATED_TOKEN, token_dir=FEDERATED_TOKEN_DIR) if reconciler else "",
+        "reconciler_volumes_block": _RECONCILER_VOLUMES.format(
+            token=FEDERATED_TOKEN, audience=FEDERATED_AUDIENCE) if reconciler else "",
+        "relay_egress_block": _RECONCILER_EGRESS if reconciler else "egress: []",
     }
     files = {name: render(_template("kubernetes", name), values, source=f"kubernetes/{name}")
              for name in [*resources, "kustomization.yaml"]}
@@ -1069,10 +1267,49 @@ handle @nip11 {{
 }}"""
 
 
+_RECONCILER_SERVICE = """\
+
+reconciler:
+  # The Crosswire BYOC reconciler ([reconciler] in the configuration), pinned by digest. It
+  # shares the relay's network namespace: ncli's admin CLI dials localhost:5500 and nothing
+  # else, and signs with the relay's own key. It publishes no port. On an Azure VM it asks the
+  # instance metadata service for a token as the VM's managed identity.
+  image: {image}
+  restart: unless-stopped
+  network_mode: "service:relay"
+  depends_on: [relay]
+  user: "65532:65532"
+  read_only: true
+  # The keeper's nostr-mailbox home is in memory: its key file never reaches the disk.
+  tmpfs: [/tmp, "{keeper_home}:uid=65532,gid=65532,mode=0700"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment:
+{env}
+    NCLI_NIP11_PRIVKEY: ${{RELAY_SIGNING_KEY:?Set RELAY_SIGNING_KEY}}
+    KEEPER_KEY: ${{KEEPER_KEY:?Set KEEPER_KEY}}       # the directory keeper's key, in .env
+  volumes:
+    - ./relay.yaml:/app/ncli/relay.yaml:ro
+    # Its state file (the last generation applied, each sealed room's owners) lives in
+    # ./data/reconciler, beside the relay's store.
+    - ./data:{data}"""
+_RECONCILER_ENV = """\
+# The directory keeper's key (`openssl rand -hex 32`, or from your Key Vault). The rooms the
+# directory manages belong to this key: keep it with the signing key's backup.
+KEEPER_KEY="""
+
+
 def compose_files(cfg: Config) -> dict[str, str]:
     path = cfg["relay"]["relay_path"]
     regexp = _path_regexp(path)
+    reconciler = reconciler_of(cfg)
+    service = ""
+    if reconciler:
+        env = "\n".join(f"    {name}: {json.dumps(value)}" for name, value in reconciler_environment(cfg, "imds").items())
+        service = _RECONCILER_SERVICE.format(image=reconciler["image"], env=env, data=RECONCILER_DATA,
+                                             keeper_home=KEEPER_HOME)
     values = {**common_values(cfg), "compose_cpus": cfg["compose"]["cpus"],
+              "reconciler_service_block": service, "reconciler_env_block": _RECONCILER_ENV if reconciler else "",
               "compose_memory_limit": cfg["compose"]["memory_limit"],
               "caddy_root_block": _CADDY_PATH_ROOT.format(regexp=regexp) if path else _CADDY_ROOT,
               "caddy_upload_match": f"path_regexp ^{regexp}/(media/)?upload$" if path else "path /upload /media/upload",
@@ -1565,6 +1802,16 @@ def apply_kubernetes(cfg: Config, build: Path) -> None:
         run_kubectl([*k, "-n", ns, "create", "secret", "generic", SIGNING_SECRET,
                      "--from-file=RELAY_SIGNING_KEY=/dev/stdin"], stdin=secrets.token_hex(32))
         print(f"secret/{SIGNING_SECRET} created in {ns} with a fresh signing key")
+    if reconciler_of(cfg):
+        # The reconciler's container reads it, and a pod whose container cannot start serves no
+        # relay either. The keeper's rooms belong to this key: back it up with the signing key.
+        held = run_kubectl([*k, "-n", ns, "get", "secret", RECONCILER_NAME, "--ignore-not-found", "-o", "name"])
+        if held.strip():
+            print(f"secret/{RECONCILER_NAME} already exists in {ns}: left untouched")
+        else:
+            run_kubectl([*k, "-n", ns, "create", "secret", "generic", RECONCILER_NAME,
+                         "--from-file=KEEPER_KEY=/dev/stdin"], stdin=secrets.token_hex(32))
+            print(f"secret/{RECONCILER_NAME} created in {ns} with a fresh keeper key")
     try:
         run_kubectl([*k, "apply", "-k", str(build), "--dry-run=server"])
     except ApplyError as exc:
