@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `reconciler/` is the v1 pull-based Crosswire BYOC reconciler: it pulls a desired state signed
+  with Ed25519 over its canonical JSON (`crosswire.control/v1`, specified with a test vector in
+  `reconciler/README.md`), refuses one that is unsigned by a pinned key, for another tenant or
+  relay, expired, older than the last applied or rewritten under its generation, and applies the
+  difference with `ncli relay members` and nostr-mailbox's `topic approve` and `topic revoke`,
+  removals first. A sealed room admits only what an owner pinned in the data plane signed for. A
+  key that leaves the directory leaves every room and the relay, with every open invite code.
+  It reports NIP-11 version and gate drift from a digest-only release, and sends a receipt of
+  identifiers, counts and state. It proves the managed identity by AKS Workload Identity or a
+  VM's metadata service.
+- `[reconciler]` (optional; `enabled = true`) renders it beside the relay: a second container of
+  the StatefulSet's pod with a ServiceAccount bound to no Role, DNS and HTTPS egress for that
+  pod, and `--apply` creating the keeper's Secret `nostr-relay-reconciler`; or a Compose service
+  in the relay's network namespace, with `KEEPER_KEY` in `.env`. An existing configuration needs
+  no change, and without the section the relay's pod template is byte for byte what it was.
+  `examples/azure-vm/` gains `keeperKeySecretName` and the `tenantId` output.
 - The gateway enrolls its signed-in people in a Thisbit review: with `THISBIT_IDENTITY_SECRET` and
   `THISBIT_SITE_KEY` (and optionally `THISBIT_SITE_ID`), `GET /api/thisbit-identity` signs a
   15-minute host assertion for the browser's account that Thisbit's `verify` admits, and

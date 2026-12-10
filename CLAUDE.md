@@ -8,11 +8,15 @@
   message.
 - Before every commit: `python3 scripts/hydrate.py --check-clean`. Tests that need secret-shaped
   strings build them from pieces so this repository's own check stays green.
-- Checks: `ruff check .`, `pytest -q` (root and gateway tests; Docker for ncli, `NOSTR_MAILBOX_SRC`
-  for LoopbackRelay), and
+- Checks: `ruff check .`, `pytest -q` (root, gateway and reconciler tests; Docker for ncli,
+  `NOSTR_MAILBOX_SRC` for LoopbackRelay), and
   `python3 scripts/hydrate.py --example --profile preview --target all && python3 scripts/hydrate.py --check-clean`.
 - `scripts/` is standard library only (Python 3.12+). The gateway's dependencies are the `gateway`
   group in `pyproject.toml`, held to `gateway/requirements.txt` (its image) by `[tool.uv]` constraints.
+- The reconciler is `reconciler/`: `contract.py` is `crosswire.control/v1`, shared with the control
+  plane, so a change to it changes `reconciler/README.md` and `tests/fixtures/desired-state.v1.json`
+  with it. Its dependencies are the `reconciler` group, held to `reconciler/requirements.txt`. Its
+  one operator seam is `[reconciler]`, which is optional: without it nothing of it is rendered.
 - The Web Console is `templates/console/`: `body.html`, `style.css` and the scripts `hydrate.py`
   joins in `CONSOLE_SCRIPTS` order inside one strict-mode function and admits by SHA-256 in its CSP.
   Its only operator seam is `[console]`; it names no vendor, product site or third-party origin.

@@ -40,7 +40,10 @@ nginx image, and starts the pinned ncli image in Docker. The console's script ru
 Node against a stand-in DOM. It runs nostr-mailbox's CLI (setup, invite, join, post,
 watch) and the console against the pinned ncli relay and against nostr-mailbox's
 in-process LoopbackRelay. The gateway's tests (`gateway/tests`) run the gateway against
-LoopbackRelay with a stand-in OpenID provider. Live Kubernetes changes, the Caddy/Traefik
+LoopbackRelay with a stand-in OpenID provider. The reconciler's tests (`reconciler/tests`) run it
+against LoopbackRelay and the pinned ncli, with stand-ins for the control plane and Azure's
+identity endpoints; one of them waits half a minute for ncli's own rate limiter to refill.
+Live Kubernetes changes, the Caddy/Traefik
 binaries, a real OpenID provider, real ChatGPT or Claude.ai clients and browser
 rendering are outside this suite.
 

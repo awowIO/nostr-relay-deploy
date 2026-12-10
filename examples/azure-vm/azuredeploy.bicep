@@ -45,6 +45,9 @@ param keyVaultResourceId string
 @description('Name of the Key Vault secret holding the 64-hex Nostr relay signing key.')
 param relaySigningKeySecretName string = 'crosswire-relay-signing-key'
 
+@description('Name of the Key Vault secret holding the directory keeper\'s key, for the Crosswire BYOC reconciler. Empty (the default): no reconciler, and the identity reads the signing key alone.')
+param keeperKeySecretName string = ''
+
 @description('Digest-pinned ncli container image (must include @sha256:...).')
 param ncliImage string
 
@@ -319,8 +322,21 @@ module keyVaultSecretAccess 'keyvault-secret-role.bicep' = {
   }
 }
 
+// With the reconciler, the keeper's key is the one other secret the identity reads.
+module keeperKeyAccess 'keyvault-secret-role.bicep' = if (!empty(keeperKeySecretName)) {
+  name: '${namePrefix}-kv-keeper-role'
+  scope: resourceGroup(keyVaultSubId, keyVaultRgName)
+  params: {
+    keyVaultName: keyVaultName
+    secretName: keeperKeySecretName
+    principalId: relayIdentity.properties.principalId
+    roleDefinitionId: keyVaultSecretsUserRoleId
+  }
+}
+
 output vmPrivateIp string = nic.properties.ipConfigurations[0].properties.privateIPAddress
 output managedIdentityPrincipalId string = relayIdentity.properties.principalId
 output managedIdentityClientId string = relayIdentity.properties.clientId
+output tenantId string = subscription().tenantId
 output dataDiskId string = dataDisk.id
 output digestPinPresent bool = imageHasDigest

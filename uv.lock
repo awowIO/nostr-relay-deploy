@@ -375,6 +375,10 @@ gateway = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "uvicorn" },
 ]
+reconciler = [
+    { name = "coincurve" },
+    { name = "cryptography" },
+]
 
 [package.metadata]
 
@@ -396,6 +400,10 @@ gateway = [
     { name = "httpx", specifier = "==0.29.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = "==2.15.1" },
     { name = "uvicorn", specifier = "==0.55.0" },
+]
+reconciler = [
+    { name = "coincurve", specifier = "==21.0.0" },
+    { name = "cryptography", specifier = "==51.0.0" },
 ]
 
 [[package]]

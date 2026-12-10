@@ -26,6 +26,7 @@ spec:
     spec:
       enableServiceLinks: false
       automountServiceAccountToken: false
+      {{ reconciler_pod_block }}
       {{ priority_class_block }}
       {{ affinity_block }}
       {{ relay_node_selector_block }}
@@ -74,11 +75,13 @@ spec:
             - { name: config, mountPath: /app/ncli/relay.yaml, subPath: relay.yaml, readOnly: true }
             - { name: data, mountPath: /app/ncli/data }
             - { name: tmp, mountPath: /tmp }
+        {{ reconciler_container_block }}
       volumes:
         - name: config
           configMap: { name: {{ configmap_name }} }
         - name: tmp
           emptyDir: {}
+        {{ reconciler_volumes_block }}
   volumeClaimTemplates:
     - metadata: { name: data }
       spec:

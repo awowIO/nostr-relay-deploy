@@ -55,10 +55,40 @@ Managed Data Disk gives you:
 5. Register the output `managedIdentityPrincipalId` and your Entra tenant ID in AWOW's control
    plane to enable Entra ID SSO, security-group room sync, and offboarding.
 
+## The reconciler
+
+The [reconciler](../../reconciler/README.md) holds the relay to the control plane's desired
+state. On this VM it is one more Compose service, in the relay's network namespace, that asks
+the instance metadata service for a token as the VM's managed identity. It is optional.
+
+1. Build its image from `reconciler/Dockerfile` (the header shows how), push it to a registry the
+   VM can pull from, and note its digest.
+2. Store the directory keeper's key (`openssl rand -hex 32`) in the same Key Vault, and deploy the
+   template with `keeperKeySecretName=<that secret's name>`: the identity then reads that secret
+   too, and nothing else.
+3. Add `[reconciler]` to your configuration, from `relay.toml.example`, with `enabled = true`,
+   your image, the control plane's origin, keys and audience, and the template's outputs
+   `tenantId` and `managedIdentityClientId`. Hydrate again:
+
+   ```sh
+   python3 scripts/hydrate.py --target compose
+   ```
+
+4. Copy `.build/compose/` to the VM again, add `KEEPER_KEY=` to `.env` from the vault as you did
+   the signing key, and run `docker compose up -d`. The relay is not restarted: Compose starts
+   the one new service.
+5. `docker compose logs reconciler` shows each pass. A sealed room's owners are pinned on the VM:
+   `docker compose exec reconciler python -m reconciler sealed list`.
+
+Its state file is `data/reconciler/state.json`, on the Managed Disk with the relay's store.
+
 ## Status
 
 - **Verified:** Compiles and lints cleanly with Bicep CLI. Passes `scripts/hydrate.py --check-clean`
-  with zero hardcoded hostnames or secrets.
+  with zero hardcoded hostnames or secrets. The hydrated Compose file passes `docker compose
+  config` with the reconciler, and the reconciler's token request is tested against a stand-in
+  for the metadata service.
 - **Not yet witnessed on a live subscription:** End-to-end `az deployment group create`, IMDS
-  Managed Identity token fetch to Key Vault + AWOW control plane, and Compose bring-up on the
+  Managed Identity token fetch to Key Vault + AWOW control plane, the reconciler's reach to the
+  metadata service from inside the relay's network namespace, and Compose bring-up on the
   mounted Managed Disk.

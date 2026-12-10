@@ -77,5 +77,28 @@ principal_url = ""                     # the path on the page's own origin the h
                                        # e.g. "/api/v1/principal". Required with relay_path and web_console = true, where
                                        # the console is the hosted page, which holds no raw key; "" without relay_path
 
+[reconciler]
+# The Crosswire BYOC reconciler (reconciler/README.md, docs/managed-azure-byoc.md): one more
+# container beside the relay that holds it to a control plane's signed desired state. Optional:
+# leave the section out, or enabled = false, and nothing of it is rendered. On Kubernetes it is a
+# second container of the relay's pod and proves the managed identity by AKS Workload Identity; on
+# Compose it is a service in the relay's network namespace and asks the VM's metadata service.
+enabled = false
+image = "registry.example.com/crosswire-reconciler@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                                       # the image you built from reconciler/Dockerfile, pinned by digest
+gateway_image = ""                     # the crosswire-gateway image you run, pinned by digest, or "": only reported
+control_url = "https://control.example.com"   # the control plane's origin: the one place it dials
+control_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
+                                       # the control plane's Ed25519 public keys (64 hex each): a desired state
+                                       # signed by any other key is refused. Two while it rotates
+control_audience = "api://crosswire-control"   # the audience of the managed identity's token
+authority_host = "https://login.example.com"   # Entra's token host for your Azure cloud: what AKS Workload Identity
+                                       # calls AZURE_AUTHORITY_HOST (Kubernetes only; a VM asks its metadata service)
+tenant_id = "00000000-0000-0000-0000-000000000000"            # your Entra tenant
+relay_id = "relay-example"             # this relay's id at the control plane
+identity_client_id = "00000000-0000-0000-0000-000000000000"   # the user-assigned managed identity's client id
+campaign = "crosswire"                 # the campaign the directory's rooms belong to (crosswire setup's default)
+poll_seconds = 60                      # how often it asks for the desired state: offboarding waits one poll
+
 [hygiene]
 forbidden_tokens = []                  # extra case-insensitive strings --check-clean must never find

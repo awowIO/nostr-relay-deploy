@@ -66,6 +66,7 @@ services:
         limits:
           cpus: "{{ compose_cpus }}"         # [compose] cpus in relay.local.toml
           memory: {{ compose_memory_limit }}            # [compose] memory_limit in relay.local.toml
+  {{ reconciler_service_block }}
 
 volumes:
   caddy_data: {}

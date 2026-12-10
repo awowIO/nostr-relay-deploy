@@ -1,0 +1,168 @@
+{
+  "about": "crosswire.control/v1 test vector. The signing key is the Ed25519 key whose 32-byte seed is SHA-256(\"crosswire.control/v1 test vector\"); the signature is over canonical_payload as UTF-8. A receipt is sent as canonical_receipt.",
+  "public_key": "c3d50cb1f0d8908a3f2cd0f03832be31386349e44c6d6d3ce633218c3c266fd0",
+  "envelope": {
+    "payload": {
+      "schema": "crosswire.control/v1",
+      "kind": "desired-state",
+      "tenant_id": "11111111-2222-3333-4444-555555555555",
+      "relay_id": "relay-example",
+      "generation": 7,
+      "issued_at": 1796900100,
+      "expires_at": 1796900700,
+      "release": {
+        "images": {
+          "ncli": "sha256:4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+          "gateway": "sha256:6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a",
+          "reconciler": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        },
+        "ncli_version": "0.8.0-rc.54+719e4a3",
+        "gates": {
+          "auth_required": true,
+          "membership_required": true
+        }
+      },
+      "members": [
+        "0689dd63b71b235f63e5409f545fea645d8af315c3eaec950dc53f12cc844986",
+        "94012d5afebf413c3614f508d55e6cddd922ded4b1973e3fafa360a006c47868",
+        "4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f"
+      ],
+      "rooms": [
+        {
+          "id": "eng",
+          "admission": "standard",
+          "history": "from-now",
+          "members": [
+            {
+              "pubkey": "94012d5afebf413c3614f508d55e6cddd922ded4b1973e3fafa360a006c47868",
+              "role": "read-write"
+            },
+            {
+              "pubkey": "4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f",
+              "role": "write-only"
+            }
+          ],
+          "owners": [],
+          "approvals": []
+        },
+        {
+          "id": "sec-incidents",
+          "admission": "sealed",
+          "history": "from-now",
+          "members": [
+            {
+              "pubkey": "0689dd63b71b235f63e5409f545fea645d8af315c3eaec950dc53f12cc844986",
+              "role": "read-write"
+            },
+            {
+              "pubkey": "4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f",
+              "role": "read-only"
+            }
+          ],
+          "owners": [
+            "0689dd63b71b235f63e5409f545fea645d8af315c3eaec950dc53f12cc844986"
+          ],
+          "approvals": [
+            {
+              "id": "da798b65922bc87174f4335e79a5976c2709a98a5326d9117355673449f186fd",
+              "pubkey": "0689dd63b71b235f63e5409f545fea645d8af315c3eaec950dc53f12cc844986",
+              "created_at": 1796900000,
+              "kind": 9000,
+              "tags": [
+                [
+                  "h",
+                  "sec-incidents"
+                ],
+                [
+                  "p",
+                  "4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f",
+                  "read-only"
+                ]
+              ],
+              "content": "",
+              "sig": "025fb01ba639692c681813da2c15e2fef4f6d4d6d76a5feae63e361d7b1160edd3aa24e0735e684cc44dc30daf5df1f7fd5fb125f9a40a6989d46c66af19fb3b"
+            }
+          ]
+        }
+      ]
+    },
+    "signature": {
+      "alg": "Ed25519",
+      "public_key": "c3d50cb1f0d8908a3f2cd0f03832be31386349e44c6d6d3ce633218c3c266fd0",
+      "value": "59826bbc373e272b091869b56db883ad7a8145ff8ff23ed96db49c7e5ef54afc29a75053a2a3edd86fc0d3e00509938cb00b31e334a60731e44f51f8bec5a707"
+    }
+  },
+  "canonical_payload": "{\"expires_at\":1796900700,\"generation\":7,\"issued_at\":1796900100,\"kind\":\"desired-state\",\"members\":[\"0689dd63b71b235f63e5409f545fea645d8af315c3eaec950dc53f12cc844986\",\"94012d5afebf413c3614f508d55e6cddd922ded4b1973e3fafa360a006c47868\",\"4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f\"],\"relay_id\":\"relay-example\",\"release\":{\"gates\":{\"auth_required\":true,\"membership_required\":true},\"images\":{\"gateway\":\"sha256:6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a\",\"ncli\":\"sha256:4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c\",\"reconciler\":\"sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"ncli_version\":\"0.8.0-rc.54+719e4a3\"},\"rooms\":[{\"admission\":\"standard\",\"approvals\":[],\"history\":\"from-now\",\"id\":\"eng\",\"members\":[{\"pubkey\":\"94012d5afebf413c3614f508d55e6cddd922ded4b1973e3fafa360a006c47868\",\"role\":\"read-write\"},{\"pubkey\":\"4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f\",\"role\":\"write-only\"}],\"owners\":[]},{\"admission\":\"sealed\",\"approvals\":[{\"content\":\"\",\"created_at\":1796900000,\"id\":\"da798b65922bc87174f4335e79a5976c2709a98a5326d9117355673449f186fd\",\"kind\":9000,\"pubkey\":\"0689dd63b71b235f63e5409f545fea645d8af315c3eaec950dc53f12cc844986\",\"sig\":\"025fb01ba639692c681813da2c15e2fef4f6d4d6d76a5feae63e361d7b1160edd3aa24e0735e684cc44dc30daf5df1f7fd5fb125f9a40a6989d46c66af19fb3b\",\"tags\":[[\"h\",\"sec-incidents\"],[\"p\",\"4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f\",\"read-only\"]]}],\"history\":\"from-now\",\"id\":\"sec-incidents\",\"members\":[{\"pubkey\":\"0689dd63b71b235f63e5409f545fea645d8af315c3eaec950dc53f12cc844986\",\"role\":\"read-write\"},{\"pubkey\":\"4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f\",\"role\":\"read-only\"}],\"owners\":[\"0689dd63b71b235f63e5409f545fea645d8af315c3eaec950dc53f12cc844986\"]}],\"schema\":\"crosswire.control/v1\",\"tenant_id\":\"11111111-2222-3333-4444-555555555555\"}",
+  "canonical_payload_sha256": "7a7dabad09c7384d43ec1cfe723664b53fbfcdc8c1fe324e10ff0ebff8e846fe",
+  "receipt": {
+    "schema": "crosswire.control/v1",
+    "kind": "receipt",
+    "tenant_id": "11111111-2222-3333-4444-555555555555",
+    "relay_id": "relay-example",
+    "sequence": 12,
+    "generation": 7,
+    "status": "applied",
+    "sent_at": 1796900130,
+    "refusal": {},
+    "observed": {
+      "release": {
+        "images": {
+          "ncli": "sha256:4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+          "reconciler": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        },
+        "ncli_version": "0.8.0-rc.54+719e4a3",
+        "gates": {
+          "auth_required": true,
+          "membership_required": true
+        }
+      },
+      "drift": [
+        {
+          "field": "release.images.gateway",
+          "desired": "sha256:6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a",
+          "observed": ""
+        }
+      ],
+      "members": {
+        "enrolled": 4,
+        "managed": 3
+      },
+      "rooms": [
+        {
+          "id": "eng",
+          "admission": "standard",
+          "epoch": 3,
+          "members": 2,
+          "pending": 0,
+          "owners": 0
+        },
+        {
+          "id": "sec-incidents",
+          "admission": "sealed",
+          "epoch": 2,
+          "members": 2,
+          "pending": 0,
+          "owners": 1
+        }
+      ],
+      "unlisted_rooms": 0,
+      "store": {
+        "total_bytes": 68719476736,
+        "used_bytes": 1073741824
+      }
+    },
+    "audit": [
+      {
+        "action": "room.admit",
+        "room": "sec-incidents",
+        "pubkey": "4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f",
+        "role": "read-only",
+        "epoch": 2,
+        "ordered_at": 1796900100,
+        "applied_at": 1796900130
+      }
+    ],
+    "errors": []
+  },
+  "canonical_receipt": "{\"audit\":[{\"action\":\"room.admit\",\"applied_at\":1796900130,\"epoch\":2,\"ordered_at\":1796900100,\"pubkey\":\"4fed99981b967a2aefe085f781c3e86d6445cb1ad50a2cb24ab1e77e528b1f8f\",\"role\":\"read-only\",\"room\":\"sec-incidents\"}],\"errors\":[],\"generation\":7,\"kind\":\"receipt\",\"observed\":{\"drift\":[{\"desired\":\"sha256:6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a\",\"field\":\"release.images.gateway\",\"observed\":\"\"}],\"members\":{\"enrolled\":4,\"managed\":3},\"release\":{\"gates\":{\"auth_required\":true,\"membership_required\":true},\"images\":{\"ncli\":\"sha256:4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c\",\"reconciler\":\"sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"ncli_version\":\"0.8.0-rc.54+719e4a3\"},\"rooms\":[{\"admission\":\"standard\",\"epoch\":3,\"id\":\"eng\",\"members\":2,\"owners\":0,\"pending\":0},{\"admission\":\"sealed\",\"epoch\":2,\"id\":\"sec-incidents\",\"members\":2,\"owners\":1,\"pending\":0}],\"store\":{\"total_bytes\":68719476736,\"used_bytes\":1073741824},\"unlisted_rooms\":0},\"refusal\":{},\"relay_id\":\"relay-example\",\"schema\":\"crosswire.control/v1\",\"sent_at\":1796900130,\"sequence\":12,\"status\":\"applied\",\"tenant_id\":\"11111111-2222-3333-4444-555555555555\"}"
+}
