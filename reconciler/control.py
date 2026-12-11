@@ -3,8 +3,8 @@
     GET  <CONTROL_URL>/api/v1/crosswire/relays/<RELAY_ID>/desired-state    the signed envelope
     POST <CONTROL_URL>/api/v1/crosswire/relays/<RELAY_ID>/receipts         one receipt
 
-Each carries `Authorization: Bearer <token>`, a token as the managed identity for the control
-plane's audience. Nothing here trusts the answer: the envelope's signature is checked by the
+Each carries `Authorization: Bearer <token>`, a token as the data plane's identity for the control
+plane's audience (azure.py: a managed identity, or a projected service account token). Nothing here trusts the answer: the envelope's signature is checked by the
 caller (`contract.verify`) against the pinned keys.
 """
 from __future__ import annotations

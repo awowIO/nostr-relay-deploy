@@ -58,8 +58,11 @@ environment.
 | `LEGACY_PUBLIC_ORIGINS` | no | Origins the gateway also answers on while clients move off them, separated by commas or spaces, e.g. a shared host the company used before it had its own. Each one is a whole front door of its own (see [Origins, company hosts and the tenant edge](#origins-company-hosts-and-the-tenant-edge)). None may share a host and port with `PUBLIC_ORIGIN` or with another. Set but empty, the gateway does not start. |
 | `PUBLIC_PATH` | no | The path the gateway's whole surface lives under on `PUBLIC_ORIGIN`, e.g. `/wire`, when the origin's root belongs to another application (a company's Console). Its routes are then `<PUBLIC_PATH>/api/*`, `<PUBLIC_PATH>/mcp` and so on, and its MCP metadata is at `/.well-known/oauth-protected-resource<PUBLIC_PATH>/mcp`. With it set, browsers sign in with the Console's principal (`CONSOLE_PRINCIPAL_*`), the gateway sets no cookie there, and it must be private. See [Company origins](#origins-company-origins-and-the-tenant-edge). |
 | `TENANT_DOMAIN` | no | Makes the gateway one company's Crosswire on that company's origin: the parent of the per-company origins, e.g. `app.example.com`. `PUBLIC_ORIGIN` must then be `https://<company>.<TENANT_DOMAIN>`, `PUBLIC_PATH` set, `RELAY_PUBLIC_URL` exactly `wss://<company>.<TENANT_DOMAIN><PUBLIC_PATH>`, and the gateway private. Set but empty, the gateway does not start. `TENANT_WIRE_DOMAIN`, the retired `<company>-wire` host, stops the process with a message naming this one. |
-| `CONSOLE_PRINCIPAL_KEYS`, `CONSOLE_PRINCIPAL_ISSUER` | with `PUBLIC_PATH`, both | The Console's Ed25519 public keys (64 hex each, separated by commas or spaces, more than one while it rotates) and its issuer, compared byte for byte with a principal's `iss`. See [The Console's principal](#the-consoles-principal). One without the other, or either without `PUBLIC_PATH`, the gateway does not start. |
-| `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY`, `TENANT_CONTAINER_ID` | no, but all three or none | Behind a tenant edge: the edge's Ed25519 public keys (64 hex each, separated by commas or spaces, more than one while it rotates), the company's access policy (`sso`, `sso+network` or `private`) and the company container this gateway serves. Every request but `/healthz` must then carry the edge's attestation (see [The tenant edge's attestation](#the-tenant-edges-attestation)), and a Console principal must name the same container. One or two of them set, the gateway does not start. |
+| `CONSOLE_PRINCIPAL_KEYS`, `CONSOLE_PRINCIPAL_ISSUER` | with `PUBLIC_PATH`, both | The Console's Ed25519 public keys (64 hex each, separated by commas or spaces, more than one while it rotates; or from `CONSOLE_PRINCIPAL_KEYS_FILE`) and its issuer, compared byte for byte with a principal's `iss`. See [The Console's principal](#the-consoles-principal). One without the other, or either without `PUBLIC_PATH`, the gateway does not start. |
+| `CONSOLE_PRINCIPAL_KEYS_FILE` | no | The absolute path of a file of the Console's Ed25519 public keys, instead of `CONSOLE_PRINCIPAL_KEYS` or beside it (the gateway takes every key either lists): PEM public keys (`-----BEGIN PUBLIC KEY-----`, as `openssl pkey -pubout` writes them) and 64-hex keys separated by commas or whitespace, in any mix, such as a mounted Secret or ConfigMap. It is read once, at start. A file it cannot read, that lists no key, or that holds anything else (a private key, an RSA or EC key, a stray word) stops the process, naming what it found. A blank `CONSOLE_PRINCIPAL_KEYS` beside it counts as unset. |
+| `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY`, `TENANT_CONTAINER_ID` | no, but all three or none | Behind a tenant edge: the edge's Ed25519 public keys (64 hex each, separated by commas or spaces, more than one while it rotates; or from `INGRESS_ATTESTATION_KEYS_FILE`), the company's access policy (`sso`, `sso+network` or `private`) and the company container this gateway serves. Every request but `/healthz` must then carry the edge's attestation (see [The tenant edge's attestation](#the-tenant-edges-attestation)), and a Console principal must name the same container. One or two of them set, the gateway does not start. |
+| `INGRESS_ATTESTATION_KEYS_FILE` | no | The edge's keys from a file, as `CONSOLE_PRINCIPAL_KEYS_FILE` takes the Console's: instead of `INGRESS_ATTESTATION_KEYS` or beside it, PEM or 64 hex. With it, `TENANT_ACCESS_POLICY` and `TENANT_CONTAINER_ID` are needed as with the inline keys. |
+| `SERVE_HOSTED_CONSOLE` | no | `true` makes the gateway serve the hosted page itself, at `<PUBLIC_PATH>`, `<PUBLIC_PATH>/`, `<PUBLIC_PATH>/join` and `<PUBLIC_PATH>/join/`, so no console Deployment, nginx or ConfigMap is needed beside it (see [The hosted page](#the-hosted-page)). Default `false`. It needs `PUBLIC_PATH`; anything but `true` or `false` stops the process. |
 | `TRUSTED_ROOM_AUTHORITIES` | no | Private gateways only: keeper keys (`npub1…` or 64 hex, separated by commas or spaces) whose signed grants are redeemed for rooms no account of this gateway created. Unset, a private gateway takes no such grant. Set but empty or malformed, the gateway does not start. |
 | `THISBIT_IDENTITY_SECRET`, `THISBIT_SITE_KEY` | no, but both or neither | A Thisbit site's identity secret (`is_…`, shown once when signed-in reviewers are turned on) and its publishable key (`pk_…`). Together they turn on `GET /api/thisbit-identity` (see [Thisbit review](#thisbit-review)). One without the other, or a key that is not a `pk_` key, the gateway does not start. |
 | `THISBIT_SITE_ID` | no | The same site's id (a UUID). With it every identity names the site in `aud`, which Thisbit compares with the site's id (never its key) and requires on an `identity_only` site. Without the two above, the gateway does not start. |
@@ -258,7 +261,8 @@ What the Console serves the page (the URL is `[console] principal_url` in hydrat
   The Console checks its session and that `Origin` is its own origin, and answers `200 {"token": "<JWT>"}`,
   or `401` (optionally `{"login_url": "/…"}`, a same-origin path the page links to) when nobody is
   signed in.
-- The JWT is signed with Ed25519 (`alg: EdDSA`) by a key listed in `CONSOLE_PRINCIPAL_KEYS`, and
+- The JWT is signed with Ed25519 (`alg: EdDSA`) by a key listed in `CONSOLE_PRINCIPAL_KEYS` or
+  `CONSOLE_PRINCIPAL_KEYS_FILE`, and
   carries `iss` (`CONSOLE_PRINCIPAL_ISSUER`), `aud` (exactly `<origin>/wire`, one string), `iat` and
   `exp` (whole seconds; the Console sets the lifetime, and the gateway adds no cap of its own: a room
   stream ends when its principal expires, and the page reopens it), `account_id` (the Console
@@ -278,6 +282,25 @@ or more it answers `409` `account_ambiguous`, and an operator links the right on
 the account its `sub` made, or a principal-made account it is linked to. The link is made once per
 issuer and account, by the first bearer whose verified, admitted address is that account's recorded
 one, and never moved. A bearer whose `sub` is written as a Console account's (`console:…`) is refused.
+
+### The hosted page
+
+With `SERVE_HOSTED_CONSOLE=true` the gateway serves the hosted page at `<PUBLIC_PATH>`,
+`<PUBLIC_PATH>/`, `<PUBLIC_PATH>/join` and `<PUBLIC_PATH>/join/` (`GET` and `HEAD`) on
+`PUBLIC_ORIGIN`, and nowhere else: a legacy origin, served at its root, has none. It is the page
+`scripts/hydrate.py` renders for a relay under `relay_path` (`templates/console/`, the hosted
+variant), with no `[console]` title, extra script or request-access link, and `principal_url`
+`/api/v1/auth/principal`: the page asks the Console of its own origin for its principal there. The
+gateway assembles it once, at start, from `templates/console/`, which its image carries
+(`gateway/hosted_console.py`), and the tests hold it to hydrate.py's byte for byte. It is sent with:
+
+- `Content-Security-Policy: default-src 'none'; script-src 'sha256-…'; style-src 'sha256-…'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+  the two hashes those of the page's one inline script and one inline style;
+- `Cache-Control: no-cache`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, as the console's nginx sends them.
+
+At `<PUBLIC_PATH>` itself the relay also answers: the edge sends a WebSocket upgrade and a NIP-11
+request there to the relay, and a browser's `GET` or `HEAD` here.
 
 ### Thisbit review
 
@@ -317,8 +340,8 @@ Console's own review identity route, which signs the person its session holds fo
 
 ### The tenant edge's attestation
 
-With `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY` and `TENANT_CONTAINER_ID` set, the edge
-that enforces the company's access policy also signs each request it forwards. The gateway checks
+With `INGRESS_ATTESTATION_KEYS` (or `INGRESS_ATTESTATION_KEYS_FILE`), `TENANT_ACCESS_POLICY` and
+`TENANT_CONTAINER_ID` set, the edge that enforces the company's access policy also signs each request it forwards. The gateway checks
 that signature again, so a request that bypassed the edge, or that the edge routed to the wrong
 company, is refused here too. Every request but `GET /healthz` must carry exactly one
 `X-Ingress-Attestation` header, a JWT signed with one of the listed Ed25519 keys (`alg: EdDSA`),
@@ -351,6 +374,7 @@ enforcement starts. With none of the three set, the header is ignored.
 | Route | |
 |---|---|
 | `GET /healthz` | `{ok: true}` |
+| `GET`, `HEAD <PUBLIC_PATH>`, `<PUBLIC_PATH>/`, `<PUBLIC_PATH>/join`, `<PUBLIC_PATH>/join/` | With `SERVE_HOSTED_CONSOLE=true`, the hosted page (see [The hosted page](#the-hosted-page)). |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata for `<origin>/mcp` of the origin asked |
 | `GET /auth/login` | 302 to the provider with PKCE S256, a single-use `state` bound to this browser by a cookie (`cw_oauth`: HttpOnly, SameSite=Lax, Secure on HTTPS, `Path=/auth`), a `nonce`, and one audience, `<PUBLIC_ORIGIN>/mcp`. On the origin with a base path, whose sign-in is the Console's, it is a `303` to the hosted page at `<base>/` instead, which takes the person to the Console's sign-in; nothing is started and no cookie is set. |
 | `GET /auth/callback` | Exchanges the code, checks the ID token (signature, `iss`, `aud`, `exp`, `nonce`), on a private relay checks the address, provisions the account, sets `cw_session` (HttpOnly, SameSite=Lax, Secure on HTTPS), and redirects to `/#relay`. A sign-in that cannot finish ends on a page that says why, with Try again and a link back to the console. The page runs no script and loads nothing. |
@@ -456,7 +480,10 @@ Build the image as the Dockerfile header shows, run it as UID 65532 with a volum
 (and `HOMES_DIR` on a memory-backed tmpfs), and route these paths of the relay's public host to
 its port 8080: `/auth/`, `/api/`, `/mcp`, `/openapi.json`, `/tools/` and
 `/.well-known/oauth-protected-resource`, passing the client's `Host` on unchanged. Route those
-of each `LEGACY_PUBLIC_ORIGINS` host too. `/healthz` answers health probes on any `Host`. The Kubernetes and
+of each `LEGACY_PUBLIC_ORIGINS` host too. With `SERVE_HOSTED_CONSOLE=true`, route a browser's `GET` and
+`HEAD` of `<PUBLIC_PATH>`, `<PUBLIC_PATH>/`, `<PUBLIC_PATH>/join` and `<PUBLIC_PATH>/join/` here as well
+(at `<PUBLIC_PATH>` itself, not a WebSocket upgrade or a NIP-11 request: those are the relay's). The
+image carries `templates/console/` for it. `/healthz` answers health probes on any `Host`. The Kubernetes and
 Compose templates in this repository do not deploy the gateway or route to it; add the
 Deployment, Service and routes yourself.
 
@@ -493,7 +520,8 @@ From the repository root:
       uv run --no-project --python 3.12 --with-requirements gateway/requirements.txt \
       --with pytest python -m pytest -q gateway/tests
 
-Real in these tests: the relay, nostr-mailbox's `LoopbackRelay` in the test process on loopback
+Real in these tests: hydrate.py's own hosted page, the one the gateway's must equal byte for byte;
+key files of PEM and hex keys on disk; the relay, nostr-mailbox's `LoopbackRelay` in the test process on loopback
 sockets (NIP-42, NIP-43, NIP-29 groups, NIP-59 gift wraps), switched as
 `templates/shared/relay.yaml` switches ncli; nostr-mailbox, inside the gateway and as a
 newcomer's own CLI in a subprocess; the SQLite file; the HTTP between the gateway and the

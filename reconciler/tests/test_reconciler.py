@@ -20,12 +20,14 @@ image, and a live AKS pod or Azure VM.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import http.server
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -600,6 +602,101 @@ def test_a_pod_exchanges_its_service_account_token_at_entra(plane, tmp_path):
     token_file.unlink()
     with pytest.raises(TokenError, match="cannot read the federated token"):
         tokens.token()
+
+
+def service_account_token(audience=AUDIENCE, *, expires_at: float, name: str = "nostr-relay-reconciler") -> str:
+    """A projected service account token as the kubelet writes one: a JWT whose signature is the
+    control plane's to check against the cluster's OIDC issuer. The reconciler only reads it."""
+    def part(value) -> str:
+        raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+    claims = {"aud": [audience] if isinstance(audience, str) else audience, "exp": int(expires_at),
+              "iat": int(expires_at) - 3600, "iss": "https://k3s.example.com",
+              "sub": f"system:serviceaccount:crosswire:{name}"}
+    return ".".join((part({"alg": "RS256", "kid": "k3s"}), part(claims), part(os.urandom(64))))
+
+
+def test_token_file_mode_needs_no_azure_identity_and_says_what_is_missing(plane, tmp_path):
+    token_file = tmp_path / "token"
+    env = environment(plane, tmp_path, "ws://127.0.0.1:5500", IDENTITY_MODE="token_file", TOKEN_FILE=str(token_file))
+    del env["AZURE_IDENTITY"], env["AZURE_CLIENT_ID"]
+    settings = config.load(env)
+    assert (settings.identity, settings.token_file, settings.client_id, settings.federated_token_file,
+            settings.authority_host) == ("token_file", token_file, "", None, "")
+    # The tenant is still the contract's: every document is checked against it and every receipt names it.
+    assert settings.tenant_id == TENANT
+    # IDENTITY_MODE names the Azure modes too; AZURE_IDENTITY, the older name, only those.
+    assert config.load({**env, "IDENTITY_MODE": "imds"}).identity == "imds"
+    for change, said in (({"TOKEN_FILE": ""}, "TOKEN_FILE is not set"),
+                         ({"TOKEN_FILE": "token"}, "TOKEN_FILE must be an absolute path"),
+                         ({"IDENTITY_MODE": ""}, "IDENTITY_MODE is not set"),
+                         ({"IDENTITY_MODE": "kubelet"}, "IDENTITY_MODE must be one of workload, imds, token_file"),
+                         ({"AZURE_IDENTITY": "imds"}, "IDENTITY_MODE ('token_file') and AZURE_IDENTITY ('imds') disagree"),
+                         ({"IDENTITY_MODE": "", "AZURE_IDENTITY": "token_file"}, "token_file is no Azure identity")):
+        with pytest.raises(config.ConfigError, match=re.escape(said)):
+            config.load({**env, **change})
+    assert config.load({**env, "AZURE_IDENTITY": "token_file"}).identity == "token_file", "set both, they agree"
+
+
+def test_a_pod_presents_its_projected_service_account_token_as_it_is(plane, tmp_path):
+    """IDENTITY_MODE=token_file: the bearer is the token the kubelet keeps at TOKEN_FILE, read again
+    once the control plane refuses the one held (the kubelet rotated it) or once it expires. A
+    token for another audience, an expired one or no JWT at all never leaves the process."""
+    token_file = tmp_path / "token"
+    env = environment(plane, tmp_path, "ws://127.0.0.1:5500", IDENTITY_MODE="token_file", TOKEN_FILE=str(token_file),
+                      AZURE_IDENTITY="", AZURE_CLIENT_ID="")
+    clock = [time.time()]
+    settings = config.load(env)
+    tokens = TokenSource(settings, clock=lambda: clock[0])
+    control = ControlPlane(settings, tokens)
+    first = service_account_token(expires_at=clock[0] + 3600)
+    token_file.write_text(first + "\n")
+    plane.bearer = first
+    plane.publish(desired(1))
+    assert control.desired_state() == plane.envelope and tokens.token() == first
+    # The kubelet rotates the file. The token held still serves until the control plane refuses it;
+    # then the file is read again.
+    rotated = service_account_token(expires_at=clock[0] + 7200)
+    token_file.write_text(rotated)
+    assert tokens.token() == first, "held until refused or expired"
+    plane.bearer = rotated
+    with pytest.raises(ControlError, match="HTTP 401"):
+        control.desired_state()
+    assert control.desired_state() == plane.envelope and tokens.token() == rotated
+    # Past its exp it is read again without being refused first.
+    later = service_account_token(expires_at=clock[0] + 10800)
+    token_file.write_text(later)
+    clock[0] += 7200
+    assert tokens.token() == later
+    assert plane.asked == [], "no Azure identity endpoint was asked"
+
+    for written, said in ((service_account_token("https://kubernetes.default.svc", expires_at=clock[0] + 600),
+                           "is for ['https://kubernetes.default.svc'], not api://crosswire-control"),
+                          (service_account_token([], expires_at=clock[0] + 600), "is for no audience"),
+                          (service_account_token(expires_at=clock[0] - 1), "expired at"),
+                          ("not-a-jwt", "is not a JWT"), ("a.!!!.c", "is not a JWT"), ("", "is empty")):
+        token_file.write_text(written)
+        tokens.forget()
+        with pytest.raises(TokenError, match=re.escape(said)):
+            control.desired_state()
+    token_file.unlink()
+    with pytest.raises(TokenError, match="cannot read the service account token"):
+        tokens.token()
+
+
+def test_a_k3s_spoke_reconciles_with_its_service_account_token(plane, tmp_path, relay):
+    """A whole pass in token_file mode: the desired state is fetched and the receipt delivered with
+    the projected token as the bearer, and nothing Azure is configured or asked."""
+    token_file = tmp_path / "token"
+    token_file.write_text(service_account_token(expires_at=time.time() + 3600))
+    plane.bearer = token_file.read_text()
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), IDENTITY_MODE="token_file",
+                  TOKEN_FILE=str(token_file), AZURE_IDENTITY="", AZURE_CLIENT_ID="")
+    alice = world.member("alice")
+    receipt = world.apply([alice], [room("eng", {alice: "read-write"})])
+    assert receipt["status"] == "applied" and receipt["tenant_id"] == TENANT
+    assert plane.receipts == [receipt] and plane.asked == []
+    assert world.keeper.roles("eng") == {alice.pubkey: "read-write"}
 
 
 def test_the_control_plane_is_asked_as_the_managed_identity(plane, tmp_path):

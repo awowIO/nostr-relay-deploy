@@ -20,6 +20,9 @@
 - The Web Console is `templates/console/`: `body.html`, `style.css` and the scripts `hydrate.py`
   joins in `CONSOLE_SCRIPTS` order inside one strict-mode function and admits by SHA-256 in its CSP.
   Its only operator seam is `[console]`; it names no vendor, product site or third-party origin.
+  The gateway assembles the hosted variant itself (`gateway/hosted_console.py`,
+  `SERVE_HOSTED_CONSOLE`), and a gateway test holds it to hydrate.py's byte for byte: a change to
+  how hydrate.py assembles the hosted page changes `gateway/hosted_console.py` with it.
 - The names `nostr-relay`, `nostr-relay-signing`, `nostr-relay-config`, the pod `nostr-relay-0` and the
   StatefulSet's immutable fields are what a zero-downtime apply against the live StatefulSet depends
   on. Do not rename them.

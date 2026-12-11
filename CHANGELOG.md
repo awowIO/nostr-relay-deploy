@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- The reconciler proves its identity a third way, `IDENTITY_MODE=token_file`: the pod's projected
+  service account token at `TOKEN_FILE`, presented as it is to a control plane that verifies it
+  against the cluster's own OIDC issuer (a K3s spoke), with no Azure client id or Entra token host.
+  The file is read again once the token held expires or the control plane answers `401`, and a
+  token whose `aud` does not name `CONTROL_AUDIENCE`, or that has expired, is never sent.
+  `AZURE_IDENTITY` stays as the older name of `IDENTITY_MODE` for `workload` and `imds`.
+- `SERVE_HOSTED_CONSOLE=true` makes the gateway serve the hosted page itself at `<PUBLIC_PATH>`,
+  `<PUBLIC_PATH>/`, `<PUBLIC_PATH>/join` and `<PUBLIC_PATH>/join/`, byte for byte hydrate.py's
+  hosted page with `principal_url` `/api/v1/auth/principal`, under its exact SHA-256
+  Content-Security-Policy, so a spoke needs no console pod or ConfigMap. The gateway image now
+  carries `templates/console/` (a `console` build context).
+- `CONSOLE_PRINCIPAL_KEYS_FILE` and `INGRESS_ATTESTATION_KEYS_FILE` take the Console's and the
+  edge's Ed25519 public keys from a file of PEM or 64-hex keys, instead of the inline variables or
+  beside them.
 - `reconciler/` is the v1 pull-based Crosswire BYOC reconciler: it pulls a desired state signed
   with Ed25519 over its canonical JSON (`crosswire.control/v1`, specified with a test vector in
   `reconciler/README.md`), refuses one that is unsigned by a pinned key, for another tenant or

@@ -38,6 +38,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -55,12 +56,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import httpx
+import hydrate
 import jwt
 import pytest
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 from fastapi.testclient import TestClient
 from jwt import ImmatureSignatureError, InvalidAudienceError, MissingRequiredClaimError
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
@@ -75,7 +77,7 @@ from nostr_mailbox.loopback import LoopbackRelay
 from nostr_mailbox.profile import Kind, ProfileError, Trust
 from nostr_mailbox.relay import RelayClient, RelayError, RelayTimeout
 
-from gateway import migrate
+from gateway import hosted_console, migrate
 from gateway.app import FEED_LIMIT_MAX, MESSAGE_BODY_MAX_BYTES, create_app
 from gateway.config import ConfigError, Settings
 from gateway.mcp_bridge import Bridge
@@ -4845,6 +4847,160 @@ def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_ad
             Settings.from_env(changed)
         assert said in str(refused.value), (change, str(refused.value))
     assert Settings.from_env(env).ingress is None
+
+
+# ======================================================== the hosted page, served by the gateway
+HOSTED_PATHS = (WIRE, f"{WIRE}/", f"{WIRE}/join", f"{WIRE}/join/")
+
+
+def test_a_spoke_gateway_serves_the_hosted_page_itself_under_its_path(make_gateway, tenant_relay):
+    """SERVE_HOSTED_CONSOLE=true: at /wire, /wire/, /wire/join and /wire/join/ (GET and HEAD) the
+    gateway answers the hosted page, the one hydrate.py renders for a relay under /wire whose
+    principal comes from /api/v1/auth/principal, byte for byte, under a policy that admits its own
+    inline script and style by SHA-256 and nothing else, with the headers the console's nginx sends.
+    Nothing else of the gateway moves, and on a legacy origin, served at its root, there is no page."""
+    gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, SERVE_HOSTED_CONSOLE="true",
+                      LEGACY_PUBLIC_ORIGINS=PUBLIC_ORIGIN, **ACME)
+    client = gw.client
+    pages = {}
+    for path in HOSTED_PATHS:
+        answer = client.get(path, follow_redirects=False)
+        assert answer.status_code == 200, (path, answer.text)
+        assert answer.headers["content-type"] == "text/html; charset=utf-8"
+        assert {name: answer.headers[name] for name in ("cache-control", "referrer-policy", "x-content-type-options",
+                                                         "x-frame-options")} == {
+            "cache-control": "no-cache", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY"}
+        assert "set-cookie" not in answer.headers
+        pages[path] = (answer.content, answer.headers["content-security-policy"])
+        head = client.head(path, follow_redirects=False)
+        assert (head.status_code, head.content, head.headers["content-security-policy"]) == (
+            200, b"", pages[path][1]), path
+    assert len(set(pages.values())) == 1, "one page under one policy at every path"
+    body, policy = pages[WIRE]
+    page = body.decode("utf-8")
+    # The policy admits exactly the page's own inline script and style, as a browser hashes them.
+    script = re.search(r"<script>(.*?)</script>", page, re.DOTALL).group(1)
+    style = re.search(r"<style>(.*?)</style>", page, re.DOTALL).group(1)
+    assert page.count("<script") == 1 and page.count("<style") == 1
+    assert policy.split("; ") == [
+        "default-src 'none'", f"script-src {hydrate._sha256_source(script)}", f"style-src {hydrate._sha256_source(style)}",
+        "img-src 'self' data:", "connect-src 'self'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"]
+    assert (f'data-base="{WIRE}"' in page and f'data-relay="{TENANT_RELAY}"' in page
+            and 'data-principal="/api/v1/auth/principal"' in page and "raw-keys" not in page)
+    # hydrate.py's hosted page for the same relay and principal URL is this page, under this policy.
+    console = {"title": "", "landing": "relay", "request_access_url": "", "extra_script": {},
+               "principal_url": "/api/v1/auth/principal"}
+    parts = hydrate.console_parts(hosted=True)
+    assert body == hydrate.console_html(parts, console, "any relay name", base=WIRE, relay=TENANT_RELAY).encode()
+    assert policy == hydrate.console_policy(parts, console, hosted=True)
+    # Nothing beside those four paths, and the rest of the gateway as it was.
+    for path in (f"{WIRE}/joinx", f"{WIRE}/join/x", f"{WIRE}x", "/", "/join"):
+        assert client.get(path, follow_redirects=False).status_code == 404, path
+    assert client.post(f"{WIRE}/", headers={**CSRF, "Origin": TENANT_ORIGIN}).status_code == 405
+    assert client.get(f"{WIRE}/api/me").json()["principal"] is True
+    assert client.get(f"{WIRE}/api/me", headers=principal("42")).json()["authenticated"] is True
+    # A legacy origin is served at its root, where a principal has no audience: no hosted page there.
+    for path in ("/", "/join", "/join/"):
+        legacy = client.get(f"{PUBLIC_ORIGIN}{path}", follow_redirects=False)
+        assert (legacy.status_code, legacy.json()["error"]) == (404, "not_found"), path
+    # Off by default: the same gateway without it serves no page.
+    plain = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, **ACME)
+    for path in HOSTED_PATHS:
+        answer = plain.client.get(path)
+        assert answer.status_code == 404 and "content-security-policy" not in answer.headers, path
+
+
+def test_serving_the_hosted_page_is_read_strictly_and_needs_its_path_and_templates(tmp_path, issuer):
+    env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret(), **ACME)
+    assert Settings.from_env(env).serve_hosted_console is False
+    assert Settings.from_env({**env, "SERVE_HOSTED_CONSOLE": "false"}).serve_hosted_console is False
+    assert Settings.from_env({**env, "SERVE_HOSTED_CONSOLE": "True"}).serve_hosted_console is True
+    plain = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())
+    for changed, said in (({**env, "SERVE_HOSTED_CONSOLE": "yes"}, "SERVE_HOSTED_CONSOLE must be true or false"),
+                          ({**plain, "SERVE_HOSTED_CONSOLE": "true"}, "set PUBLIC_PATH (e.g. /wire)")):
+        with pytest.raises(ConfigError) as refused:
+            Settings.from_env(changed)
+        assert said in str(refused.value), (changed.get("SERVE_HOSTED_CONSOLE"), str(refused.value))
+    # The page is assembled at start, so a template that is missing stops the process there.
+    with pytest.raises(hosted_console.ConsoleError, match="body.html is missing|style.css is missing"):
+        hosted_console.hosted_page(WIRE, TENANT_RELAY, directory=tmp_path)
+
+
+# ============================================================== Ed25519 public keys from a file
+def pem(key) -> str:
+    return key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+
+
+def test_the_consoles_and_the_edges_keys_may_come_from_files_of_hex_or_pem_keys(make_gateway, tenant_relay, tmp_path,
+                                                                                  issuer):
+    """CONSOLE_PRINCIPAL_KEYS_FILE and INGRESS_ATTESTATION_KEYS_FILE name a file (a mounted Secret or
+    ConfigMap) of Ed25519 public keys, PEM or 64 hex, in any mix, taken instead of the inline keys
+    or beside them. A file that holds anything else stops the process, naming what it holds."""
+    rotating, inline, edge = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    console_keys = tmp_path / "console-keys"
+    console_keys.write_text(f"{pem(CONSOLE_KEY)}\n{ed25519_hex(rotating)},\n")
+    edge_keys = tmp_path / "edge-keys"
+    edge_keys.write_text(pem(edge))
+    from_files = {k: v for k, v in ACME.items() if k != "CONSOLE_PRINCIPAL_KEYS"}
+    gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, CONSOLE_PRINCIPAL_KEYS_FILE=str(console_keys),
+                      INGRESS_ATTESTATION_KEYS_FILE=str(edge_keys), TENANT_ACCESS_POLICY="private",
+                      TENANT_CONTAINER_ID="ctr-acme", **from_files)
+
+    def attested(key=edge) -> dict:
+        now = int(time.time())
+        return {ATTESTATION_HEADER: jwt.encode({"aud": TENANT_ORIGIN, "iat": now, "exp": now + 60, "tenant_id": 12,
+                                                "container_id": "ctr-acme", "transport": "private",
+                                                "policy_version": 1}, key, algorithm="EdDSA")}
+
+    me = gw.client.get(f"{WIRE}/api/me", headers={**principal("42"), **attested()})
+    assert me.status_code == 200 and me.json()["authenticated"] is True, me.text
+    assert gw.client.get(f"{WIRE}/api/me", headers={**principal("42", key=rotating), **attested()}).status_code == 200
+    stranger = Ed25519PrivateKey.generate()
+    refused = gw.client.get(f"{WIRE}/api/me", headers={**principal("42", key=stranger), **attested()})
+    assert (refused.status_code, refused.json()["error"]) == (401, "principal_invalid")
+    unattested = gw.client.get(f"{WIRE}/api/me", headers={**principal("42"), **attested(stranger)})
+    assert (unattested.status_code, unattested.json()["error"]) == (403, "ingress_unattested")
+
+    # Beside the inline keys, the file adds to them; a blank inline value counts as unset.
+    env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret(), **ACME)
+    both = Settings.from_env({**env, "CONSOLE_PRINCIPAL_KEYS": f"{ed25519_hex(inline)} {ed25519_hex(CONSOLE_KEY)}",
+                              "CONSOLE_PRINCIPAL_KEYS_FILE": str(console_keys)})
+    assert {key.public_bytes_raw() for key in both.principal.keys} == {
+        bytes.fromhex(ed25519_hex(k)) for k in (inline, CONSOLE_KEY, rotating)} and len(both.principal.keys) == 3
+    blank = Settings.from_env({**env, "CONSOLE_PRINCIPAL_KEYS": " ", "CONSOLE_PRINCIPAL_KEYS_FILE": str(console_keys)})
+    assert len(blank.principal.keys) == 2
+
+    def written(name: str, text: str) -> str:
+        (tmp_path / name).write_text(text)
+        return str(tmp_path / name)
+
+    private = CONSOLE_KEY.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+    rsa_public = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_bytes(
+        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+    file_env = {**from_files, **{k: v for k, v in env.items() if k not in ACME}}
+    for change, said in (
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": written("private", private)},
+             "holds a PEM PRIVATE KEY, not a public key: list the public key alone"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": written("rsa", rsa_public)}, "holds a public key that is not Ed25519"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": written("empty", "\n")}, "lists no key"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": written("word", f"{ed25519_hex(inline)} npub1notakey")},
+             "'npub1notakey', which is neither an Ed25519 public key as 64 hex characters nor a PEM public key"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": written("torn", pem(CONSOLE_KEY)[:-30])}, "which is neither"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": str(tmp_path / "absent")}, "CONSOLE_PRINCIPAL_KEYS_FILE: cannot read"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": "console-keys"}, "must be the absolute path of a file"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": str(console_keys), "CONSOLE_PRINCIPAL_ISSUER": None},
+             "set CONSOLE_PRINCIPAL_ISSUER too"),
+            ({"CONSOLE_PRINCIPAL_ISSUER": TENANT_ORIGIN}, "set CONSOLE_PRINCIPAL_KEYS too"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": str(console_keys), "INGRESS_ATTESTATION_KEYS_FILE": str(edge_keys)},
+             "set TENANT_ACCESS_POLICY, TENANT_CONTAINER_ID too"),
+            ({"CONSOLE_PRINCIPAL_KEYS_FILE": str(console_keys), "INGRESS_ATTESTATION_KEYS_FILE": written("edge-rsa", rsa_public),
+              "TENANT_ACCESS_POLICY": "private", "TENANT_CONTAINER_ID": "ctr-acme"},
+             "INGRESS_ATTESTATION_KEYS_FILE: ")):
+        changed = {k: v for k, v in {**file_env, **change}.items() if v is not None}
+        with pytest.raises(ConfigError) as refused:
+            Settings.from_env(changed)
+        assert said in str(refused.value), (change, str(refused.value))
 
 
 # ============================================================================ Thisbit host identity

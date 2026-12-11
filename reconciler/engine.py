@@ -1,6 +1,6 @@
 """One pass of the reconciler: pull, check, apply the difference, report.
 
-    1. Ask the control plane for the desired state, as the managed identity.
+    1. Ask the control plane for the desired state, as the data plane's identity (azure.py).
     2. Check its signature against the pinned keys, that it is for this tenant and relay, that
        its generation is not older than the last one applied, and that it has not expired.
     3. Compare it with what the relay holds, and apply the difference, removals first:
