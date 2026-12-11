@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-IDENTITIES = ("workload", "imds")
+# How the reconciler proves who it is to the control plane (IDENTITY_MODE): AKS Workload Identity, an
+# Azure VM's metadata service, or a projected service account token presented as it is, which the
+# control plane verifies against the cluster's own OIDC issuer (a K3s spoke). AZURE_IDENTITY, the older
+# name, takes the two Azure ones.
+IDENTITIES = ("workload", "imds", "token_file")
+AZURE_IDENTITIES = ("workload", "imds")
 # Azure's instance metadata service: a fixed link-local address on every Azure VM.
 IMDS_ENDPOINT = "http://169.254.169.254"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -78,6 +83,7 @@ class Settings:
     limit_window_s: int                 # the window of the relay's per-key budgets (relay.yaml `limits`)
     relay_timeout_s: float | None       # None: nostr-mailbox's own wait
     running_images: dict[str, str]      # component -> the digest this data plane was deployed with
+    token_file: Path | None = None      # token_file: the projected service account token, for CONTROL_AUDIENCE
 
     @property
     def desired_state_url(self) -> str:
@@ -113,9 +119,19 @@ def load(env: Mapping[str, str]) -> Settings:
     if keys and not all(_HEX64.fullmatch(key) for key in keys):
         problems.append("CONTROL_KEYS must be Ed25519 public keys of 64 lowercase hex characters each, separated by "
                         "commas or spaces")
-    identity = need("AZURE_IDENTITY")
-    if identity and identity not in IDENTITIES:
-        problems.append(f"AZURE_IDENTITY must be one of {', '.join(IDENTITIES)}, got {identity!r}")
+    mode, azure = env.get("IDENTITY_MODE", "").strip(), env.get("AZURE_IDENTITY", "").strip()
+    identity = mode or azure
+    if not identity:
+        problems.append(f"IDENTITY_MODE is not set: one of {', '.join(IDENTITIES)} (AZURE_IDENTITY, its older "
+                        f"name, takes {' or '.join(AZURE_IDENTITIES)})")
+    elif mode and azure and mode != azure:
+        problems.append(f"IDENTITY_MODE ({mode!r}) and AZURE_IDENTITY ({azure!r}) disagree: set IDENTITY_MODE alone")
+    elif mode and mode not in IDENTITIES:
+        problems.append(f"IDENTITY_MODE must be one of {', '.join(IDENTITIES)}, got {mode!r}")
+    elif not mode and azure not in AZURE_IDENTITIES:
+        problems.append(f"AZURE_IDENTITY must be one of {', '.join(AZURE_IDENTITIES)}, got {azure!r}"
+                        + (": token_file is no Azure identity, set IDENTITY_MODE=token_file" if azure == "token_file"
+                           else ""))
     client_id = checked("AZURE_CLIENT_ID", _UUID, "the managed identity's client id (a lowercase UUID)",
                         optional=identity != "workload")
     token_file, authority = None, ""
@@ -127,6 +143,13 @@ def load(env: Mapping[str, str]) -> Settings:
                 authority = _origin(authority, "AZURE_AUTHORITY_HOST")
             except ConfigError as exc:
                 problems.append(str(exc))
+    service_token = None
+    if identity == "token_file":
+        # Where the kubelet keeps the token: read when a token is wanted (azure.py), not here.
+        named = need("TOKEN_FILE")
+        if named and not Path(named).is_absolute():
+            problems.append(f"TOKEN_FILE must be an absolute path, got {named!r}")
+        service_token = Path(named or "/")
     imds = env.get("IMDS_ENDPOINT", "").strip() or IMDS_ENDPOINT
     if urlsplit(imds).scheme != "http" or not urlsplit(imds).hostname or urlsplit(imds).path.strip("/"):
         problems.append(f"IMDS_ENDPOINT must be an http:// origin, got {imds!r}")
@@ -189,7 +212,7 @@ def load(env: Mapping[str, str]) -> Settings:
         campaign=checked("CAMPAIGN", _CAMPAIGN, "a campaign slug", optional=True) or "crosswire",
         state_dir=state_dir, keeper_home=keeper_home, poll_seconds=int(poll) if poll.isdigit() and poll.isascii() else 0,
         limit_window_s=int(window) if window.isdigit() and window.isascii() else 0,
-        relay_timeout_s=relay_timeout, running_images=running)
+        relay_timeout_s=relay_timeout, running_images=running, token_file=service_token)
     if problems:
         raise ConfigError("the reconciler's environment is not complete:\n  - " + "\n  - ".join(problems))
     return settings

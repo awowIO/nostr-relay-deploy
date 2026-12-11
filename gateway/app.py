@@ -53,7 +53,9 @@ request then acts for that origin alone, its own origin below. On PUBLIC_ORIGIN 
 the RFC 9728 metadata is at /.well-known/oauth-protected-resource<PUBLIC_PATH>/mcp, and anything
 else is 404; there the /auth routes and cookies do not exist (GET /auth/login only sends a browser on
 to the hosted page at <PUBLIC_PATH>/), and a browser's credential is the Console's principal, a bearer
-on /api (gateway/principal.py). Its account is keyed on the principal's
+on /api (gateway/principal.py). With SERVE_HOSTED_CONSOLE=true the gateway serves that hosted page
+itself, at <PUBLIC_PATH>, <PUBLIC_PATH>/, <PUBLIC_PATH>/join and <PUBLIC_PATH>/join/ (GET and HEAD,
+gateway/hosted_console.py). Its account is keyed on the principal's
 `account_id`: the first one takes over the one account a provider sign-in made with its address,
 or makes one (store.Store.principal_sub). A provider bearer reaches the account its `sub` made, or
 the principal-made account it is linked to (store.Store.bearer_sub).
@@ -125,6 +127,7 @@ from nostr_mailbox.profile import ProfileError
 from nostr_mailbox.relay import RelayError, RelayRejected
 from starlette.datastructures import MutableHeaders
 
+from . import hosted_console
 from .admission import NotAdmitted
 from .config import Settings
 from .errors import ApiError
@@ -901,6 +904,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.options("/tools/{name}")
     async def preflight():
         return Response(status_code=204, headers=PREFLIGHT)
+
+    # ------------------------------------------------------------------ the hosted page
+    if settings.serve_hosted_console:
+        # Assembled once, here: a missing or broken template stops the process at start.
+        page = hosted_console.hosted_page(settings.public_path, settings.relay_public_url)
+        log.info("serving the hosted page at %s, %s/, %s/join and %s/join/ on %s, asking the Console for its "
+                 "principal at %s", *[settings.public_path] * 4, settings.public_origin, hosted_console.PRINCIPAL_URL)
+
+        async def hosted(request: Request):
+            """The hosted page, on the origin whose base path it lives under; elsewhere (a legacy
+            origin, served at its root) there is none."""
+            if not embedded(request):
+                raise ApiError("not_found", f"The hosted page is at {settings.public_base}/.", status=404)
+            return Response(page.html, media_type="text/html; charset=utf-8", headers=page.headers)
+
+        for route in hosted_console.ROUTES:
+            app.add_api_route(route, hosted, methods=["GET", "HEAD"], include_in_schema=False)
 
     # ------------------------------------------------------------------ browser sign-in
     @app.get("/auth/login")

@@ -13,7 +13,8 @@ environment.
 
 Every `POLL_SECONDS`:
 
-1. It takes a token as the managed identity and asks the control plane for the desired state.
+1. It takes a token as its identity (a managed identity, or a projected service account token) and
+   asks the control plane for the desired state.
 2. It checks the signature against the pinned keys, that the document is for this tenant and
    relay, that its generation is not older than the last one applied, and that it has not
    expired. A document that fails any of these changes nothing, and the receipt says which.
@@ -78,11 +79,12 @@ Because it shares the relay's pod, two things follow, and both are costs:
 |---|---|---|
 | `CONTROL_URL` | yes | The control plane's `https://` origin, with no path. |
 | `CONTROL_KEYS` | yes | The Ed25519 public keys a desired state may be signed with: 64 lowercase hex each, separated by commas or spaces. More than one while the control plane rotates. |
-| `CONTROL_AUDIENCE` | yes | The audience of the managed identity's token, e.g. `api://crosswire-control`. |
-| `TENANT_ID`, `RELAY_ID` | yes | The Entra tenant (a lowercase UUID) and this relay's id at the control plane. A document for any other is refused. |
-| `AZURE_IDENTITY` | yes | `workload` (AKS Workload Identity) or `imds` (an Azure VM's metadata service). |
-| `AZURE_CLIENT_ID` | with `workload` | The user-assigned managed identity's client id. With `imds`, optional: a VM with one identity names none. |
+| `CONTROL_AUDIENCE` | yes | The audience of the identity's token, e.g. `api://crosswire-control`. With `token_file`, the audience the projected token must name: a token that does not is never sent. |
+| `TENANT_ID`, `RELAY_ID` | yes | The tenant the control plane names this relay under (a lowercase UUID; on Azure, the Entra tenant) and this relay's id at the control plane. A document for any other is refused, and every receipt names both. With `token_file` the tenant is used for nothing else: no token is asked of Entra. |
+| `IDENTITY_MODE` | yes | How it proves its identity: `workload` (AKS Workload Identity), `imds` (an Azure VM's metadata service) or `token_file` (a projected service account token, presented as it is; see [The control plane's door](#the-control-planes-door)). `AZURE_IDENTITY`, its older name, takes `workload` or `imds`; set both and they must agree. |
+| `AZURE_CLIENT_ID` | with `workload` | The user-assigned managed identity's client id. With `imds`, optional: a VM with one identity names none. Not used by `token_file`. |
 | `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_AUTHORITY_HOST` | with `workload` | The projected service account token, and Entra's token host. |
+| `TOKEN_FILE` | with `token_file` | The absolute path of the projected service account token the kubelet writes and rotates. Read whenever a token is wanted: at the first request, once the one held has expired, and after the control plane answers `401`. |
 | `RELAY_PUBLIC_URL` | yes | The relay's URL as NIP-42 proofs name it: ncli's `NCLI_NIP11_URL`. |
 | `RELAY_DIAL_URL` | no | Where it dials the relay. Default `ws://127.0.0.1:5500`. Cleartext is taken for loopback only. |
 | `NCLI_NIP11_PRIVKEY` | yes | The relay's own signing key. ncli's CLI reads it from the environment, as the relay does, and signs each admin request with it. |
@@ -109,9 +111,12 @@ SHA-256 of the ASCII text `crosswire.control/v1 test vector`.
 
 ### Requests
 
-Both are made by the data plane, with `Authorization: Bearer <token>`: an Entra token as the
-relay's managed identity, for `CONTROL_AUDIENCE`. The control plane checks Entra's signature,
-the tenant and the identity's object id, and answers only for the relay bound to them.
+Both are made by the data plane, with `Authorization: Bearer <token>`, for `CONTROL_AUDIENCE`:
+an Entra token as the relay's managed identity (`workload`, `imds`), or the pod's projected
+service account token itself (`token_file`). For an Entra token the control plane checks Entra's
+signature, the tenant and the identity's object id; for a service account token, the signature
+against the cluster's OIDC issuer and the service account it names. Either way it answers only
+for the relay bound to that identity.
 
 | Request | Answer |
 |---|---|
@@ -280,6 +285,27 @@ next pass and appears in that pass's audit: no change is lost and none is report
 Raise `events_per_minute` for a directory that changes faster than that. It is every key's
 budget, not the keeper's alone.
 
+## The control plane's door
+
+`IDENTITY_MODE=token_file` is for a relay in a cluster whose own OIDC issuer the control plane
+trusts, such as a K3s spoke: no Azure identity is involved. Project a service account token for
+the control plane into the reconciler's container, and name its path in `TOKEN_FILE`:
+
+```yaml
+volumes:
+  - name: control-token
+    projected:
+      sources:
+        - serviceAccountToken: { audience: <CONTROL_AUDIENCE>, path: token }
+```
+
+The kubelet writes the token there and replaces it well before it expires. The reconciler reads
+the file whenever it wants a token: at its first request, once the token it holds has passed
+its `exp`, and after the control plane answers `401`. Before a token leaves, it reads (it does not
+verify) the token's claims: one whose `aud` does not name `CONTROL_AUDIENCE`, or whose `exp` has
+passed, is never sent, and the request fails like any other request the identity could not make,
+so a file mounted by mistake (the API server's own token, say) is not handed to another party.
+
 ## Deployment
 
 Build the image as the Dockerfile header shows, push it, and name it by digest in
@@ -313,8 +339,9 @@ everything it dials; `python -m reconciler --once` as a process; `kubectl kustom
 reading the environment those write.
 
 Stand-ins, each a real HTTP server on loopback: the control plane, Azure's instance metadata
-service and Entra's token endpoint. On the loopback relay the admin CLI is a stand-in.
+service and Entra's token endpoint. On the loopback relay the admin CLI is a stand-in. A
+`token_file` token is a JWT the tests write to a real file, as the kubelet would.
 
 Not covered: the control plane's own implementation of this contract, a real Entra tenant or
-VM identity, the reconciler's image built and run, a pod on a live AKS cluster, a VM in a live
+VM identity, a kubelet's projected token and a cluster's OIDC issuer, the reconciler's image built and run, a pod on a live AKS cluster, a VM in a live
 subscription, and anything that signs a sealed room's approvals.

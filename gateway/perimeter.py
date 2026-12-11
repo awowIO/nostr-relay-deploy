@@ -33,7 +33,9 @@ its own, is retired: a gateway that still sets it stops, naming its replacement.
 
 Ingress attestation (optional, fail-closed once configured). Behind a tenant edge that enforces a
 company's TenantAccessPolicy, set INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and
-TENANT_CONTAINER_ID together. Every request except GET /healthz must then carry exactly one
+TENANT_CONTAINER_ID together. The edge's keys may instead, or as well, be listed in a file that
+INGRESS_ATTESTATION_KEYS_FILE names (`listed_keys`: 64-hex or PEM public keys), such as a mounted
+Secret or ConfigMap. Every request except GET /healthz must then carry exactly one
 `X-Ingress-Attestation` header: a JWT the edge signed with Ed25519 (`alg: EdDSA`) whose claims are
 - `aud`: the origin the edge routed the request to, one string, equal to the request's own origin;
 - `exp` and `iat`, checked with one second of leeway (the edge sets the lifetime; one request is
@@ -61,9 +63,11 @@ import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import jwt
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .admission import dns_name
@@ -76,6 +80,7 @@ TENANT_DOMAIN_ENV = "TENANT_DOMAIN"
 # Crosswire's own `<company>-wire.<domain>` host, never served: its gateway setting stops the process.
 RETIRED_TENANT_ENV = "TENANT_WIRE_DOMAIN"
 KEYS_ENV, POLICY_ENV, CONTAINER_ENV = "INGRESS_ATTESTATION_KEYS", "TENANT_ACCESS_POLICY", "TENANT_CONTAINER_ID"
+KEYS_FILE_ENV = "INGRESS_ATTESTATION_KEYS_FILE"
 ATTESTATION_HEADER = "X-Ingress-Attestation"
 # The one route answered whatever the Host and path: the kubelet probes the pod at its own address.
 UNBOUND_PATHS = frozenset({"/healthz"})
@@ -99,6 +104,8 @@ POLICIES = {
 TRANSPORTS = frozenset().union(*POLICIES.values())
 ID_CLAIMS = ("tenant_id", "container_id", "policy_version")
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}")
+# A PEM block (RFC 7468): its label, and everything to the END line that closes it.
+_PEM = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.DOTALL)
 NO_STORE = [(b"cache-control", b"no-store"), (b"content-type", b"application/json")]
 
 
@@ -227,9 +234,62 @@ def ed25519_keys(raw: str, name: str, what: str) -> tuple[Ed25519PublicKey, ...]
     return tuple(keys)
 
 
-def attestation_keys(raw: str) -> tuple[Ed25519PublicKey, ...]:
-    """INGRESS_ATTESTATION_KEYS, or ValueError."""
-    return ed25519_keys(raw, KEYS_ENV, "the tenant edge's Ed25519 public keys")
+def key_file(raw: str, name: str, what: str) -> tuple[Ed25519PublicKey, ...]:
+    """The Ed25519 public keys in the file whose absolute path `raw` is: PEM public keys
+    (`-----BEGIN PUBLIC KEY-----`, SubjectPublicKeyInfo, as `openssl pkey -pubout` writes them) and
+    64-hex keys separated by commas or whitespace, in any mix, at least one. Anything else in it (a
+    private key, a key of another kind, a stray word) is ValueError naming the variable `name`."""
+    path = Path(raw.strip())
+    if not path.is_absolute():
+        raise ValueError(f"{name} must be the absolute path of a file of {what}, got {raw!r}")
+    try:
+        text = path.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{name}: cannot read {path}: {exc}") from exc
+    keys = []
+    for block in _PEM.finditer(text):
+        label = block.group(1)
+        if label != "PUBLIC KEY":
+            raise ValueError(f"{name}: {path} holds a PEM {label}, not a public key"
+                             + (": list the public key alone (openssl pkey -pubout)" if "PRIVATE" in label else ""))
+        try:
+            key = serialization.load_pem_public_key(block.group(0).encode("ascii"))
+        except ValueError as exc:
+            raise ValueError(f"{name}: {path} holds a PEM public key that does not load: {exc}") from exc
+        if isinstance(key, Ed25519PublicKey):
+            keys.append(key)
+            continue
+        raise ValueError(f"{name}: {path} holds a public key that is not Ed25519 ({type(key).__name__})")
+    for item in re.split(r"[\s,]+", _PEM.sub(" ", text)):
+        if not item:
+            continue
+        if not _HEX64.fullmatch(item):
+            raise ValueError(f"{name}: {path} holds {item[:20]!r}, which is neither an Ed25519 public key as 64 hex "
+                             "characters nor a PEM public key")
+        keys.append(Ed25519PublicKey.from_public_bytes(bytes.fromhex(item)))
+    if not keys:
+        raise ValueError(f"{name}: {path} lists no key. List {what} in it")
+    return tuple(keys)
+
+
+def present(raw: str | None) -> bool:
+    """A setting that is there and not blank. A blank one counts as unset, as it always has here."""
+    return raw is not None and bool(raw.strip())
+
+
+def listed_keys(inline: str | None, file: str | None, *, keys_env: str, file_env: str,
+                what: str) -> tuple[Ed25519PublicKey, ...]:
+    """The Ed25519 public keys `keys_env` lists (64 hex each), the keys in the file `file_env` names
+    (key_file), or both, as one list without repeats. The caller has checked that one is present."""
+    keys = [*(ed25519_keys(inline, keys_env, what) if present(inline) else ()),
+            *(key_file(file, file_env, what) if present(file) else ())]
+    return tuple({key.public_bytes_raw(): key for key in keys}.values())
+
+
+def attestation_keys(raw: str | None, file: str | None = None) -> tuple[Ed25519PublicKey, ...]:
+    """INGRESS_ATTESTATION_KEYS and INGRESS_ATTESTATION_KEYS_FILE, or ValueError."""
+    return listed_keys(raw, file, keys_env=KEYS_ENV, file_env=KEYS_FILE_ENV,
+                       what="the tenant edge's Ed25519 public keys")
 
 
 def eddsa_claims(token: str, keys: tuple[Ed25519PublicKey, ...], *, leeway: float, keys_env: str, **checks) -> dict:
@@ -291,23 +351,27 @@ class IngressPolicy:
         return claims
 
 
-def ingress_policy(keys_raw: str | None, policy_raw: str | None, container_raw: str | None) -> IngressPolicy | None:
-    """INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID: all three, or none
-    (no attestation is checked). One or two of them is ValueError: half a policy is no policy."""
+def ingress_policy(keys_raw: str | None, policy_raw: str | None, container_raw: str | None,
+                   keys_file: str | None = None) -> IngressPolicy | None:
+    """INGRESS_ATTESTATION_KEYS (or INGRESS_ATTESTATION_KEYS_FILE, or both), TENANT_ACCESS_POLICY and
+    TENANT_CONTAINER_ID: all three, or none (no attestation is checked). One or two of them is
+    ValueError: half a policy is no policy."""
     given = {KEYS_ENV: keys_raw, POLICY_ENV: policy_raw, CONTAINER_ENV: container_raw}
-    if all(value is None for value in given.values()):
+    if keys_file is None and all(value is None for value in given.values()):
         return None
-    missing = [name for name, value in given.items() if value is None or not value.strip()]
+    missing = [name for name, value in given.items()
+               if not present(value) and not (name == KEYS_ENV and present(keys_file))]
     if missing:
         raise ValueError(f"set {', '.join(missing)} too, or none of {', '.join(given)}: an ingress attestation "
-                         "is checked against all three")
+                         f"is checked against all three (the keys from {KEYS_ENV}, the file {KEYS_FILE_ENV} names, "
+                         "or both)")
     policy = policy_raw.strip()
     if policy not in POLICIES:
         raise ValueError(f"{POLICY_ENV} must be one of {', '.join(POLICIES)}, got {policy_raw!r}")
     container = id_text(container_raw.strip())
     if container is None:
         raise ValueError(f"{CONTAINER_ENV} must be printable ASCII, got {container_raw!r}")
-    return IngressPolicy(keys=attestation_keys(keys_raw), policy=policy, container_id=container)
+    return IngressPolicy(keys=attestation_keys(keys_raw, keys_file), policy=policy, container_id=container)
 
 
 class Perimeter:

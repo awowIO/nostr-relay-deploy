@@ -9,8 +9,11 @@ ROOM_STREAM_POLL_SECONDS, ROOM_STREAM_KEEPALIVE_SECONDS, ALLOWED_EMAIL_DOMAINS, 
 TRUSTED_ROOM_AUTHORITIES, CROSSWIRE_META_KEYS (nostr-mailbox's own: which `meta` keys hosted
 posts carry; never machine), LEGACY_PUBLIC_ORIGINS, PUBLIC_PATH, TENANT_DOMAIN, together
 INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID (gateway/perimeter.py),
-together CONSOLE_PRINCIPAL_KEYS and CONSOLE_PRINCIPAL_ISSUER (gateway/principal.py), and together
-THISBIT_IDENTITY_SECRET and THISBIT_SITE_KEY, with THISBIT_SITE_ID beside them (gateway/thisbit.py).
+together CONSOLE_PRINCIPAL_KEYS and CONSOLE_PRINCIPAL_ISSUER (gateway/principal.py), each list of
+keys from a file instead or as well (INGRESS_ATTESTATION_KEYS_FILE, CONSOLE_PRINCIPAL_KEYS_FILE: 64-hex
+or PEM public keys), SERVE_HOSTED_CONSOLE (gateway/hosted_console.py: true serves the hosted page
+under PUBLIC_PATH), and together THISBIT_IDENTITY_SECRET and THISBIT_SITE_KEY, with THISBIT_SITE_ID
+beside them (gateway/thisbit.py).
 gateway/README.md says what each one does. A value that is missing or malformed stops the
 process with a message naming it; nothing is guessed. ALLOWED_EMAIL_DOMAINS and ALLOWED_EMAILS
 make the gateway private (gateway/admission.py). Either one set but empty also stops the process:
@@ -36,7 +39,7 @@ from nostr_mailbox.errors import NostrError
 from nostr_mailbox.event import DEFAULT_WAIT_S
 from nostr_mailbox.profile import ProfileError, canonical_relay_url, slug
 
-from . import perimeter, principal, thisbit
+from . import hosted_console, perimeter, principal, thisbit
 from .admission import DOMAINS_ENV, EMAILS_ENV, PUBLIC, Admission, parse_addresses, parse_domains
 from .perimeter import (
     LEGACY_ENV,
@@ -267,7 +270,8 @@ def _public_path(env: Mapping[str, str]) -> str:
 
 def _principal(env: Mapping[str, str]) -> PrincipalPolicy | None:
     try:
-        return principal.principal_policy(env.get(principal.KEYS_ENV), env.get(principal.ISSUER_ENV))
+        return principal.principal_policy(env.get(principal.KEYS_ENV), env.get(principal.ISSUER_ENV),
+                                          env.get(principal.KEYS_FILE_ENV))
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
 
@@ -294,6 +298,19 @@ def _embedded(path: str, policy: PrincipalPolicy | None, admission: Admission) -
     if path and not admission.restricted:
         raise ConfigError(f"a gateway under {PATH_ENV} must be private: set {DOMAINS_ENV} or {EMAILS_ENV} to the "
                           "company's own domains or people")
+
+
+def _serve_hosted_console(env: Mapping[str, str], path: str) -> bool:
+    """SERVE_HOSTED_CONSOLE: `true` serves the hosted page at the base path, `false` (or unset) does
+    not. The hosted page signs in with the Console's principal, so it lives only under a base path."""
+    name = hosted_console.SERVE_ENV
+    raw = (env.get(name) or "").strip().lower()
+    if raw not in ("", "true", "false"):
+        raise ConfigError(f"{name} must be true or false, got {env.get(name)!r}")
+    if raw == "true" and not path:
+        raise ConfigError(f"{name}=true serves the hosted page, which lives under a path of an origin whose root is "
+                          f"the Console's and signs in with its principal: set {PATH_ENV} (e.g. /wire), or unset {name}")
+    return raw == "true"
 
 
 def _company(env: Mapping[str, str], public_origin: str, path: str, relay_public: str, legacy: tuple[str, ...],
@@ -346,7 +363,7 @@ def _company(env: Mapping[str, str], public_origin: str, path: str, relay_public
 def _ingress(env: Mapping[str, str]) -> IngressPolicy | None:
     try:
         return perimeter.ingress_policy(env.get(perimeter.KEYS_ENV), env.get(perimeter.POLICY_ENV),
-                                        env.get(perimeter.CONTAINER_ENV))
+                                        env.get(perimeter.CONTAINER_ENV), env.get(perimeter.KEYS_FILE_ENV))
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
 
@@ -403,6 +420,8 @@ class Settings:
     # Thisbit host identity (THISBIT_IDENTITY_SECRET, THISBIT_SITE_KEY, THISBIT_SITE_ID): GET
     # /api/thisbit-identity signs the browser's account for a Thisbit review widget. None: the route is off.
     thisbit: ThisbitIdentity | None = None
+    # SERVE_HOSTED_CONSOLE: the gateway serves the hosted page at PUBLIC_PATH (gateway/hosted_console.py).
+    serve_hosted_console: bool = False
 
     def __repr__(self) -> str:                  # never the secrets
         return f"Settings(public_origin={self.public_origin!r}, relay={self.relay_public_url!r})"
@@ -531,6 +550,7 @@ class Settings:
         company = _company(env, public_origin, path, relay_public, legacy, admission)
         _embedded(path, policy, admission)
         return cls(
+            serve_hosted_console=_serve_hosted_console(env, path),
             legacy_origins=legacy,
             company=company,
             public_path=path,

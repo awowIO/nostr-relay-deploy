@@ -1,21 +1,31 @@
-"""A bearer token as the data plane's managed identity, for the control plane's audience.
+"""A bearer token as the data plane's identity, for the control plane's audience (IDENTITY_MODE).
 
-Two ways to get one, and no secret in either:
+Three ways to get one, and no secret in any:
 
 - `imds`, on an Azure VM: the instance metadata service answers for the VM's identity.
 - `workload`, on AKS: the pod's projected service account token is exchanged at Entra for a
   token as the user-assigned identity federated with that service account.
+- `token_file`, in a cluster whose own OIDC issuer the control plane trusts (a K3s spoke): the
+  pod's projected service account token is the bearer itself. The kubelet writes it to
+  TOKEN_FILE and rotates it there; the projected volume names CONTROL_AUDIENCE as its audience.
+  Nothing Azure is asked, so no client id or Entra token host is needed.
 
-A token is asked for again once it has expired, never before: Azure caches on its side.
+A token is asked for again once it has expired or the control plane refused it, never before:
+Azure caches on its side, and the kubelet replaces the file before its token expires. A token
+from TOKEN_FILE is first read for its `aud` and `exp` (its signature is the control plane's to
+check): one that does not name CONTROL_AUDIENCE, or has expired, is never sent, so a file
+mounted by mistake (the API server's own token, say) is not handed to another party.
 """
 from __future__ import annotations
 
+import base64
 import json
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from pathlib import Path
 
 from .config import Settings
 
@@ -36,7 +46,8 @@ class TokenSource:
 
     def token(self) -> str:
         if not self._token or self.clock() >= self._expires_at:
-            fetch = self._imds if self.settings.identity == "imds" else self._workload
+            fetch = {"imds": self._imds, "workload": self._workload,
+                     "token_file": self._service_account}[self.settings.identity]
             self._token, self._expires_at = fetch()
         return self._token
 
@@ -95,3 +106,39 @@ class TokenSource:
         if isinstance(lifetime, bool) or not isinstance(lifetime, int) or lifetime <= 0:
             raise TokenError("Entra's token endpoint answered no expires_in")
         return document["access_token"], asked + lifetime
+
+    def _service_account(self) -> tuple[str, float]:
+        path = self.settings.token_file
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise TokenError(f"cannot read the service account token at {path}: {exc}") from exc
+        if not token:
+            raise TokenError(f"the service account token at {path} is empty")
+        claims = _claims(token, path)
+        audience, expires = claims.get("aud"), claims.get("exp")
+        audiences = [audience] if isinstance(audience, str) else audience if isinstance(audience, list) else []
+        if self.settings.control_audience not in audiences:
+            raise TokenError(f"the service account token at {path} is for {audiences or 'no audience'}, not "
+                             f"{self.settings.control_audience} (CONTROL_AUDIENCE): it is not sent. Project the "
+                             "token with that audience")
+        if isinstance(expires, bool) or not isinstance(expires, int):
+            raise TokenError(f"the service account token at {path} carries no exp")
+        if expires <= self.clock():
+            raise TokenError(f"the service account token at {path} expired at {expires} and the kubelet has not "
+                             "replaced it: it is not sent")
+        return token, float(expires)
+
+
+def _claims(token: str, path: Path) -> dict:
+    """A JWT's claims, read and not verified: the reconciler holds this token, it does not judge it."""
+    parts = token.split(".")
+    try:
+        if len(parts) != 3:
+            raise ValueError(f"{len(parts)} dot-separated parts, not 3")
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except ValueError as exc:       # binascii.Error, json.JSONDecodeError, UnicodeDecodeError
+        raise TokenError(f"the service account token at {path} is not a JWT: {exc}") from exc
+    if not isinstance(claims, dict):
+        raise TokenError(f"the service account token at {path} is not a JWT: its claims are no JSON object")
+    return claims

@@ -7,9 +7,11 @@ Console for a principal, a short-lived JWT it keeps in memory and never in stora
 `Authorization: Bearer <principal>` on every `<base>/api/*` call. The edge strips the cookie jar
 toward the gateway, so the principal is the only browser credential the gateway ever sees there.
 
-What a principal must be (CONSOLE_PRINCIPAL_KEYS, CONSOLE_PRINCIPAL_ISSUER):
-- a JWT signed with Ed25519 (`alg: EdDSA`) by one of CONSOLE_PRINCIPAL_KEYS (64-hex public keys,
-  more than one while the Console rotates);
+What a principal must be (CONSOLE_PRINCIPAL_KEYS and/or CONSOLE_PRINCIPAL_KEYS_FILE, and
+CONSOLE_PRINCIPAL_ISSUER):
+- a JWT signed with Ed25519 (`alg: EdDSA`) by one of the Console's keys (more than one while the
+  Console rotates): 64-hex public keys in CONSOLE_PRINCIPAL_KEYS, 64-hex or PEM public keys in the file
+  CONSOLE_PRINCIPAL_KEYS_FILE names (perimeter.key_file), or both;
 - `iss` equal to CONSOLE_PRINCIPAL_ISSUER, byte for byte;
 - `aud` the gateway's base URL on the origin it is presented at, one string (`<origin><path>`): a
   principal for another product of the same origin (`/studio`, `/kb`) or another company is refused;
@@ -31,9 +33,10 @@ from dataclasses import dataclass
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from .perimeter import ed25519_keys, eddsa_claims, id_text
+from .perimeter import eddsa_claims, id_text, listed_keys, present
 
 KEYS_ENV, ISSUER_ENV = "CONSOLE_PRINCIPAL_KEYS", "CONSOLE_PRINCIPAL_ISSUER"
+KEYS_FILE_ENV = "CONSOLE_PRINCIPAL_KEYS_FILE"
 # The internal subject of an account a principal made: never a provider's `sub`, which is refused
 # if it takes this form (app.py), so a token from the provider cannot name a Console account.
 ACCOUNT_PREFIX = "console:"
@@ -92,18 +95,20 @@ class PrincipalPolicy:
                          expires_at=expires, tenant_id=ids["tenant_id"], container_id=ids["container_id"])
 
 
-def principal_policy(keys_raw: str | None, issuer_raw: str | None) -> PrincipalPolicy | None:
-    """CONSOLE_PRINCIPAL_KEYS and CONSOLE_PRINCIPAL_ISSUER: both, or neither (no principal is taken).
-    One of them alone, or either blank, is ValueError."""
-    given = {KEYS_ENV: keys_raw, ISSUER_ENV: issuer_raw}
-    if all(value is None for value in given.values()):
+def principal_policy(keys_raw: str | None, issuer_raw: str | None,
+                     keys_file: str | None = None) -> PrincipalPolicy | None:
+    """The Console's keys (CONSOLE_PRINCIPAL_KEYS, CONSOLE_PRINCIPAL_KEYS_FILE or both) and
+    CONSOLE_PRINCIPAL_ISSUER: both, or neither (no principal is taken). One of them alone, or either
+    blank, is ValueError."""
+    if all(value is None for value in (keys_raw, keys_file, issuer_raw)):
         return None
-    missing = [name for name, value in given.items() if value is None or not value.strip()]
+    missing = [name for name, there in ((KEYS_ENV, present(keys_raw) or present(keys_file)),
+                                        (ISSUER_ENV, present(issuer_raw))) if not there]
     if missing:
-        raise ValueError(f"set {', '.join(missing)} too, or neither of {', '.join(given)}: a Console principal is "
-                         "checked against both")
+        raise ValueError(f"set {', '.join(missing)} too, or neither of {KEYS_ENV}, {ISSUER_ENV}: a Console principal "
+                         f"is checked against both (its keys from {KEYS_ENV}, the file {KEYS_FILE_ENV} names, or both)")
     issuer = issuer_raw.strip()
     if not issuer.isascii() or not issuer.isprintable():
         raise ValueError(f"{ISSUER_ENV} must be printable ASCII, got {issuer_raw!r}")
-    return PrincipalPolicy(keys=ed25519_keys(keys_raw, KEYS_ENV, "the Console's Ed25519 principal keys"),
-                           issuer=issuer)
+    return PrincipalPolicy(keys=listed_keys(keys_raw, keys_file, keys_env=KEYS_ENV, file_env=KEYS_FILE_ENV,
+                                            what="the Console's Ed25519 principal keys"), issuer=issuer)
