@@ -119,6 +119,8 @@ ROOT_MIDDLEWARE = "nostr-relay-path-root"
 STRIP_MIDDLEWARE = "nostr-relay-path-strip"
 NO_STORE_MIDDLEWARE = "nostr-relay-blob-no-store"
 BLOB_CACHE_CONTROL = "private, no-store"
+HSTS_MIDDLEWARE = "nostr-relay-hsts"
+HSTS = "max-age=31536000"
 
 
 class HydrateError(Exception):
@@ -285,6 +287,18 @@ def token_list(value: Any, where: str) -> list[str]:
         if not isinstance(item, str) or not item.strip():
             raise ConfigError(f"{where} must hold non-empty strings, got {item!r}")
     return list(value)
+
+
+def ingress_middlewares(value: Any, where: str) -> list[str]:
+    """Existing Traefik Middlewares in the relay namespace, in request order."""
+    names = token_list(value, where)
+    for name in names:
+        dns_subdomain(name, where)
+        if name in (HSTS_MIDDLEWARE, NO_STORE_MIDDLEWARE, ROOT_MIDDLEWARE, STRIP_MIDDLEWARE):
+            raise ConfigError(f"{where}: {name!r} is reserved for the relay")
+    if len(set(names)) != len(names):
+        raise ConfigError(f"{where} must not repeat a Middleware")
+    return names
 
 
 def ip_networks(value: Any, where: str) -> list[str]:
@@ -555,7 +569,8 @@ SCHEMA: dict[str, dict[str, Field]] = {
         "cpu_request": Field(k8s_quantity),
         "memory_request": Field(k8s_quantity),
         "memory_limit": Field(k8s_quantity),
-        "cert_resolver": Field(plain_name, identifying=True),
+        "cert_resolver": Field(optional(plain_name), identifying=True),
+        "ingress_middlewares": Field(ingress_middlewares, identifying=True),
         "ingress_priority": Field(positive_int),
         "avoid_control_plane": Field(boolean),
         "relay_node_selector": Field(optional(label_selector), identifying=True),
@@ -627,8 +642,8 @@ class Config:
 def load_config(path: Path, targets: Iterable[str] | None = None) -> Config:
     """Parse and validate one configuration file for the given targets (None: every one).
     The top level, [hygiene] and each target's section are required. Any other section may
-    be left out, and is checked in full when it is there: a section is all or nothing, and
-    an unknown key is an error, so a typo never silently falls back to a default."""
+    be left out and is checked in full when present. Only ingress_middlewares can be
+    omitted within a section. An unknown key is always an error."""
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -664,7 +679,8 @@ def parse_config(raw: dict[str, Any], path: Path, targets: Iterable[str] | None 
             if name not in SCHEMA or name == "relay":
                 raise ConfigError(f"{path}: unknown section [{name}] (known: "
                                   f"{', '.join('[' + s + ']' for s in SCHEMA if s != 'relay')})")
-            sections[name] = value
+            # Profiles predating operator-supplied Middlewares have no extra chain.
+            sections[name] = {"ingress_middlewares": [], **value} if name == "kubernetes" else value
     cfg = Config(path=path)
     problems: list[str] = []
     for section, fields in SCHEMA.items():
@@ -712,6 +728,8 @@ def parse_config(raw: dict[str, Any], path: Path, targets: Iterable[str] | None 
             problems.append("kubernetes.console_node_selector is set but kubernetes.web_console is false: "
                             "there is no console pod for it to place")
         if not k8s["ingress_enabled"]:
+            if k8s["ingress_middlewares"]:
+                problems.append("kubernetes.ingress_middlewares requires kubernetes.ingress_enabled = true")
             if k8s["web_console"]:
                 problems.append("kubernetes.web_console is true but kubernetes.ingress_enabled is false: "
                                 "browsers reach the console only through the IngressRoute")
@@ -1059,16 +1077,19 @@ _ROOT_ROUTE = """\
 - match: 'Host(`{host}`) && Path(`/`) && (Method(`GET`) || Method(`HEAD`))'
   kind: Rule
   priority: {priority}
-  services: [{{ name: {relay}, port: 5500 }}]"""
+  services: [{{ name: {relay}, port: 5500 }}]
+  {root_middlewares}"""
 _ROOT_ROUTES_WITH_CONSOLE = f"""\
 - match: 'Host(`{{host}}`) && Path(`/`) && ((Method(`GET`) && {_UPGRADE}) || ((Method(`GET`) || Method(`HEAD`)) && {_NIP11}))'
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{relay}}, port: 5500 }}}}]
+  {{root_middlewares}}
 - match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && ((Path(`/`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}) || Path(`/join`) || Path(`/join/`) || Path(`/docs`) || Path(`/docs/`) || Path(`/managed`) || Path(`/managed/`) || Path(`/about`) || Path(`/about/`))'
   kind: Rule
   priority: {{priority}}
-  services: [{{{{ name: {{console}}, port: {{port}} }}}}]"""
+  services: [{{{{ name: {{console}}, port: {{port}} }}}}]
+  {{root_middlewares}}"""
 # Under a `relay_path`, `<relay_path>` itself (exactly: not `<relay_path>/`, not `<relay_path>x`)
 # is the relay's root, which ncli answers at `/` only (ROOT_MIDDLEWARE). Only a WebSocket upgrade
 # and a NIP-11 request reach it there: ncli shows a browser a page of its own at `/` even with
@@ -1080,18 +1101,26 @@ _PATH_ROOT_ROUTE = f"""\
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{relay}}, port: 5500 }}}}]
-  middlewares: [{{{{ name: {ROOT_MIDDLEWARE} }}}}]"""
+  {{root_middlewares}}"""
 _PATH_CONSOLE_ROUTES = f"""\
 - match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && Path(`{{path}}`) && !(Method(`GET`) && {_UPGRADE}) && !{_NIP11}'
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{console}}, port: {{port}} }}}}]
-  middlewares: [{{{{ name: {ROOT_MIDDLEWARE} }}}}]
+  {{root_middlewares}}
 - match: 'Host(`{{host}}`) && (Method(`GET`) || Method(`HEAD`)) && (Path(`{{path}}/`) || Path(`{{path}}/join`) || Path(`{{path}}/join/`))'
   kind: Rule
   priority: {{priority}}
   services: [{{{{ name: {{console}}, port: {{port}} }}}}]
-  middlewares: [{{{{ name: {STRIP_MIDDLEWARE} }}}}]"""
+  {{strip_middlewares}}"""
+_HSTS_MIDDLEWARE = f"""\
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata: {{{{ name: {HSTS_MIDDLEWARE}, namespace: {{namespace}} }}}}
+spec:
+  headers:
+    customResponseHeaders: {{{{ Strict-Transport-Security: "{HSTS}" }}}}"""
 _PATH_MIDDLEWARES = f"""\
 ---
 # relay_path: ncli answers its WebSocket and NIP-11 at `/` only. A request for `{{path}}` itself
@@ -1112,7 +1141,8 @@ spec:
 
 
 def _middlewares(*names: str) -> str:
-    return f"middlewares: [{', '.join(f'{{ name: {name} }}' for name in names)}]"
+    # A valid Kubernetes name such as "on" or "123" can be a YAML boolean or number.
+    return f"middlewares: [{', '.join(f'{{ name: {json.dumps(name)} }}' for name in names)}]"
 
 
 def relay_url(relay: dict[str, Any]) -> str:
@@ -1192,6 +1222,12 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
         routes = _PATH_ROOT_ROUTE + ("\n" + _PATH_CONSOLE_ROUTES if console else "")
     else:
         routes = _ROOT_ROUTES_WITH_CONSOLE if console else _ROOT_ROUTE
+    # HSTS covers the entire hostname. A shared host owns its own policy. Run the
+    # operator's chain before any rewrite so a gate always sees the public path.
+    chain = ([HSTS_MIDDLEWARE] if not path else []) + k8s["ingress_middlewares"]
+    root_chain = [*chain, ROOT_MIDDLEWARE] if path else chain
+    upload_chain = [*chain, STRIP_MIDDLEWARE] if path else chain
+    resolver = k8s["cert_resolver"]
     names = {"namespace": k8s["namespace"], "console": CONSOLE_NAME, "port": CONSOLE_PORT}
     values = {
         **common_values(cfg),
@@ -1204,7 +1240,7 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
         "cpu_request": k8s["cpu_request"],
         "memory_request": k8s["memory_request"],
         "memory_limit": k8s["memory_limit"],
-        "cert_resolver": k8s["cert_resolver"],
+        "ingress_tls": f"{{ certResolver: {resolver} }}" if resolver else "{}",
         "ingress_priority": str(k8s["ingress_priority"]),
         "traefik_namespace": k8s["traefik_namespace"],
         "priority_class_block": f"priorityClassName: {k8s['priority_class']}" if k8s["priority_class"] else "",
@@ -1218,9 +1254,11 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
         "resources_block": "\n".join(f"- {name}" for name in resources),
         "root_routes_block": routes.format(host=cfg["relay"]["relay_host"], priority=k8s["ingress_priority"],
                                            relay=STATEFULSET_NAME, console=CONSOLE_NAME, port=CONSOLE_PORT,
-                                           path=path),
-        "upload_middlewares_block": _middlewares(STRIP_MIDDLEWARE) if path else "",
-        "blob_middlewares_block": _middlewares(*([STRIP_MIDDLEWARE] if path else []), NO_STORE_MIDDLEWARE),
+                                           path=path, root_middlewares=_middlewares(*root_chain),
+                                           strip_middlewares=_middlewares(*upload_chain)),
+        "upload_middlewares_block": _middlewares(*upload_chain),
+        "blob_middlewares_block": _middlewares(*upload_chain, NO_STORE_MIDDLEWARE),
+        "hsts_middleware_block": "" if path else _HSTS_MIDDLEWARE.format(namespace=k8s["namespace"]),
         "no_store_middleware": NO_STORE_MIDDLEWARE,
         "blob_cache_control_yaml": json.dumps(BLOB_CACHE_CONTROL),
         "path_middlewares_block": _PATH_MIDDLEWARES.format(path=path, path_json=json.dumps(path),
@@ -1339,6 +1377,7 @@ def compose_files(cfg: Config) -> dict[str, str]:
     values = {**common_values(cfg), "compose_cpus": cfg["compose"]["cpus"],
               "reconciler_service_block": service, "reconciler_env_block": _RECONCILER_ENV if reconciler else "",
               "compose_memory_limit": cfg["compose"]["memory_limit"],
+              "caddy_hsts_block": "" if path else f'header >Strict-Transport-Security "{HSTS}"',
               "caddy_root_block": _CADDY_PATH_ROOT.format(regexp=regexp) if path else _CADDY_ROOT,
               "caddy_upload_match": f"path_regexp ^{regexp}/(media/)?upload$" if path else "path /upload /media/upload",
               "caddy_strip_block": f"uri strip_prefix {path}" if path else "",

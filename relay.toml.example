@@ -16,8 +16,7 @@
 #
 # The top level and [hygiene] are always required, and so is the section of each target you
 # render (--target all renders them all), and [console] with kubernetes.web_console = true. A
-# section you keep is all or nothing: hydrate.py refuses unknown and missing keys rather than
-# guessing.
+# section you keep must have all its keys except ingress_middlewares, which defaults to [].
 
 relay_host = "relay.example.com"       # public DNS name; clients sign wss://<relay_host><relay_path> in NIP-42
 relay_path = ""                        # "" : the relay owns its host's root. "/wire": it lives under that path of a
@@ -36,7 +35,8 @@ priority_class = ""                    # optional PriorityClassName
 cpu_request = "2"
 memory_request = "4Gi"
 memory_limit = "4Gi"
-cert_resolver = "le"                   # Traefik certificate resolver
+cert_resolver = "le"                   # "" for an existing certificate in Traefik's TLS store
+ingress_middlewares = []               # optional ordered Middleware names in this namespace, before path rewrites
 ingress_priority = 1500                # Traefik router priority of the three relay routes
 avoid_control_plane = true             # prefer nodes without node-role.kubernetes.io/control-plane
 relay_node_selector = ""               # required node labels for the relay pod, e.g. "kubernetes.io/hostname=node-a";

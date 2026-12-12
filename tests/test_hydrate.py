@@ -298,6 +298,12 @@ BAD_VALUES = [
     ("kubernetes", "storage_class", "Fast_SSD"),
     ("kubernetes", "priority_class", "high priority"),
     ("kubernetes", "cert_resolver", "le: injected"),
+    ("kubernetes", "cert_resolver", " "),
+    ("kubernetes", "ingress_middlewares", "gate"),
+    ("kubernetes", "ingress_middlewares", ["gate", "gate"]),
+    ("kubernetes", "ingress_middlewares", ["gate@file"]),
+    ("kubernetes", "ingress_middlewares", ["gate, namespace: other"]),
+    ("kubernetes", "ingress_middlewares", ["nostr-relay-path-strip"]),
     ("kubernetes", "ingress_priority", 0),
     ("kubernetes", "avoid_control_plane", "yes"),
     ("kubernetes", "relay_node_selector", "kubernetes.io/hostname"),
@@ -408,12 +414,14 @@ def test_unknown_missing_and_inconsistent_keys_are_refused(tmp_path):
     # Without an IngressRoute, nothing Traefik would use; an external IP needs a source to admit.
     data = example_dict()
     data["kubernetes"].update(ingress_enabled=False, web_console=True, traefik_egress_network_policy=True,
+                              ingress_middlewares=["gate"],
                               external_ips=["192.0.2.10"])
     path.write_text(dump_toml(data))
     with pytest.raises(hydrate.ConfigError) as caught:
         hydrate.load_config(path)
     message = str(caught.value)
     assert "kubernetes.web_console is true but kubernetes.ingress_enabled is false" in message
+    assert "kubernetes.ingress_middlewares requires kubernetes.ingress_enabled = true" in message
     assert "kubernetes.traefik_egress_network_policy is true but kubernetes.ingress_enabled is false" in message
     assert "kubernetes.external_ips is set but kubernetes.direct_sources is empty" in message
 
@@ -767,7 +775,8 @@ def test_kustomize_builds_the_hydrated_tree(private_ws):
     assert out.count(names.pop()) == 2
     docs = out.split("\n---\n")
     kinds = [re.search(r"^kind: (\S+)", d, re.MULTILINE).group(1) for d in docs]
-    assert sorted(kinds) == sorted(["ConfigMap", "Namespace", "Service", "StatefulSet", "IngressRoute", "Middleware",
+    assert sorted(kinds) == sorted(["ConfigMap", "Namespace", "Service", "StatefulSet", "IngressRoute",
+                                    "Middleware", "Middleware",
                                     "NetworkPolicy", "NetworkPolicy", "NetworkPolicy"])
     deny = next(d for d in docs if "name: nostr-relay-default-deny" in d)
     assert "podSelector: {}" in deny and "- Ingress" in deny and "- Egress" in deny
@@ -895,7 +904,7 @@ def test_kustomize_builds_the_console_tree(console_ws):
     docs = out.split("\n---\n")
     kinds = sorted(re.search(r"^kind: (\S+)", d, re.MULTILINE).group(1) for d in docs)
     assert kinds == sorted(["ConfigMap", "ConfigMap", "Namespace", "Service", "Service", "StatefulSet", "Deployment",
-                            "IngressRoute", "Middleware", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy",
+                            "IngressRoute", "Middleware", "Middleware", "NetworkPolicy", "NetworkPolicy", "NetworkPolicy",
                             "NetworkPolicy"])
     page_map = next(d for d in docs if d.startswith("apiVersion: v1\ndata:") and "index.html: " in d)
     generated = re.search(r"^  name: (\S+)$", page_map, re.MULTILINE).group(1)
@@ -957,8 +966,7 @@ def test_a_relay_under_a_path_signs_and_names_its_blobs_under_it(path_ws, build)
         assert path.is_dir() or "{{" not in path.read_text(), path
 
 
-# The routes and matches of a relay at its host's root, word for word as they were before
-# `relay_path`: a path changes nothing for a relay without one but the blob Cache-Control.
+# Exact route table of a relay on a dedicated host.
 ROOT_RULES = [
     "Host(`relay.example.com`) && Path(`/`) && (Method(`GET`) || Method(`HEAD`))",
     "Host(`relay.example.com`) && Method(`PUT`) && (Path(`/upload`) || Path(`/media/upload`))",
@@ -966,6 +974,7 @@ ROOT_RULES = [
      "PathRegexp(`^/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?$`)"),
 ]
 ROOT_SITE = """{$RELAY_HOST} {
+	header >Strict-Transport-Security "max-age=31536000"
 	@root {
 		path /
 		method GET HEAD
@@ -998,10 +1007,12 @@ ROOT_SITE = """{$RELAY_HOST} {
 """
 
 
-def test_without_a_path_the_routes_are_word_for_word_those_of_before(build):
+def test_dedicated_host_keeps_the_root_routes_and_sets_hsts(build):
     route = (build / "kubernetes" / "ingressroute.yaml").read_text()
     assert re.findall(r"- match: '(.*)'", route) == ROOT_RULES
-    assert re.findall(r"middlewares: \[(.*)\]", route) == ["{ name: nostr-relay-blob-no-store }"]
+    hsts = '{ name: "nostr-relay-hsts" }'
+    assert re.findall(r"middlewares: \[(.*)\]", route) == [
+        hsts, hsts, hsts + ', { name: "nostr-relay-blob-no-store" }']
     caddyfile = (build / "compose" / "Caddyfile").read_text()
     assert caddyfile[caddyfile.index("{$RELAY_HOST} {"):] == ROOT_SITE
 
@@ -1816,6 +1827,7 @@ BACKENDS = {"relay:5500": "relay", f"{hydrate.STATEFULSET_NAME}:5500": "relay",
 NCLI_ROOT_PATHS = ("/", "/upload", "/media/upload")
 BLOB = re.compile(r"/(media/)?[0-9a-f]{64}([.][a-z0-9]{1,8})?")
 NO_STORE = {"Cache-Control": hydrate.BLOB_CACHE_CONTROL}
+HSTS = {"Strict-Transport-Security": "max-age=31536000"}
 
 
 def _stripped(path: str, prefix: str, edge: str) -> str:
@@ -1836,6 +1848,7 @@ def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict
     answers PUT /UPLOAD from the relay) and its regular expressions do not."""
     lines = [ln.strip() for ln in caddyfile.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     assert lines[0] == "{$RELAY_HOST} {", "one site block, for RELAY_HOST only"
+    site_headers = {}
     matchers: dict[str, list[list[str]]] = {}
     handles: list[tuple[str | None, list[list[str]]]] = []
     state = None
@@ -1853,6 +1866,12 @@ def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict
             matchers[state[1]].append(shlex.split(line))
         elif state and state[0] == "handle":
             handles[-1][1].append(shlex.split(line))
+        elif line.startswith("header "):
+            _, field, value = shlex.split(line)
+            assert field.startswith(">"), "only a deferred response header"
+            site_headers[field[1:]] = value
+        else:
+            raise AssertionError(f"unknown site directive: {line}")
     if host != RELAY_HOST:
         return None
 
@@ -1884,7 +1903,7 @@ def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict
             continue
         unknown = [d[0] for d in directives if d[0] not in order]
         assert not unknown, f"this evaluator does not know the Caddy directive(s) {unknown}"
-        upstream, overrides = path, {}
+        upstream, overrides = path, site_headers.copy()
         for directive in sorted(directives, key=lambda d: order.index(d[0])):
             kind, *args = directive
             if kind == "rewrite":
@@ -2016,7 +2035,7 @@ def traefik_route(ingressroute: str, host: str, method: str, path: str, headers:
     _, _, name, port, named = matched[0]
     upstream, overrides = path, {}
     for middleware in re.findall(r"\{ name: (\S+) \}", named or ""):
-        kind, value = middlewares[middleware]
+        kind, value = middlewares[json.loads(middleware)]
         if kind == "replacePath":
             upstream = value
         elif kind == "stripPrefix":
@@ -2049,24 +2068,26 @@ def expected_route(method: str, path: str, headers: dict[str, str], admitted, *,
     if admitted is False:
         return None
     upstream = "/" if path == (base or "/") else path[len(base):]
+    response = {} if base else HSTS
     if admitted == CONSOLE_ONLY:
-        return Routed("console", upstream, {}) if console else None
+        return Routed("console", upstream, response) if console else None
     if console and upstream == "/" and not _wire_or_nip11(method, headers):
-        return Routed("console", upstream, {})
-    return Routed("relay", upstream, NO_STORE if BLOB.fullmatch(upstream) else {})
+        return Routed("console", upstream, response)
+    return Routed("relay", upstream, response | NO_STORE if BLOB.fullmatch(upstream) else response)
 
 
-def _assert_routed(routed: Routed | None) -> None:
+def _assert_routed(routed: Routed | None, *, shared: bool = False) -> None:
     """A request the relay receives is for a path ncli answers, and a blob it sends back leaves
     the edge private and unstored; the console serves its own paths and nothing else."""
     if routed is None:
         return
+    response = {} if shared else HSTS
     if routed.backend == "console":
-        assert routed.path in ("/", *CONSOLE_PATHS) and routed.headers == {}, routed
+        assert routed.path in ("/", *CONSOLE_PATHS) and routed.headers == response, routed
     elif BLOB.fullmatch(routed.path):
-        assert routed.headers == NO_STORE, routed
+        assert routed.headers == response | NO_STORE, routed
     else:
-        assert routed.path in NCLI_ROOT_PATHS and routed.headers == {}, routed
+        assert routed.path in NCLI_ROOT_PATHS and routed.headers == response, routed
 
 
 @pytest.mark.parametrize("name, method, path, headers, host, admitted", PROBES, ids=[p[0] for p in PROBES])
@@ -2142,7 +2163,7 @@ def test_under_a_path_both_edges_route_alike_and_take_the_path_off(path_ws, name
     caddy = caddy_route((build / "compose" / "Caddyfile").read_text(), host, method, path, headers)
     traefik = traefik_route(ingressroute, host, method, path, headers)
     assert caddy == traefik == expected_route(method, path, headers, admitted, console=False, base=WIRE)
-    _assert_routed(caddy)
+    _assert_routed(caddy, shared=True)
 
 
 @pytest.mark.parametrize("name, method, path, headers, host, admitted", PATH_PROBES, ids=[p[0] for p in PATH_PROBES])
@@ -2152,7 +2173,47 @@ def test_under_a_path_with_the_console_traefik_routes_a_browser_to_the_hosted_pa
     ingressroute = (hosted_ws / ".build" / "kubernetes" / "ingressroute.yaml").read_text()
     routed = traefik_route(ingressroute, host, method, path, headers)
     assert routed == expected_route(method, path, headers, admitted, console=True, base=WIRE)
-    _assert_routed(routed)
+    _assert_routed(routed, shared=True)
+
+
+@pytest.mark.parametrize("base", ["", WIRE])
+@pytest.mark.parametrize("console", [False, True])
+def test_external_certificate_and_operator_chain_cover_every_route(tmp_path, base, console):
+    data = private_config(relay_path=base, kubernetes={
+        "web_console": console, "cert_resolver": "", "ingress_middlewares": ["on", "access-gate"]})
+    if base and console:
+        data["console"]["principal_url"] = PRINCIPAL
+    config = tmp_path / "relay.local.toml"
+    config.write_text(dump_toml(data))
+    cfg = hydrate.load_config(config, ["kubernetes"])
+    route = hydrate.kubernetes_files(cfg)["ingressroute.yaml"]
+    assert "  entryPoints: [websecure]\n" in route
+    assert "\n  tls: {}\n" in route and "certResolver" not in route
+    prefix = ([] if base else ["nostr-relay-hsts"]) + ["on", "access-gate"]
+    root = prefix + (["nostr-relay-path-root"] if base else [])
+    strip = prefix + (["nostr-relay-path-strip"] if base else [])
+    expected = [root]
+    if console:
+        expected.append(root)
+        if base:
+            expected.append(strip)
+    expected.extend([strip, strip + ["nostr-relay-blob-no-store"]])
+    assert route.count("- match: ") == len(expected)
+    assert [[json.loads(name) for name in re.findall(r"\{ name: (\S+) \}", chain)]
+            for *_, chain in _TRAEFIK_ROUTE.findall(route)] == expected
+
+
+def test_legacy_profile_keeps_its_resolver_and_rejects_misspelled_middleware(tmp_path):
+    data = private_config()
+    del data["kubernetes"]["ingress_middlewares"]
+    path = tmp_path / "relay.local.toml"
+    cfg = hydrate.parse_config(data, path)
+    route = hydrate.kubernetes_files(cfg)["ingressroute.yaml"]
+    assert "tls: { certResolver: le }" in route
+    assert traefik_route(route, PRIVATE["relay_host"], "GET", "/", NIP11) == Routed("relay", "/", HSTS)
+    data["kubernetes"]["ingress_middleware"] = ["gate"]
+    with pytest.raises(hydrate.ConfigError, match="unknown key 'ingress_middleware'"):
+        hydrate.parse_config(data, path)
 
 
 def test_the_edge_tables_hold_every_kind_of_route():
@@ -3071,6 +3132,7 @@ def test_caddy_takes_the_path_off_and_keeps_every_blob_out_of_shared_caches(buil
         status, headers, body = blossom_request(port, "GET", root, host=RELAY_HOST,
                                                 headers={"Accept": "application/nostr+json"})
         assert status == 200 and headers["Content-Type"] == "application/nostr+json"
+        assert headers.get_all("Strict-Transport-Security") == (None if base else ["max-age=31536000"])
         assert json.loads(body)["limitation"]["auth_required"] is True
         sha, descriptor = upload_blob(port, key, f"{base}/upload", host=RELAY_HOST)
         public = f"https://{RELAY_HOST}{base}/media/{sha}.txt"
@@ -3081,6 +3143,7 @@ def test_caddy_takes_the_path_off_and_keeps_every_blob_out_of_shared_caches(buil
                 "Authorization": key.blossom_auth("get", sha, RELAY_HOST), **extra})
             assert status == wanted, (method, extra, status)
             assert headers.get_all("Cache-Control") == [hydrate.BLOB_CACHE_CONTROL], (method, extra)
+            assert headers.get_all("Strict-Transport-Security") == (None if base else ["max-age=31536000"])
         status, headers, _ = blossom_request(port, "GET", path, host=RELAY_HOST)
         assert status == 401, "members only, through the edge too"
         status, headers, _ = blossom_request(relay.port, "GET", f"/media/{sha}.txt", headers={
