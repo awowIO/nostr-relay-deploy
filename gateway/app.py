@@ -38,6 +38,9 @@
                                                      gateway/room_watch.py, sees one arrive)
     POST /api/rooms/<slug>/messages {body, to?, reply_to?, request_id?}
                                                      a message from the console into that room
+    POST /api/membership/withdraw                    the Console's signed word that an account is no
+                                                     longer a member: its admission ends, and its
+                                                     sessions and streams with it (gateway/principal.py)
     POST /api/invites      {room, role?, history?, target_email?}
                                                      the keeper's single-use nm1_ CLI invite into a
                                                      room: read-write and from-now unless said, and
@@ -58,7 +61,7 @@ itself, at <PUBLIC_PATH>, <PUBLIC_PATH>/, <PUBLIC_PATH>/join and <PUBLIC_PATH>/j
 gateway/hosted_console.py). Its account is keyed on the principal's
 `account_id`: the first one takes over the one account a provider sign-in made with its address,
 or makes one (store.Store.principal_sub). A provider bearer reaches the account its `sub` made, or
-the principal-made account it is linked to (store.Store.bearer_sub).
+the principal-made account a principal linked it to (store.Store.bearer_sub, link_identities).
 
 The browser routes are same-origin with the console; a POST must carry an Origin equal to
 its own origin, or no Origin and `X-Crosswire-Requested-With` (which no other site can send
@@ -95,8 +98,11 @@ person only when the provider vouches for a listed address. It checks that at ea
   issued before the account's admission last changed (a withdrawal, a readmission or a new
   address: the revocation cutoff) is refused with 401, and an MCP session opened under an
   earlier admission is gone. A bearer never creates an account here: an account begins with a
-  browser sign-in.
-A public gateway (neither variable set) checks none of this.
+  browser sign-in. With CONSOLE_MEMBERSHIP_URL set, the company's Console must also have said, at
+  most membership.REVOCATION_LIMIT_S ago, that the person is still a member (gateway/membership.py):
+  a no withdraws the admission, and no answer is 503.
+A public gateway (neither variable set) checks none of this. On either, each tool a bearer calls
+needs the scope mcp_bridge.needed_scope names, or it is 403 `insufficient_scope`.
 
 nostr-mailbox internals used here: `mcp_http._ARGUMENT_CODES` (which tool refusals are 400) and
 `mcp_http._media` (an Accept header's media types)."""
@@ -136,18 +142,23 @@ from .mcp_bridge import (
     POST,
     WEB_CONSOLE,
     Bridge,
+    InsufficientScope,
     Sessions,
     calls_any,
     credential_refused,
     hosted_session,
     landed,
+    needed_scope,
     new_client,
     openapi_client,
     posted_messages,
 )
+from .membership import REVOCATION_LIMIT_S, Membership
 from .oidc import (
     CLOCK_LEEWAY_S,
+    IDENTITY_SCOPES,
     SCOPES_SUPPORTED,
+    TOOL_SCOPES,
     SessionCodec,
     SignInError,
     Verifier,
@@ -168,6 +179,8 @@ log = logging.getLogger("gateway")
 SESSION_COOKIE, STATE_COOKIE = "cw_session", "cw_oauth"
 CSRF_HEADER = "X-Crosswire-Requested-With"
 RETURN_TO = "/#relay"
+# Where the Console posts a withdrawal, and what that withdrawal's `aud` names under the base.
+WITHDRAW_ROUTE = "/api/membership/withdraw"
 SESSION_HEADER, VERSION_HEADER = "Mcp-Session-Id", "MCP-Protocol-Version"
 # One request body: at most one campaign event's worth (nostr-mailbox's own frame cap).
 MAX_BODY_BYTES = mcp.MAX_FRAME_BYTES
@@ -536,6 +549,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     room_slots = StreamSlots("room streams", "MAX_ROOM_STREAMS_PER_USER")
     mcp_slots = StreamSlots("GET /mcp streams", "MAX_MCP_SESSIONS_PER_USER")
     bridge = Bridge(settings, provisioner)
+    membership = Membership(settings.membership) if settings.membership is not None else None
     ready: set[str] = set()         # subjects whose home this process has written
     watch = RoomWatch(settings, provisioner.dial)
     admission = settings.admission
@@ -575,7 +589,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.info("Thisbit host identity on: GET /api/thisbit-identity signs the signed-in account for site %s "
                      "(aud %s), each identity for at most %d s and never past its session", settings.thisbit.site_key,
                      settings.thisbit.site_id or "unset", ASSERTION_LIFETIME_S)
+        if membership is not None:
+            log.info("bearers are held to company membership: %s is asked, and a yes holds for %d s",
+                     settings.membership.url, REVOCATION_LIMIT_S)
+        if settings.legacy_unscoped_clients:
+            log.warning("LEGACY_UNSCOPED_CLIENTS: %d provider client(s) run every tool with a token that carries no "
+                        "tool scope. Take each off the list once it has been authorized again with %s",
+                        len(settings.legacy_unscoped_clients), ", ".join(TOOL_SCOPES))
         loop, opened = asyncio.get_running_loop(), asyncio.Event()
+        app.state.loop = loop
         sessions.opened = partial(loop.call_soon_threadsafe, opened.set)
         sweeper = loop.create_task(sweep_sessions(opened))
         # What every post this process signs for an account carries in its `meta`: never this
@@ -596,11 +618,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 os.environ[origin.META_KEYS_ENV] = meta_keys_before
         watch.shut()
         sessions.close_all()
+        if membership is not None:
+            membership.close()
 
     app = FastAPI(title="Crosswire signup gateway", lifespan=lifespan,
                   openapi_url=None, docs_url=None, redoc_url=None)
     app.state.settings, app.state.store, app.state.provisioner = settings, store, provisioner
-    app.state.room_watch = watch
+    app.state.room_watch, app.state.membership = watch, membership
     app.state.sessions, app.state.room_slots, app.state.mcp_slots = sessions, room_slots, mcp_slots
 
     # ------------------------------------------------------------------ helpers
@@ -629,6 +653,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def refused(request: Request, exc: ApiError):
         if exc.code == "unauthorized" and exc.status == 401:
             return challenge(request, exc.message, invalid=True)
+        if isinstance(exc, InsufficientScope):
+            return step_up(request, exc)
         return JSONResponse(exc.payload(), status_code=exc.status, headers=NO_STORE)
 
     @app.exception_handler(NostrError)
@@ -786,6 +812,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if principal.expires_at + CLOCK_LEEWAY_S <= time.time():
                 raise ApiError("signed_out", "The Console principal expired while it waited its turn.", status=401)
 
+        # The earliest this principal can have been signed, the Console's clock a tick ahead or not.
+        issued_from = principal.issued_at - CLOCK_LEEWAY_S
+        withdrawn = ApiError("principal_invalid", "The Console withdrew this account after it signed this principal. "
+                             "Ask the Console for a new one.", status=401)
+        if store.principal_stale(sub, issued_from):         # before anything is made for it
+            raise withdrawn
         known = store.user(sub)
         if known is None or known.joined_relay_at is None:
             provisioner.ensure_user_provisioned(sub, address, principal.name, record_login=False, authorize=holds)
@@ -795,7 +827,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                      "made its account" if fresh else "finished the account it took over")
         elif not fresh and known.account_id is None:
             raise RuntimeError(f"the account {subject(sub)} was found for a principal but names no Console account")
-        store.admit_principal(sub, address, secrets.token_urlsafe(16), fresh=fresh and known is None, now=now)
+        if store.admit_principal(sub, address, secrets.token_urlsafe(16), fresh=fresh and known is None, now=now,
+                                 issued_from=issued_from) is None:
+            raise withdrawn
+        if principal.identities is not None:
+            store.link_identities(settings.oidc_issuer, sub, [subject for issuer, subject in principal.identities
+                                                              if issuer == settings.oidc_issuer], now=now)
         if principal.name and (known is None or known.name != principal.name):
             store.touch_login(sub, None, principal.name, now)
         user = store.private_user(sub)
@@ -866,6 +903,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.state.bearer_claims.expires_at + CLOCK_LEEWAY_S <= time.time():
             raise ApiError("unauthorized", "The bearer token expired.", status=401)
 
+    def end_open(sub: str) -> None:
+        """End what the account `sub` holds open: its MCP sessions and streams, and its room streams,
+        which wake, find no admission and say signed_out. Event loop only."""
+        sessions.close_account(sub)
+        for slots in (room_slots, mcp_slots):
+            for slot in slots.held.get(sub, ()):
+                slot.end.set()
+
+    def withdraw(sub: str) -> None:
+        """The Console says the account `sub` is no longer a member: its admission ends now, the
+        bearers and principals issued so far stay refused, and what it holds open closes. Blocking."""
+        now = time.time()
+        store.begin_admission(sub, None, secrets.token_urlsafe(16), now, now, settings.oauth_state_ttl_s,
+                              by_console=True)
+        if membership is not None:
+            membership.forget(sub)
+        app.state.loop.call_soon_threadsafe(end_open, sub)
+        log.info("account %s withdrawn: the Console says it is no longer a member", subject(sub))
+
+    def check_membership(claims, user: User) -> None:
+        """Whether the company's Console still counts the bearer's person as a member, when there is
+        one to ask (CONSOLE_MEMBERSHIP_URL). A no withdraws the account. Blocking."""
+        if membership is None or membership.holds(user.sub, issuer=settings.oidc_issuer, subject=claims.sub,
+                                                  account_id=user.account_id):
+            return
+        withdraw(user.sub)
+        raise NotAdmitted("not_a_member", "The company's Console says this account is not a member of the company.")
+
     def check_bearer_access(request: Request) -> None:
         claims = request.state.bearer_claims
         user = store.private_user(request.state.bearer_sub)
@@ -875,6 +940,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not issued_after_cutoff(claims, user):
             raise ApiError("unauthorized", "The bearer token was issued before this account's admission last "
                            "changed. Get a new access token.", status=401)
+        check_membership(claims, user)
 
     async def recheck(request: Request) -> None:
         """Check the original credential again after waiting for a body or private data."""
@@ -1213,6 +1279,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log.info("CLI invite minted into %s (%s, %s%s)", minted["group_id"], minted["role"], minted["history"],
                  ", for one address" if minted["target_email"] else "")
         return JSONResponse(minted, status_code=201, headers=NO_STORE)
+
+    @app.post(WITHDRAW_ROUTE)
+    async def membership_withdraw(request: Request):
+        """The Console's withdrawal of an account (principal.Withdrawal), a signed bearer and no body:
+        the account it names, and every account its listed identities reach. One the gateway does not
+        know is recorded too, so a principal signed for it before now makes no account. Doing it twice
+        is doing it once."""
+        if settings.principal is None or not embedded(request):
+            raise ApiError("not_found", f"No Console signs accounts in on {here(request)}.", status=404)
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        try:
+            if scheme.lower() != "bearer" or not token.strip():
+                raise PrincipalRefused("send the Console's signed withdrawal as a bearer")
+            said = settings.principal.withdrawal(
+                token.strip(), audience=base(request) + WITHDRAW_ROUTE, leeway=CLOCK_LEEWAY_S,
+                container_id=settings.ingress.container_id if settings.ingress else None)
+        except PrincipalRefused as exc:
+            log.warning("%s %s: a withdrawal was refused: %s", request.method, request.url.path, exc)
+            raise ApiError("withdrawal_invalid", f"{exc}.", status=401) from exc
+
+        def withdraw_all() -> None:
+            subs = {store.account_sub(said.account_id) or ACCOUNT_PREFIX + said.account_id}
+            subs |= {store.bearer_sub(issuer, subject, made_prefix=ACCOUNT_PREFIX)
+                     for issuer, subject in said.identities if issuer == settings.oidc_issuer}
+            for sub in subs - {None}:
+                withdraw(sub)
+        await blocking(withdraw_all)
+        return JSONResponse({"withdrawn": True}, headers=NO_STORE)
 
     # ------------------------------------------------------------------ who is in a room
     # GET /access is read once for every request of the account that asks while it is under
@@ -1616,6 +1710,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"error": "unauthorized", "message": message}, status_code=401,
                             headers={"WWW-Authenticate": value, **CORS, **NO_STORE})
 
+    def step_up(request: Request, exc: InsufficientScope) -> JSONResponse:
+        """A tool the token was not granted: 403 with the whole scope to ask for (RFC 6750 §3.1),
+        since a client authorizes again with exactly what this names."""
+        asked = [scope for scope in SCOPES_SUPPORTED if scope in (*IDENTITY_SCOPES, *exc.held, exc.scope)]
+        value = (f'Bearer resource_metadata="{settings.resource_metadata_url_at(served(request))}", '
+                 f'error="insufficient_scope", scope="{" ".join(asked)}"')
+        return JSONResponse(exc.payload(), status_code=exc.status,
+                            headers={"WWW-Authenticate": value, **CORS, **NO_STORE})
+
     def forbidden(exc: NotAdmitted) -> JSONResponse:
         """A valid bearer this private gateway does not admit: 403, not 401, so a client
         does not loop through sign-in for a token that would be refused again."""
@@ -1632,14 +1735,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         its subject reaches (store.bearer_sub). Nothing is provisioned here."""
         try:
             address = admission.admit(claims.email, verified=claims.email_verified)
-            sub = await blocking(store.bearer_sub, settings.oidc_issuer, claims.sub, address, now=time.time(),
-                                 made_prefix=ACCOUNT_PREFIX)
+            sub = await blocking(store.bearer_sub, settings.oidc_issuer, claims.sub, made_prefix=ACCOUNT_PREFIX)
             request.state.bearer_sub = sub
             user = None if sub is None else await blocking(store.private_user, sub)
             if user is None or user.joined_relay_at is None:
                 raise NotAdmitted("sign_in_required", "This relay is private, and an account here begins with a "
                                   f"browser sign-in at {sign_in_at(request)}. Sign in there, then "
-                                  "connect again.")
+                                  "connect again." + (
+                                      " Your account there must be linked to the sign-in this token is from."
+                                      if settings.principal is not None and sub is None else ""))
             if not admission.same_address(address, user.email):
                 raise NotAdmitted("sign_in_required", "This account was last admitted with another address, or "
                                   f"its admission was withdrawn. Sign in at {sign_in_at(request)} "
@@ -1651,6 +1755,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.info("bearer of %s refused: issued before its revocation cutoff", subject(claims.sub))
             return challenge(request, "The bearer token was issued before this account's admission last "
                              "changed. Get a new access token.", invalid=True)
+        await blocking(check_membership, claims, user)
         if user.sub not in ready:
             await blocking(provisioner.ensure_home, user)
             ready.add(user.sub)
@@ -1740,7 +1845,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return no_session(named)
         client = session.client if session is not None else new_client()
         try:
-            reply = await mcp_blocking(request, bridge.rpc, user, message, client)
+            reply = await mcp_blocking(request, partial(bridge.rpc, scopes=claims.scopes), user, message, client)
         finally:
             if calls_any(message, ACCESS_TOOLS):
                 access_changed()
@@ -1842,8 +1947,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "oauth2": {"type": "oauth2", "flows": {"authorizationCode": {
                 "authorizationUrl": f"{settings.oidc_auth_origin.rstrip('/')}/oauth2/auth",
                 "tokenUrl": f"{settings.oidc_base}/oauth2/token",
-                "scopes": {scope: scope for scope in SCOPES_SUPPORTED}}}}}
+                "scopes": {scope: TOOL_SCOPES.get(scope, scope) for scope in SCOPES_SUPPORTED}}}}}
         doc["security"] = [{"oauth2": SCOPES_SUPPORTED}, {"bearerAuth": []}]
+        for path, item in doc["paths"].items():
+            # What the tool needs whatever its arguments (a board action that only reads needs less).
+            scope = needed_scope(path.rsplit("/", 1)[-1], None)
+            item["post"]["security"] = [{"oauth2": [*IDENTITY_SCOPES, scope]}, {"bearerAuth": []}]
         return JSONResponse(doc)
 
     @app.post("/tools/{name}")
@@ -1866,7 +1975,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse({"error": f"POST /tools/{name} takes the tool's arguments as one JSON object",
                                  "type": "InvalidArguments"}, status_code=400)
         try:
-            payload = await mcp_blocking(request, bridge.tool, user, name, arguments, openapi_client(user.sub))
+            payload = await mcp_blocking(request, partial(bridge.tool, scopes=request.state.bearer_claims.scopes),
+                                         user, name, arguments, openapi_client(user.sub))
         except ApiError as exc:
             if name in ACCESS_TOOLS:
                 access_changed()

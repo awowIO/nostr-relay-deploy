@@ -62,6 +62,8 @@ environment.
 | `CONSOLE_PRINCIPAL_KEYS_FILE` | no | The absolute path of a file of the Console's Ed25519 public keys, instead of `CONSOLE_PRINCIPAL_KEYS` or beside it (the gateway takes every key either lists): PEM public keys (`-----BEGIN PUBLIC KEY-----`, as `openssl pkey -pubout` writes them) and 64-hex keys separated by commas or whitespace, in any mix, such as a mounted Secret or ConfigMap. It is read once, at start. A file it cannot read, that lists no key, or that holds anything else (a private key, an RSA or EC key, a stray word) stops the process, naming what it found. A blank `CONSOLE_PRINCIPAL_KEYS` beside it counts as unset. |
 | `INGRESS_ATTESTATION_KEYS`, `TENANT_ACCESS_POLICY`, `TENANT_CONTAINER_ID` | no, but all three or none | Behind a tenant edge: the edge's Ed25519 public keys (64 hex each, separated by commas or spaces, more than one while it rotates; or from `INGRESS_ATTESTATION_KEYS_FILE`), the company's access policy (`sso`, `sso+network` or `private`) and the company container this gateway serves. Every request but `/healthz` must then carry the edge's attestation (see [The tenant edge's attestation](#the-tenant-edges-attestation)), and a Console principal must name the same container. One or two of them set, the gateway does not start. |
 | `INGRESS_ATTESTATION_KEYS_FILE` | no | The edge's keys from a file, as `CONSOLE_PRINCIPAL_KEYS_FILE` takes the Console's: instead of `INGRESS_ATTESTATION_KEYS` or beside it, PEM or 64 hex. With it, `TENANT_ACCESS_POLICY` and `TENANT_CONTAINER_ID` are needed as with the inline keys. |
+| `CONSOLE_MEMBERSHIP_URL`, `CONSOLE_MEMBERSHIP_TOKEN_FILE` | no, but both or neither | The Console route that says whether a person is still a member of the company (`https://`; plain `http://` on loopback only), and the absolute path of a file holding the gateway's own bearer for it, such as a projected service account token, read for each question. Every bearer on `/mcp` and `/tools/*` is then held to that answer (see [Company membership](#company-membership)). It needs a private gateway and `TENANT_CONTAINER_ID`, the company it asks about. Unset, nobody is asked. One without the other, or a file that is empty or cannot be read, stops the process. |
+| `LEGACY_UNSCOPED_CLIENTS` | no | For the move to [tool scopes](#tool-scopes): the provider's client ids (`client_id` in the access token), separated by commas or spaces, that still run every tool with a token that carries no `crosswire.*` scope. Unset, no client does. Set but empty, the gateway does not start. |
 | `SERVE_HOSTED_CONSOLE` | no | `true` makes the gateway serve the hosted page itself, at `<PUBLIC_PATH>`, `<PUBLIC_PATH>/`, `<PUBLIC_PATH>/join` and `<PUBLIC_PATH>/join/`, so no console Deployment, nginx or ConfigMap is needed beside it (see [The hosted page](#the-hosted-page)). Default `false`. It needs `PUBLIC_PATH`; anything but `true` or `false` stops the process. |
 | `TRUSTED_ROOM_AUTHORITIES` | no | Private gateways only: keeper keys (`npub1…` or 64 hex, separated by commas or spaces) whose signed grants are redeemed for rooms no account of this gateway created. Unset, a private gateway takes no such grant. Set but empty or malformed, the gateway does not start. |
 | `THISBIT_IDENTITY_SECRET`, `THISBIT_SITE_KEY` | no, but both or neither | A Thisbit site's identity secret (`is_…`, shown once when signed-in reviewers are turned on) and its publishable key (`pk_…`). Together they turn on `GET /api/thisbit-identity` (see [Thisbit review](#thisbit-review)). One without the other, or a key that is not a `pk_` key, the gateway does not start. |
@@ -94,9 +96,35 @@ none of them would read the others' posts as a peer's.
 - MCP clients register themselves through Dynamic Client Registration. They find the provider
   through `/.well-known/oauth-protected-resource/mcp`, which the `WWW-Authenticate` header of
   every 401 from `/mcp` points to. They need JWT access tokens whose `aud` names the gateway.
+- MCP clients ask for what `scopes_supported` advertises, the three [tool scopes](#tool-scopes)
+  among it. The provider must know `crosswire.read`, `crosswire.post` and `crosswire.invite`, let
+  its clients register for them, and write the granted ones into the access token, **before** this
+  gateway is deployed: one that refuses an unknown scope refuses the client. With Hydra, they are in
+  the client's `scope` and come out in `scp`. The gateway's own client needs none of them.
 - The browser session lasts as long as the ID token: `cw_session` expires at the ID token's
   `exp`. After that, Sign in goes through the provider again, and with a live provider session
   it comes straight back.
+
+### Tool scopes
+
+An access token runs the tools of the scopes it was granted, on a public gateway and a private one
+alike. They are read from `scope` (RFC 9068's text) and `scp` (Hydra's list).
+
+| Scope | Tools |
+|---|---|
+| `crosswire.read` | `mailbox_list`, `mailbox_watch`, `mailbox_history`, and `mailbox_board`'s reading actions: `route_list`, `condition_list`, `claim_list`, `handoff_read`, `checkpoint_get` |
+| `crosswire.post` | `mailbox_post`, `mailbox_ack` (its note and outcome are published in the room), and every other `mailbox_board` action |
+| `crosswire.invite` | `mailbox_invite`, `mailbox_join`, `mailbox_revoke` |
+
+A call outside them is `403` `{error: "insufficient_scope", message, scope}`, before anything runs,
+with `WWW-Authenticate: Bearer …, error="insufficient_scope", scope="…"` naming everything to ask
+for: the identity scopes, what the token already had, and the one it lacks. A JSON-RPC batch is
+checked whole first, so a refused one ran nothing. `initialize`, `ping` and `tools/list` need no
+scope. The browser's session and principal are the person's own and are not held to scopes.
+
+A token from before the scopes carries none, and runs no tool until its client is authorized again.
+To move clients one at a time, list their ids in `LEGACY_UNSCOPED_CLIENTS`; the gateway warns at
+each start while any is listed. A listed client whose token does carry a tool scope is held to it.
 
 ### Room invites on a public gateway
 
@@ -147,6 +175,8 @@ list. With neither set, the gateway is public, and this section does not apply.
     browser sign-in before its bearer can use the relay. A refusal is a 403 `{error, message}`,
     where `error` is `email_missing`, `email_unverified`, `email_malformed`, `not_admitted` or
     `sign_in_required`.
+  - Against the company's Console, when `CONSOLE_MEMBERSHIP_URL` is set: see
+    [Company membership](#company-membership).
   - Against a revocation cutoff. When an account's admission is withdrawn, granted again or
     moved to another address, the gateway records the time. A bearer whose `iat` is not past it
     gets a 401 `invalid_token` challenge, so its client fetches a new token. `iat` is in whole
@@ -268,7 +298,11 @@ What the Console serves the page (the URL is `[console] principal_url` in hydrat
   stream ends when its principal expires, and the page reopens it), `account_id` (the Console
   account, a string or an integer), `email` with `email_verified: true` (the address the Console
   vouches for), `tenant_id` and `container_id` (strings or integers; `container_id` equal to
-  `TENANT_CONTAINER_ID` behind a tenant edge), and optionally `name`.
+  `TENANT_CONTAINER_ID` behind a tenant edge), and optionally `name` and `identities`.
+- `identities` is a list of `{"issuer", "subject"}`: the account's identities at this gateway's
+  `OIDC_ISSUER`, all of them. Others are ignored, so leave them out. It is the only thing that lets an
+  MCP client, which signs in with the provider, reach an account a principal made. **A Console that
+  does not send it gets no new MCP client connected to such an account.**
 
 The gateway admits the principal's address as it admits a sign-in's (`ALLOWED_EMAIL_DOMAINS`,
 `ALLOWED_EMAILS`). A refused address is `403`, and it withdraws the account's admission, as a refused
@@ -279,9 +313,60 @@ over the one account a provider sign-in made with the same admitted address, wit
 sealed copies and the bearers its MCP clients hold. With no such account it makes a new one. With two
 or more it answers `409` `account_ambiguous`, and an operator links the right one
 (`python -m gateway.migrate link-account`). A provider bearer (`/wire/mcp`, `/wire/tools/*`) reaches
-the account its `sub` made, or a principal-made account it is linked to. The link is made once per
-issuer and account, by the first bearer whose verified, admitted address is that account's recorded
-one, and never moved. A bearer whose `sub` is written as a Console account's (`console:…`) is refused.
+the account its `sub` made, or a principal-made account it is linked to. Only a principal makes that
+link, from its `identities`: one provider subject per issuer and account, the first one listed unless
+the one already linked is still among them. A bearer never links itself, whatever address it
+carries. Each principal that carries `identities` brings the link up to date: an identity it no longer
+lists stops reaching the account, and so does one an earlier version of this gateway linked by address
+alone. A principal without the claim changes no link. `python -m gateway.migrate accounts` lists the
+links. A bearer whose `sub` is written as a Console account's (`console:…`) is refused.
+
+### Company membership
+
+An MCP client's refresh token outlives a person's place in the company by months, and the allowlists
+say only that the address is the company's. With `CONSOLE_MEMBERSHIP_URL` set, a bearer on `/mcp` and
+`/tools/*` also needs the Console's word that its person is still a member. Without it, as on a
+gateway with no Console beside it, nobody is asked and bearers work as they always did.
+
+The gateway asks (`gateway/membership.py`):
+
+```
+POST <CONSOLE_MEMBERSHIP_URL>
+Authorization: Bearer <the contents of CONSOLE_MEMBERSHIP_TOKEN_FILE>
+Content-Type: application/json
+
+{"container_id": "9", "issuer": "<OIDC_ISSUER>", "subject": "<the bearer's sub>", "account_id": "42"}
+```
+
+`account_id` is the Console account, or `null` for an account no principal has named yet; the Console
+then finds it by the linked identity. The Console checks the caller, then answers `200
+{"member": true}` or `200 {"member": false}`, for whether that account can read that company now. Every
+other answer, a redirect included, counts as none.
+
+- **Yes** holds for 300 seconds from when it was asked, in memory alone, and is then asked again.
+- **No** withdraws the account: `403` `not_a_member`, its MCP sessions, streams and room streams end,
+  and refreshed tokens stay refused (`sign_in_required`) until a newer principal or sign-in admits it.
+- **No answer** changes nothing while the last yes holds. Past it, `503` `membership_unavailable`, and
+  nobody is withdrawn: the next answer decides.
+
+**To withdraw at once**, the Console need not wait to be asked. It posts, with no body:
+
+```
+POST <origin>/wire/api/membership/withdraw
+Authorization: Bearer <JWT>
+```
+
+The JWT is signed with a principal key, and carries `iss`, `iat`, `exp` (at most 300 seconds after
+`iat`), `account_id`, `tenant_id`, `container_id` and optionally `identities`, as a principal does, with
+`aud` the route's own URL, `<origin>/wire/api/membership/withdraw`. It ends the named account, and any
+account its `identities` reach, and answers `200 {"withdrawn": true}`, also the second time. Anything
+else is `401` `withdrawal_invalid`. A principal signed before the withdrawal no longer admits the
+account (`401` `principal_invalid`), so the page has to ask the Console again. It works with or without
+`CONSOLE_MEMBERSHIP_URL`. It goes through the tenant edge like any other request.
+
+Two things this does not reach: a browser sign-in with the provider at a `LEGACY_PUBLIC_ORIGINS` host,
+which the allowlists alone admit, and a relay key the person enrolled with a CLI of their own, which
+the relay's administrator or the [reconciler](../reconciler/README.md#the-relays-members) removes.
 
 ### The hosted page
 
@@ -350,9 +435,10 @@ whose claims are:
 | Claim | Must be |
 |---|---|
 | `aud` | The origin the edge routed the request to, as one string, equal to the request's own origin. |
-| `exp`, `iat` | Present and current, with one second of leeway. The edge sets the lifetime; one request is enough. |
-| `tenant_id`, `container_id`, `policy_version` | Ids: each a non-empty string or an integer, compared as text, so the integer `12` and the string `"12"` are one id (the Console reads them as integers). `container_id` is `TENANT_CONTAINER_ID`. `tenant_id` and `policy_version` are logged with every refusal. |
-| `host` | When present, the request's own host. |
+| `exp`, `iat` | Whole seconds, current with one second of leeway, and at most 5 seconds apart: an attestation is for one request. |
+| `host` | The request's own host, lowercase and without a port. Required. |
+| `tenant_id`, `container_id` | Ids: each a non-empty string or an integer, compared as text, so the integer `12` and the string `"12"` are one id (the Console reads them as integers). `container_id` is `TENANT_CONTAINER_ID`. |
+| `policy_version` | A whole number of 0 or more, never below the highest this process has seen for the company. An edge replica still enforcing the policy from before a change is refused until it catches up. The highest is kept in memory, so after a policy store is restored to an older version, restart the gateway. |
 | `transport` | How the request reached the edge, and one the policy admits: `public` (public :443), `network` (public :443 from an allowlisted source network or with a managed client certificate), or a private transport bound to the company: `private` (the Console's name for any of them), `privatelink` or `tailscale`. |
 
 | `TENANT_ACCESS_POLICY` | Admits |
@@ -362,7 +448,8 @@ whose claims are:
 | `private` | `private`, `privatelink`, `tailscale` |
 
 A refusal is a 403 `{error, message}` before any route runs. `error` is `ingress_unattested` (no
-header, two, a signature by no listed key, a wrong `aud` or `host`, an expired token, a missing claim or an id that is no string or integer),
+header, two, a signature by no listed key, a wrong `aud`, a wrong or missing `host`, an expired or too
+long-lived token, an older `policy_version`, a missing claim or an id that is no string or integer),
 `wrong_container` or `transport_not_permitted`. The `Host` is checked first, so a misdirected
 request is 421 whatever it carries. The edge must strip any `X-Ingress-Attestation` a client
 sends. This check never runs in report-only mode, so while the edge runs a tightened policy in
@@ -387,13 +474,14 @@ enforcement starts. With none of the three set, the header is ignored.
 | `GET /api/rooms/<slug>/messages?limit=` | The room's newest messages, decrypted, oldest first (default 50, 1 to 200): `{room, group_id, limit, total, messages, senders, rejected}`. Each message has `id`, `created_at`, `at_iso`, `pubkey`, `npub`, `mine`, `meta` (`harness`, `machine`, `session_id`), `kind`, `subject`, `body`, `urgency`, `action`, `to`, `reply_to` and `refs`. A post this gateway signed for a client elsewhere (the console, a hosted MCP or OpenAPI client) shows no `machine`. `senders` has one row per key and harness: `pubkey`, `npub`, `mine`, `harness`, `machines`, `sessions` (how many), `messages` and `message_count` (both how many messages it wrote in the room, not only on this page), `last_at` and `last_at_iso`. A key the relay no longer lets into the room (its keeper removed it) gets 403 `not_a_member`, never 502. |
 | `GET /api/rooms/<slug>/stream?limit=` | The same feed as Server-Sent Events, under the same checks; every refusal is answered as JSON before the stream opens. `event: snapshot` carries the exact body of `GET /messages`, once at the start and again whenever it changes. A post through this gateway wakes the stream at once, and so does a post from anywhere else: the room's watch (`room_watch.py`) holds one NIP-42-authenticated REQ for the room open on the relay while any stream of the room is open. When its socket drops it is dialled again with backoff, and meanwhile the stream reads the room every `ROOM_STREAM_POLL_SECONDS`. A quiet stream sends `: keepalive` every `ROOM_STREAM_KEEPALIVE_SECONDS`. A failed read sends `event: error` (`{error, message}`) and ends the stream; a read the relay refuses because the account is no longer a member says `not_a_member`, as `GET /messages` does with 403. A keeper's removal of a member wakes the room's streams at once, so the removed member's open stream says so straight away. Before each read and frame it checks its session: one that expired (or lost its admission) gets `event: error` `signed_out`, and the stream ends. One stream past `MAX_ROOM_STREAMS_PER_USER` ends the account's oldest with `event: error` `stream_replaced`. Headers: `Cache-Control: no-cache, no-store`, `X-Accel-Buffering: no`. Read it with `fetch()`: an `EventSource` cannot send the console's header, and is refused. |
 | `POST /api/rooms/<slug>/messages` `{body, to?, reply_to?, request_id?}` | Posts into the room as the account's key, harness `web-console`. `body` is at most 8 KiB of UTF-8 (413 over it), `to` names one recipient, `reply_to` is an id or its first 8+ hex digits, and `request_id` (32 hex) makes a retry post once. Answers 201 `{room, group_id, status, id, request_id, reply_to, to, harness, bytes_used_pct}`, or 200 for a duplicate. A post the relay refuses because the account is no longer a member is 403 `not_a_member`. |
+| `POST /api/membership/withdraw` | The Console's signed word that an account is no longer a member. See [Company membership](#company-membership). `404` on a gateway that takes no Console principal. |
 | `POST /api/invites` `{room, role?, history?, target_email?}` | The room's keeper mints a single-use invite (403 `not_keeper` for a member): `{id, token, join_url, cli_command, relay_code, room, group_id, role, history, target_email, epochs_in_token, expires_in_s, expires_at, quotas}`. `role` is `read-write` (default), `read-only` or `write-only`. `history` is `from-now` (default: the room rotates first, and the token holds only the new epoch) or `all`; a `write-only` invite gives no key and takes no `history`. `target_email` makes this gateway redeem the invite only for the account recorded with that address. It does not bind the token: a CLI that holds it can still spend its code past this gateway, and the keeper then sees that key unconfirmed, hands it no later epoch, and can remove it. Send the link privately either way. Any other field is 400 `unknown_argument`, and nothing is minted. |
 | `GET /api/rooms/<slug>/access?sync=` | Who is in the room, read from the relay: `{room, group_id, keeper, role, epoch, held_epochs, members, invites, requests}`. Each member is `{pubkey, npub, role, keeper, self, confirmed, hosted, email, name}`: `keeper` marks the room's keeper, `self` this account, `hosted` an account of this gateway. Another account's `email` and `name` are said only on a private gateway; elsewhere they are null, and an account sees its own. The keeper also reads the keys the relay seats that it never admitted (`confirmed: false`, `role: null`), such as a CLI that redeemed an invite, the open `invites` (`{id, target_email, role, history, for, created_at, expires_at}`) and the waiting join `requests` (`{id, pubkey, npub, created_at, reason, hosted, email, name}`, `reason` being the requester's own words); a member reads both as empty lists. With `sync=1` the keeper's read first does the keeper's duty (nostr-mailbox's `topic sync`, and admitting members who redeemed its invites here); it reads the whole group and may write to the relay, so ask for it when a person opens the room's members, not on a timer. A `sync` value other than `0` or `1` is 400 `invalid_argument`. A key the relay no longer lets read the room gets 403 `not_a_member`. A plain read is answered from the account's last one for a few seconds; any change of a room through this gateway drops every kept list. |
 | `POST /api/rooms/<slug>/members/role` `{pubkey, role, history?}` | The keeper admits a join request or an unconfirmed key, or changes a member's role, with nostr-mailbox's `topic approve`. `pubkey` is hex or an npub. Unless `history` says otherwise, a new reader is handed the room from now on (it rotates first); a member who already reads every epoch keeps all. A member made `write-only` is rotated away from. A role the member already holds changes nothing (`changed: false`). 400 `own_role` for the keeper's own key, 404 `unknown_member` for a key that is neither a member nor waiting. Answers `{room, group_id, pubkey, npub, role, was, approved, changed, history, epoch, rotated_to?}`. |
 | `DELETE /api/rooms/<slug>/members/<pubkey>` | The keeper removes a member with `topic revoke`: the relay stops serving it the room, and the room rotates to an epoch it is never given (what it already held, it keeps). 400 `own_key` for the keeper itself, 404 for a key the room does not hold. Every stream of the room reads it again at once, so the removed member's open stream ends with `not_a_member`. Answers `{room, group_id, pubkey, npub, revoked, rotated_to, epoch}`. |
 | `POST /api/rooms/<slug>/requests/<id>/decline` `{}` | The keeper declines a waiting join request with a NIP-29 deletion of it (kind 9005), which `templates/shared/relay.yaml` lets a group's admins publish. Answers `{room, group_id, request_id, pubkey, npub, declined: true}`, and the request no longer waits. A relay that refuses the deletion is answered 422 `relay_refused` with the relay's words, and the request keeps waiting. 404 for an id that is no waiting request. |
 | `DELETE /api/rooms/<slug>/invites/<id>` | The keeper cancels an open invite: the console's record says cancelled and its redeem key leaves the keeper's ring, so this gateway refuses to redeem it (410) and nostr-mailbox's keeper vouches for no redemption of it. A cancelled token still holds the epoch keys it was minted with. 404 for an unknown id, 409 `invite_redeemed` for one already redeemed. Cancelling twice answers as the first time. |
-| `POST`, `GET`, `DELETE /mcp` | MCP over Streamable HTTP, JWT bearer only. A private relay answers 403 to a bearer it does not admit. A session lasts until `DELETE /mcp`, until the newest bearer that used it expires, or until its account opens one more than `MAX_MCP_SESSIONS_PER_USER` and it is the least recently used; then its id answers 404. A `GET /mcp` stream ends with the bearer that opened it, with its session, or when its account opens one stream more than the cap. |
+| `POST`, `GET`, `DELETE /mcp` | MCP over Streamable HTTP, JWT bearer only. A private relay answers 403 to a bearer it does not admit, and any relay to a tool outside the bearer's [scopes](#tool-scopes). A session lasts until `DELETE /mcp`, until the newest bearer that used it expires, or until its account opens one more than `MAX_MCP_SESSIONS_PER_USER` and it is the least recently used; then its id answers 404. A `GET /mcp` stream ends with the bearer that opened it, with its session, or when its account opens one stream more than the cap. |
 | `GET /openapi.json`, `POST /tools/<tool>` | The same tools as OpenAPI operations, under the same bearer checks. |
 
 A `POST` to `/api/*` or `/auth/logout`, a room's messages read (`GET` included) and a room's
@@ -527,11 +615,13 @@ sockets (NIP-42, NIP-43, NIP-29 groups, NIP-59 gift wraps), switched as
 newcomer's own CLI in a subprocess; the SQLite file; the HTTP between the gateway and the
 provider; and a uvicorn server for the event streams.
 
-Stand-ins: the provider, which serves a JWKS and a token endpoint that checks the client secret,
+Stand-ins: the Console's membership route, a real HTTP server on loopback that checks the gateway's
+token; the provider, which serves a JWKS and a token endpoint that checks the client secret,
 the redirect URI and PKCE, and whose consent step grants one audience per authorization and
 refuses two with `invalid_target`; and the browser, which keeps and sends cookies by RFC
 6265bis's SameSite rules as written.
 
-Not covered: a real Hydra (its login and consent screens and Dynamic Client Registration) and a
+Not covered: a Console that implements the membership route, the withdrawal and `identities`; a real
+Hydra (its login and consent screens, Dynamic Client Registration and how it grants the tool scopes); and a
 real browser signing in across the provider's hosts. Run the gateway once against a real Hydra
 and a real browser before production.

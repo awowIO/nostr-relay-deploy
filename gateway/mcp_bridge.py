@@ -7,8 +7,13 @@ are neither offered nor accepted), and `bound_persona` (the one identity of the 
 `persona` argument is offered, and one naming another is refused). A batch is answered one
 message at a time here, never handed to nostr-mailbox whole: a batch inside a batch is refused
 as an invalid request (JSON-RPC 2.0 batches hold requests, not batches), so every tool call
-passes the checks below. Three things are done at the edge, around nostr-mailbox:
+passes the checks below. These things are done at the edge, around nostr-mailbox:
 
+- each tool call needs one scope of the caller's access token (`needed_scope`): `crosswire.read`
+  for what only reads, `crosswire.post` for what writes into a room (an acknowledgement too: its
+  note is published there), `crosswire.invite` for who is in one. Every call of a message or batch
+  is checked before the first one runs, so a refused batch did nothing. `tools/list` and
+  `initialize` need none: a client sees every tool, and asks for the scope one needs.
 - `mailbox_join` is the gateway's own: its arguments are checked against nostr-mailbox's
   schema, and the invite is redeemed by `Provisioner.join_room`, the same typed, strict path
   the console's Join room form takes (`tokens.TokenRewriter.room_invite`): the room quota is
@@ -66,7 +71,8 @@ from nostr_mailbox.errors import NostrError
 from .admission import NotAdmitted
 from .config import Settings
 from .errors import ApiError
-from .oidc import CLOCK_LEEWAY_S
+from .membership import MembershipUnavailable
+from .oidc import CLOCK_LEEWAY_S, SCOPE_INVITE, SCOPE_POST, SCOPE_READ, TOOL_SCOPES
 from .provisioning import DEFAULT_ROOM, PERSONA, Provisioner
 from .store import Room, User
 from .tokens import RESERVED_CHANNELS
@@ -74,6 +80,16 @@ from .tokens import RESERVED_CHANNELS
 log = logging.getLogger("gateway")
 
 JOIN, INVITE, POST, LIST = "mailbox_join", "mailbox_invite", "mailbox_post", "mailbox_list"
+# The scope each tool needs. `mailbox_board` needs the one of its action: reading for the actions
+# listed here, posting for every other, a new one or one it does not know included.
+BOARD = "mailbox_board"
+TOOL_SCOPE = {LIST: SCOPE_READ, "mailbox_watch": SCOPE_READ, "mailbox_history": SCOPE_READ,
+              POST: SCOPE_POST, "mailbox_ack": SCOPE_POST, BOARD: SCOPE_POST,
+              JOIN: SCOPE_INVITE, INVITE: SCOPE_INVITE, "mailbox_revoke": SCOPE_INVITE}
+BOARD_READS = frozenset({"route_list", "condition_list", "claim_list", "handoff_read", "checkpoint_get"})
+if set(mcp.HANDLERS) != set(TOOL_SCOPE):
+    raise RuntimeError(f"nostr-mailbox's tools and TOOL_SCOPE differ: {sorted(set(mcp.HANDLERS) ^ set(TOOL_SCOPE))}. "
+                       "Give each tool the scope it needs before it is served")
 # The tools that act in one channel, named by their `channel` argument.
 CHANNEL_TOOLS = frozenset(tool["name"] for tool in mcp.tools(local_files=False, persona=False)
                           if "channel" in tool["inputSchema"].get("properties", {}))
@@ -103,10 +119,34 @@ def _digest(sub: str) -> str:
     return hashlib.sha256(sub.encode()).hexdigest()[:12]
 
 
+class InsufficientScope(ApiError):
+    """A tool the caller's access token was not granted the scope of."""
+
+    def __init__(self, tool: str, scope: str, held: frozenset[str]):
+        super().__init__("insufficient_scope", f"{tool} needs the scope {scope}, which this access token does not "
+                         "carry. Authorize the client again with it.", status=403, scope=scope)
+        self.scope, self.held = scope, held
+
+
+def needed_scope(name: str, arguments) -> str:
+    """The scope one call of tool `name` needs."""
+    if name == BOARD and isinstance(arguments, dict):
+        action = arguments.get("action")
+        return SCOPE_READ if isinstance(action, str) and action in BOARD_READS else SCOPE_POST
+    return TOOL_SCOPE[name]
+
+
+def require_scope(name: str, arguments, scopes: frozenset[str]) -> None:
+    needed = needed_scope(name, arguments)
+    if needed not in scopes:
+        raise InsufficientScope(name, needed, scopes)
+
+
 def credential_refused(exc: ApiError) -> bool:
     """Whether `exc` refuses the caller's credential (a session or bearer that no longer
-    holds, or an account a private gateway no longer admits), not what a tool was asked."""
-    return exc.status == 401 or isinstance(exc, NotAdmitted)
+    holds, an account a private gateway no longer admits or cannot check, or a token without the
+    tool's scope), not what a tool was asked."""
+    return exc.status == 401 or isinstance(exc, (NotAdmitted, MembershipUnavailable, InsufficientScope))
 
 
 class RoomChannels:
@@ -304,6 +344,15 @@ class Sessions:
             log.info("%d expired MCP session(s) closed", len(ended))
         return due
 
+    def close_account(self, sub: str) -> None:
+        """Close every session of `sub`: its admission was withdrawn."""
+        with self._lock:
+            ended = list(self._by_sub.get(sub, {}).values())
+            for old in ended:
+                self._remove(old)
+        for old in ended:
+            old.closed.set()
+
     def drop(self, session: McpSession) -> None:
         with self._lock:
             self._remove(session)
@@ -425,6 +474,17 @@ class Bridge:
             return mcp._answer(mcp.failure(exc), error=True, results="both")
 
     # ------------------------------------------------------------------ calls
+    @staticmethod
+    def _check_scope(message, scopes: frozenset[str]) -> None:
+        """InsufficientScope for a `tools/call` whose tool needs a scope `scopes` lacks. Anything
+        that runs no tool passes, to be answered as it is."""
+        params = message.get("params") if isinstance(message, dict) else None
+        if not isinstance(params, dict) or message.get("method") != "tools/call":
+            return
+        name = params.get("name")
+        if isinstance(name, str) and name in TOOL_SCOPE:
+            require_scope(name, params.get("arguments"), scopes)
+
     def _one(self, user: User, message, client: mcp.Client, authorize: Authorize):
         if isinstance(message, list):
             # Never handed to nostr-mailbox, which would answer it as a batch of its own and
@@ -466,23 +526,29 @@ class Bridge:
             reply["result"] = mcp._answer(channels.listing(result["structuredContent"]), error=False, results="both")
         return reply
 
-    def rpc(self, user: User, message, client: mcp.Client, *, authorize: Authorize = None):
+    def rpc(self, user: User, message, client: mcp.Client, *, scopes: frozenset[str], authorize: Authorize = None):
         """The reply to one JSON-RPC message or batch, or None when none is owed. A batch is
         answered one message at a time, in order, as `mcp.handle_rpc` answers one; a batch
-        inside it is refused. `authorize` is checked before each tool call, under the lock."""
+        inside it is refused. `scopes` is what the caller's token was granted, checked for the
+        whole batch before any of it runs; `authorize` is checked before each tool call, under the
+        lock."""
         if not isinstance(message, (dict, list)) or message == []:
             return mcp.handle_rpc(message, results="both", **self.server(user, client))
+        for one in message if isinstance(message, list) else [message]:
+            self._check_scope(one, scopes)
         if isinstance(message, list):
             replies = [reply for reply in (self._one(user, one, client, authorize) for one in message)
                        if reply is not None]
             return replies or None
         return self._one(user, message, client, authorize)
 
-    def tool(self, user: User, name: str, arguments: dict, client: mcp.Client, *,
+    def tool(self, user: User, name: str, arguments: dict, client: mcp.Client, *, scopes: frozenset[str],
              authorize: Authorize = None) -> dict:
         """One tool call (`POST /tools/<name>`): what the tool says, or the exception
         nostr-mailbox raised (`mcp.failure` describes it), or `ApiError` for a token
-        the gateway does not redeem or a credential `authorize` no longer admits."""
+        the gateway does not redeem, a credential `authorize` no longer admits or a tool whose scope
+        `scopes` lacks."""
+        require_scope(name, arguments, scopes)
         if name == JOIN:
             return self.join(user, arguments, authorize)
         channels = self.channels(user)
@@ -509,7 +575,9 @@ class Bridge:
             arguments["to"] = [to]
         if reply_to is not None:
             arguments["reply_to"] = reply_to
-        return self.tool(user, POST, arguments, console_client(user.sub), authorize=authorize)
+        # The browser's credential is the person's own session or principal, not a client's grant.
+        return self.tool(user, POST, arguments, console_client(user.sub), scopes=frozenset(TOOL_SCOPES),
+                         authorize=authorize)
 
 
 def hosted_session(session_id) -> bool:

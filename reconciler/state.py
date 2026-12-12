@@ -2,8 +2,8 @@
 
 - the last generation applied and the digest of its content, which is what refuses a replayed
   or rewritten document;
-- the relay member keys a desired state has listed (the directory-managed ones): only those are
-  ever evicted;
+- the relay member keys a desired state has listed (the directory-managed ones): one that leaves the
+  directory leaves every room, even when it is no longer on the relay;
 - the rooms it has created, so a key that leaves the relay leaves every one of them;
 - each sealed room's owners, pinned here, where the control plane cannot add one, and when each
   key was last removed from a room, so an approval older than a removal re-admits nobody;

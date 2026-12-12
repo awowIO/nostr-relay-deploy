@@ -87,6 +87,10 @@ enabled = false
 image = "registry.example.com/crosswire-reconciler@sha256:0000000000000000000000000000000000000000000000000000000000000000"
                                        # the image you built from reconciler/Dockerfile, pinned by digest
 gateway_image = ""                     # the crosswire-gateway image you run, pinned by digest, or "": only reported
+gateway_pubkey = ""                    # the public key of the gateway's GATEWAY_NSEC (npub1… or 64 hex): needed with
+                                       # gateway_image, since every key nothing here vouches for is evicted
+relay_allowlist = []                   # other public keys that stay on the relay though the directory does not list
+                                       # them: guests, bots, an operator's own. Anyone else is evicted each poll
 control_url = "https://control.example.com"   # the control plane's origin: the one place it dials
 control_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
                                        # the control plane's Ed25519 public keys (64 hex each): a desired state

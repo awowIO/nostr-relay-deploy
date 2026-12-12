@@ -80,9 +80,25 @@ from nostr_mailbox.relay import RelayClient, RelayError, RelayTimeout
 from gateway import hosted_console, migrate
 from gateway.app import FEED_LIMIT_MAX, MESSAGE_BODY_MAX_BYTES, create_app
 from gateway.config import ConfigError, Settings
-from gateway.mcp_bridge import Bridge
-from gateway.oidc import CLOCK_LEEWAY_S, Verifier
-from gateway.perimeter import ATTESTATION_HEADER, POLICIES, TRANSPORTS, IngressPolicy, Refused
+from gateway.mcp_bridge import BOARD_READS, Bridge, needed_scope
+from gateway.membership import REVOCATION_LIMIT_S
+from gateway.oidc import (
+    CLOCK_LEEWAY_S,
+    SCOPE_INVITE,
+    SCOPE_POST,
+    SCOPE_READ,
+    SCOPES_SUPPORTED,
+    TOOL_SCOPES,
+    Verifier,
+)
+from gateway.perimeter import (
+    ATTESTATION_HEADER,
+    ATTESTATION_MAX_S,
+    POLICIES,
+    TRANSPORTS,
+    IngressPolicy,
+    Refused,
+)
 from gateway.provisioning import INVITE_TTL_S, PERSONA, Provisioner, ring_covers
 from gateway.store import DAY_S, QuotaExceeded, Sealer, SealError, Store, day_start
 from gateway.thisbit import ASSERTION_LIFETIME_S
@@ -211,7 +227,7 @@ class Issuer:
                           "exp": now + 3600, "nonce": grant["nonce"], "email": grant["email"], "name": grant["name"],
                           **grant["override"]}
                 id_token = issuer.sign(claims, key=grant["key"])
-                access = issuer.access_token(grant["sub"], aud=grant["audience"])
+                access = issuer.access_token(grant["sub"], aud=grant["audience"], scp=grant["scope"].split())
                 issued = {"access_token": access, "id_token": id_token, "token_type": "bearer",
                           "expires_in": 3600, "scope": grant["scope"]}
                 issuer.exchanges[-1]["issued"] = issued
@@ -232,7 +248,7 @@ class Issuer:
     def access_token(self, sub: str, *, aud, key: str = "ec", lifetime: int = 3600, **extra) -> str:
         now = int(time.time())
         return self.sign({"iss": self.url, "sub": sub, "aud": aud, "iat": now, "exp": now + lifetime,
-                          "client_id": "dcr-client", "scp": ["openid", "offline_access"], **extra}, key=key)
+                          "client_id": "dcr-client", "scp": ["openid", "offline_access", *TOOL_SCOPES], **extra}, key=key)
 
     def approve(self, location: str, *, sub: str, email: str | None = None, name: str | None = None,
                 key: str = "rsa", **override) -> tuple[str, str]:
@@ -516,7 +532,8 @@ def test_configuration_is_refused_whole_when_a_value_is_unusable(tmp_path, issue
 # ===================================================================== discovery & 401
 def test_protected_resource_metadata_and_the_mcp_challenge(gateway):
     expected = {"resource": f"{PUBLIC_ORIGIN}/mcp", "authorization_servers": [gateway.issuer.url],
-                "scopes_supported": ["openid", "email", "profile", "offline_access"],
+                "scopes_supported": ["openid", "email", "profile", "offline_access", "crosswire.read", "crosswire.post",
+                                     "crosswire.invite"],
                 "bearer_methods_supported": ["header"]}
     for path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
         answer = gateway.client.get(path)
@@ -1741,6 +1758,7 @@ def test_openapi_describes_the_tools_a_remote_client_is_offered(gateway):
         properties = item["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
         assert "persona" not in properties, path
         assert not set(properties) & set(mcp.LOCAL_FILE_ARGUMENTS.values()), path
+        assert item["post"]["security"][0]["oauth2"][-1] == needed_scope(path.removeprefix("/tools/"), None), path
     flow = doc["components"]["securitySchemes"]["oauth2"]["flows"]["authorizationCode"]
     assert flow["authorizationUrl"] == f"{gateway.issuer.auth_origin}/oauth2/auth"
     assert flow["tokenUrl"] == f"{gateway.issuer.url}/oauth2/token"
@@ -4679,31 +4697,398 @@ def test_the_first_principal_takes_over_a_provider_made_account_and_its_bearers_
     assert (listed[ada]["account_id"], listed[second]["account_id"], listed[first]["account_id"]) == ("7", "8", None)
 
 
-def test_a_provider_bearer_reaches_a_principal_made_account_through_one_pinned_link(
+def linked_to(store, account_id: str) -> list[str]:
+    """The provider subjects linked to the Console account `account_id`."""
+    [links] = [row["links"] for row in migrate.accounts(store)["accounts"] if row["account_id"] == account_id]
+    return [link.partition(" ")[2] for link in links]
+
+
+def test_a_provider_bearer_reaches_a_principal_made_account_only_once_a_principal_links_its_identity(
         make_gateway, tenant_relay, tenant_client):
-    """An MCP client signs in with the provider, whose `sub` the Console's account does not carry.
-    The first bearer whose verified, admitted address is a principal-made account's recorded one is
-    linked to it, once per issuer, and reaches it from then on; another subject with the same
-    address is refused, and so is a subject written as a Console account's (`console:`)."""
+    """An MCP client signs in with the provider, whose `sub` the Console's account does not carry. A
+    bearer never links itself, however its address matches: the account's own principal says which
+    provider identities are its, and that list decides from then on. An identity it no longer lists,
+    or one an earlier gateway linked by address alone, stops reaching the account."""
     gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, **ACME)
     client, issuer, store = gw.client, tenant_client, gw.app.state.store
-    assert client.get(f"{WIRE}/api/me", headers=principal("9", "carol@acme.example")).status_code == 200
+
+    def me(account: str, email: str, *subjects: str, iss: str = issuer.url, **claims):
+        if subjects:
+            claims["identities"] = [{"issuer": iss, "subject": subject} for subject in subjects]
+        return client.get(f"{WIRE}/api/me", headers=principal(account, email, **claims))
 
     def bearer(sub: str, *, aud: str = TENANT_MCP, email: str = "carol@acme.example") -> dict:
         return {"Authorization": "Bearer " + issuer.access_token(sub, aud=[aud], email=email, **VOUCHED), **MCP_ACCEPT}
 
-    carol = new_sub()
-    opened = client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=bearer(carol))
-    assert opened.status_code == 200, opened.text
-    assert [row["links"] for row in migrate.accounts(store)["accounts"] if row["account_id"] == "9"] == [
-        [f"{issuer.url} {carol}"]]
+    def opened(sub: str, **kwargs) -> tuple[int, str | None]:
+        answer = client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=bearer(sub, **kwargs))
+        return answer.status_code, answer.json().get("error")
+
+    carol, mallory = new_sub(), new_sub()
+    assert me("9", "carol@acme.example").status_code == 200
+    unlinked = (403, "sign_in_required")
+    assert opened(mallory) == unlinked and opened(carol) == unlinked, "a verified, matching address links nobody"
+    assert me("9", "carol@acme.example", carol, iss="https://elsewhere.example").status_code == 200
+    assert opened(carol) == unlinked and linked_to(store, "9") == [], "another provider's subject is another person"
+    assert me("9", "carol@acme.example", carol).status_code == 200
+    assert opened(carol) == (200, None) and opened(mallory) == unlinked
     listed = client.post(f"{WIRE}/tools/mailbox_list", json={}, headers=bearer(carol))
     assert listed.status_code == 200, listed.text
-    again = client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=bearer(new_sub()))
-    assert (again.status_code, again.json()["error"]) == (403, "sign_in_required"), again.text
+    assert opened(carol, email="else@acme.example") == unlinked, "the address must still be the account's"
+    assert me("9", "carol@acme.example").status_code == 200
+    assert linked_to(store, "9") == [carol], "a principal that says nothing of identities changes none"
     for refused in (bearer("console:9"), bearer(carol, aud=f"{TENANT_ORIGIN}/mcp"), bearer(carol, aud=TENANT_BASE)):
         answer = client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=refused)
         assert answer.status_code == 401, answer.text
+    # A link made by address before this rule, to the wrong person, goes with the account's next principal.
+    with store._db(write=True) as db:
+        db.execute("UPDATE oidc_links SET subject = ? WHERE subject = ?", (mallory, carol))
+    assert opened(mallory) == (200, None)
+    assert me("9", "carol@acme.example", carol).status_code == 200
+    assert opened(mallory) == unlinked and opened(carol) == (200, None)
+    # An identity belongs to one account: the Console moved it, or took it away.
+    assert me("10", "dan@acme.example", carol).status_code == 200
+    assert linked_to(store, "9") == [] and linked_to(store, "10") == [carol]
+    assert me("10", "dan@acme.example", identities=[]).status_code == 200
+    assert linked_to(store, "10") == [] and opened(carol, email="dan@acme.example") == unlinked
+    for malformed in (None, "x", [carol], [{"issuer": issuer.url}], [{"issuer": issuer.url, "subject": 7}],
+                      [{"issuer": issuer.url, "subject": ""}], {"issuer": issuer.url, "subject": carol}):
+        now = int(time.time())
+        token = jwt.encode({"iss": TENANT_ORIGIN, "aud": TENANT_BASE, "iat": now, "exp": now + 300, "account_id": "9",
+                            "email": "carol@acme.example", "email_verified": True, "tenant_id": 12,
+                            "container_id": "ctr-acme", "identities": malformed}, CONSOLE_KEY, algorithm="EdDSA")
+        answer = client.get(f"{WIRE}/api/me", headers={"Authorization": f"Bearer {token}", **CSRF})
+        assert (answer.status_code, answer.json()["error"]) == (401, "principal_invalid"), malformed
+
+
+# ============================================================== what a client's token was granted
+def test_each_tool_needs_the_scope_its_token_was_granted_and_a_batch_is_refused_whole(gateway):
+    """crosswire.read, crosswire.post and crosswire.invite: a token runs the tools of the scopes it
+    carries, in Hydra's `scp` list or RFC 9068's `scope` text, and any other is 403
+    insufficient_scope naming what to ask for. A batch with one such call runs nothing."""
+    sub = new_sub()
+
+    def granted(*scopes: str, **claims) -> dict:
+        return gateway.bearer(sub, **{"scp": ["openid", "email", *scopes], **claims})
+
+    def call(headers: dict, name: str, arguments: dict):
+        return gateway.client.post(f"/tools/{name}", json=arguments, headers=headers)
+
+    everything = granted(*TOOL_SCOPES)
+    assert call(everything, "mailbox_post", {"channel": "main", "body": "the first"}).status_code == 200
+    calls = {"mailbox_list": ({}, SCOPE_READ), "mailbox_history": ({"channel": "main"}, SCOPE_READ),
+             "mailbox_watch": ({"channel": "main"}, SCOPE_READ), "mailbox_post": ({"channel": "main", "body": "x"}, SCOPE_POST),
+             "mailbox_ack": ({"channel": "main", "id": "ab" * 32, "note": "said aloud"}, SCOPE_POST),
+             "mailbox_board": ({"channel": "main", "action": "handoff_send", "params": {}}, SCOPE_POST),
+             "mailbox_invite": ({"target": "main"}, SCOPE_INVITE), "mailbox_join": ({"token_or_url": "nm1_x"}, SCOPE_INVITE),
+             "mailbox_revoke": ({"channel": "main", "member": "npub1x"}, SCOPE_INVITE)}
+    assert set(calls) == set(mcp.HANDLERS)
+    metadata = f'Bearer resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"'
+    for held in TOOL_SCOPES:
+        for name, (arguments, needed) in calls.items():
+            answers = (call(granted(held), name, arguments),
+                       mcp_call(gateway, granted(held), "tools/call", {"name": name, "arguments": arguments}))
+            for answer in answers:
+                if needed == held:
+                    assert answer.status_code != 403, (held, name, answer.text)
+                    continue
+                assert (answer.status_code, answer.json()["error"], answer.json()["scope"]) == (
+                    403, "insufficient_scope", needed), (held, name, answer.text)
+                asked = " ".join(scope for scope in SCOPES_SUPPORTED if scope not in TOOL_SCOPES or scope in (held, needed))
+                assert answer.headers["www-authenticate"] == f'{metadata}, error="insufficient_scope", scope="{asked}"'
+    # The board is read or written by its action.
+    assert BOARD_READS < set(mcp.BOARD)
+    for action in mcp.BOARD:
+        writes = call(granted(SCOPE_READ), "mailbox_board", {"channel": "main", "action": action, "params": {}})
+        assert (writes.status_code == 403) is (action not in BOARD_READS), (action, writes.text)
+    for odd in ({"action": "no_such_action"}, {"action": ["route_list"]}, {}):
+        assert call(granted(SCOPE_READ), "mailbox_board", odd).status_code == 403, odd
+
+    def bodies() -> list[str]:
+        read = call(everything, "mailbox_history", {"channel": "main", "headers_only": False}).json()
+        return [message["body"] for message in read["messages"]]
+
+    before = bodies()
+    assert "the first" in before
+    post = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "mailbox_post", "arguments": {"channel": "main", "body": "from a batch"}}}
+    invite = {**post, "id": 3, "params": {"name": "mailbox_invite", "arguments": {"target": "main"}}}
+    refused = gateway.client.post("/mcp", json=[post, invite], headers={**granted(SCOPE_POST), **MCP_ACCEPT})
+    assert (refused.status_code, refused.json()["scope"]) == (403, SCOPE_INVITE)
+    assert bodies() == before, "the call it was granted did not run either"
+    # What runs no tool needs no scope, so a client can connect, see every tool and ask for more.
+    bare = granted()
+    assert mcp_call(gateway, bare, "initialize", {"protocolVersion": "2025-06-18"}).status_code == 200
+    assert {t["name"] for t in mcp_call(gateway, bare, "tools/list").json()["result"]["tools"]} == set(mcp.HANDLERS)
+    assert call(bare, "mailbox_list", {}).status_code == 403
+    # RFC 9068's text form, alone or beside the list; a claim of another shape is no token.
+    assert call(granted(scp=None, scope=f"openid {SCOPE_READ}"), "mailbox_list", {}).status_code == 200
+    assert call(granted(scp=None, scope="openid crosswire.reader"), "mailbox_list", {}).status_code == 403
+    for shape in ({"scp": {SCOPE_READ: True}}, {"scp": [SCOPE_READ, 7]}, {"scope": 7}):
+        assert call(granted(**shape), "mailbox_list", {}).status_code == 401, shape
+
+
+def test_only_a_listed_client_still_runs_tools_without_a_tool_scope(make_gateway, tmp_path, issuer):
+    """LEGACY_UNSCOPED_CLIENTS, for the move to tool scopes: a listed client whose token carries none
+    keeps every tool. Once its token carries one, it is held to what it carries."""
+    gw = make_gateway(LEGACY_UNSCOPED_CLIENTS="first-party, another-one")
+
+    def status(client: str, *scopes: str, name: str = "mailbox_invite") -> int:
+        headers = gw.bearer(sub, client_id=client, scp=["openid", *scopes])
+        return gw.client.post(f"/tools/{name}", json={"target": "main"} if name == "mailbox_invite" else {},
+                              headers=headers).status_code
+
+    sub = new_sub()
+    assert status("first-party") == 200 and status("dcr-client") == 403
+    assert status("first-party", SCOPE_READ) == 403 and status("first-party", SCOPE_READ, name="mailbox_list") == 200
+    env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())
+    assert Settings.from_env(env).legacy_unscoped_clients == frozenset()
+    with pytest.raises(ConfigError, match="LEGACY_UNSCOPED_CLIENTS is set but lists nothing"):
+        Settings.from_env({**env, "LEGACY_UNSCOPED_CLIENTS": " , "})
+
+
+# ========================================================= membership, as the Console says it now
+class Console:
+    """A stand-in for the Console's membership route, a real HTTP server on loopback: it checks the
+    gateway's service token and answers for the accounts in `members`."""
+
+    def __init__(self, token_file: Path):
+        self.members, self.asked, self.down, self.token_file = set(), [], None, token_file
+        console = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                question = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                console.asked.append(question)
+                status, body = 200, {"member": question["account_id"] in console.members}
+                if self.headers.get("Authorization") != f"Bearer {console.token_file.read_text().strip()}":
+                    status, body = 401, {"error": "unauthenticated"}
+                if console.down is not None:
+                    status, body = console.down
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/api/v1/crosswire/membership"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def console(tmp_path):
+    token_file = tmp_path / "console-token"
+    token_file.write_text("service-token-1\n")
+    running = Console(token_file)
+    yield running
+    running.server.shutdown()
+    running.server.server_close()
+
+
+@pytest.fixture
+def company(make_gateway, tenant_relay, tenant_client, console):
+    """A company gateway behind its edge that asks `console` who is a member: the gateway, with a
+    clock for the Console's answers that a test can move (`gw.ahead`)."""
+    edge = Ed25519PrivateKey.generate()
+    gw = make_gateway(relay=tenant_relay, base_url=TENANT_ORIGIN, INGRESS_ATTESTATION_KEYS=ed25519_hex(edge),
+                      TENANT_ACCESS_POLICY="sso", TENANT_CONTAINER_ID="ctr-acme", CONSOLE_MEMBERSHIP_URL=console.url,
+                      CONSOLE_MEMBERSHIP_TOKEN_FILE=str(console.token_file), **ACME)
+
+    def stamp(request) -> None:
+        now = int(time.time())
+        request.headers[ATTESTATION_HEADER] = jwt.encode(
+            {"aud": TENANT_ORIGIN, "host": TENANT_HOST, "iat": now, "exp": now + ATTESTATION_MAX_S, "tenant_id": 12,
+             "container_id": "ctr-acme", "transport": "public", "policy_version": 3}, edge, algorithm="EdDSA")
+
+    gw.client.event_hooks = {"request": [stamp]}
+    gw.ahead = 0.0
+    gw.app.state.membership.clock = lambda: time.monotonic() + gw.ahead
+    return gw
+
+
+def connect(gw: Gateway, account: str, email: str, sub: str) -> dict:
+    """The person signs in to the hosted page, and their MCP client with the provider: its headers."""
+    me = gw.client.get(f"{WIRE}/api/me", headers=principal(
+        account, email, identities=[{"issuer": gw.issuer.url, "subject": sub}]))
+    assert me.status_code == 200, me.text
+    return refreshed(gw, email, sub)
+
+
+def refreshed(gw: Gateway, email: str, sub: str) -> dict:
+    return {"Authorization": "Bearer " + gw.issuer.access_token(sub, aud=[TENANT_MCP], email=email, **VOUCHED), **MCP_ACCEPT}
+
+
+def past_withdrawal(gw: Gateway, sub: str) -> None:
+    """Wait until what is signed now is newer than `sub`'s withdrawal, whichever clock is ahead."""
+    with gw.store._db() as db:
+        [at] = db.execute("SELECT withdrawn_at FROM private_admissions WHERE sub = ?", (sub,)).fetchone()
+    time.sleep(max(0.0, math.ceil(at) + 2 * CLOCK_LEEWAY_S - time.time()))
+
+
+def test_a_removed_member_stops_within_the_revocation_limit_and_a_silent_console_refuses_past_it(company, console):
+    """With CONSOLE_MEMBERSHIP_URL set, a bearer acts only while the Console said, at most
+    REVOCATION_LIMIT_S ago, that its person is a member. A no withdraws the account, so no refreshed
+    token brings it back. No answer carries on to the limit, then refuses, and withdraws nothing."""
+    gw, ada, bob = company, new_sub(), new_sub()
+    console.members |= {"1", "2"}
+    headers, other = connect(gw, "1", "ada@acme.example", ada), connect(gw, "2", "bob@acme.example", bob)
+
+    def lists(with_headers: dict) -> tuple[int, str | None]:
+        answer = gw.client.post(f"{WIRE}/tools/mailbox_list", json={}, headers=with_headers)
+        return answer.status_code, answer.json().get("error")
+
+    assert console.asked == [], "a page's principal is the Console's own word already"
+    assert lists(headers) == (200, None) and lists(headers) == (200, None)
+    assert console.asked == [{"container_id": "ctr-acme", "issuer": gw.issuer.url, "subject": ada, "account_id": "1"}]
+    assert lists(other) == (200, None) and len(console.asked) == 2
+    # The token file is read each time: the kubelet's next token is the one sent.
+    console.token_file.write_text("service-token-2\n")
+    gw.ahead = REVOCATION_LIMIT_S - 1
+    assert lists(headers) == (200, None) and len(console.asked) == 2, "still within the limit"
+    gw.ahead = REVOCATION_LIMIT_S
+    assert lists(headers) == (200, None) and len(console.asked) == 3, "past it the Console is asked again"
+    # The Console stops answering: nothing changes until its last answer runs out.
+    for down in ((503, {}), (200, {}), (200, {"member": "true"}), (200, ["member"]), (302, {"member": True})):
+        console.down = down
+        gw.ahead = 2 * REVOCATION_LIMIT_S - 1
+        assert lists(headers) == (200, None), down
+        gw.ahead = 2 * REVOCATION_LIMIT_S + 1
+        assert lists(headers) == (503, "membership_unavailable"), down
+        assert gw.client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=headers).status_code == 503
+    console.server.server_close()           # and is gone altogether
+    assert lists(headers) == (503, "membership_unavailable")
+    assert gw.store.private_user("console:1") is not None, "an outage withdraws nobody"
+
+
+def test_a_removed_member_is_withdrawn_for_good_when_the_console_says_no(company, console):
+    gw, ada, bob = company, new_sub(), new_sub()
+    console.members |= {"1", "2"}
+    headers, other = connect(gw, "1", "ada@acme.example", ada), connect(gw, "2", "bob@acme.example", bob)
+    opened = gw.client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=headers)
+    assert opened.status_code == 200, opened.text
+    session = gw.app.state.sessions.get(opened.headers["mcp-session-id"], "console:1",
+                                        revision=gw.store.private_user("console:1").admission_revision)
+    still_valid = principal("1", "ada@acme.example")
+    console.members.remove("1")
+    gw.ahead = REVOCATION_LIMIT_S
+
+    def lists(with_headers: dict) -> tuple[int, str | None]:
+        answer = gw.client.post(f"{WIRE}/tools/mailbox_list", json={}, headers=with_headers)
+        return answer.status_code, answer.json().get("error")
+
+    assert lists(headers) == (403, "not_a_member") and lists(other) == (200, None)
+    assert session.closed.is_set(), "its open MCP session closed with it"
+    asked = len(console.asked)
+    assert lists(headers) == (403, "sign_in_required") and lists(refreshed(gw, "ada@acme.example", ada)) == (
+        403, "sign_in_required"), "a refreshed token is no admission"
+    assert len(console.asked) == asked, "a withdrawn account is not asked about"
+    page = gw.client.get(f"{WIRE}/api/me", headers=still_valid)
+    assert (page.status_code, page.json()["error"]) == (401, "principal_invalid"), "nor is a principal from before"
+    # A member again: the Console signs a new principal, and the client gets a new token.
+    console.members.add("1")
+    past_withdrawal(gw, "console:1")
+    assert gw.client.get(f"{WIRE}/api/me", headers=principal("1", "ada@acme.example")).status_code == 200
+    assert lists(headers)[0] == 401, "the token from before the removal stays refused"
+    past_cutoff(gw, "console:1")
+    assert lists(refreshed(gw, "ada@acme.example", ada)) == (200, None)
+
+
+def test_the_console_withdraws_an_account_at_once_with_a_signed_withdrawal(company, console):
+    """POST <base>/api/membership/withdraw with the Console's signed word: the account's admission,
+    sessions, streams and principals end at once, within the time its last yes still had. A principal
+    withdraws nobody, and a withdrawal signs nobody in."""
+    gw, ada = company, new_sub()
+    console.members.add("1")
+    headers = connect(gw, "1", "ada@acme.example", ada)
+    route = f"{WIRE}/api/membership/withdraw"
+
+    def withdraw(account: str = "1", *, key=CONSOLE_KEY, **claims):
+        now = int(time.time())
+        token = jwt.encode({"iss": TENANT_ORIGIN, "aud": f"{TENANT_ORIGIN}{route}", "iat": now, "exp": now + 60,
+                            "account_id": account, "tenant_id": 12, "container_id": "ctr-acme", **claims}, key,
+                           algorithm="EdDSA")
+        return token, gw.client.post(route, headers={"Authorization": f"Bearer {token}"})
+
+    for change in ({"key": Ed25519PrivateKey.generate()}, {"aud": TENANT_BASE}, {"container_id": "ctr-globex"},
+                   {"exp": int(time.time()) + REVOCATION_LIMIT_S + 60}, {"iss": "https://globex.example"},
+                   {"identities": "everyone"}):
+        _, refused = withdraw(**change)
+        assert (refused.status_code, refused.json()["error"]) == (401, "withdrawal_invalid"), (change, refused.text)
+    for credential in (principal("1"), {}, headers):
+        assert gw.client.post(route, headers=credential).status_code == 401
+    assert gw.client.post(f"{WIRE}/tools/mailbox_list", json={}, headers=headers).status_code == 200
+
+    opened = gw.client.post(f"{WIRE}/mcp", json=INITIALIZE, headers=headers)
+    session = gw.app.state.sessions.get(opened.headers["mcp-session-id"], "console:1",
+                                        revision=gw.store.private_user("console:1").admission_revision)
+    page = principal("1", "ada@acme.example")
+    token, done = withdraw()
+    assert (done.status_code, done.json()) == (200, {"withdrawn": True}), done.text
+    assert session.closed.is_set() and gw.app.state.sessions.held("console:1") == 0
+    answer = gw.client.post(f"{WIRE}/tools/mailbox_list", json={}, headers=headers)
+    assert (answer.status_code, answer.json()["error"]) == (403, "sign_in_required"), "the Console's last yes is void"
+    for credential in (page, {"Authorization": f"Bearer {token}", **CSRF}):
+        assert gw.client.get(f"{WIRE}/api/me", headers=credential).status_code == 401
+    # So does one that was already past its check when the withdrawal landed.
+    assert gw.store.admit_principal("console:1", "ada@acme.example", "r2", fresh=False, now=time.time(),
+                                    issued_from=int(time.time()) - CLOCK_LEEWAY_S) is None
+    assert gw.store.private_user("console:1") is None
+    # An account the gateway never made: a principal signed before its withdrawal makes none.
+    early = principal("77", "eve@acme.example")
+    assert withdraw("77")[1].status_code == 200
+    assert gw.client.get(f"{WIRE}/api/me", headers=early).status_code == 401
+    assert gw.store.user("console:77") is None
+    # An account a provider sign-in made, which no principal has named, is reached by its identity.
+    made = new_sub()
+    gw.provisioner.ensure_user_provisioned(made, "fay@acme.example", None)
+    gw.store.begin_admission(made, "fay@acme.example", "r1", time.time(), time.time(), 60)
+    past = time.time()
+    assert gw.store.finish_admission(made, "r1", "fay@acme.example", None, "s1", int(past) + 60, past)
+    assert withdraw("78", identities=[{"issuer": gw.issuer.url, "subject": made}])[1].status_code == 200
+    assert gw.store.private_user(made) is None
+
+
+def test_membership_is_configured_whole_or_not_at_all(make_gateway, tmp_path, issuer, console):
+    """Without CONSOLE_MEMBERSHIP_URL a gateway asks nobody, and its bearers work as they did. With it,
+    it needs its own identity, the company it asks about and a private gateway, or it does not start."""
+    alone = make_gateway(**PRIVATE)
+    ada = new_sub()
+    assert alone.app.state.membership is None
+    assert alone.sign_in(ada, email="ada@work.example", **VOUCHED).status_code == 302
+    listed = alone.client.post("/tools/mailbox_list", json={},
+                               headers=alone.bearer(ada, email="ada@work.example", **VOUCHED))
+    assert listed.status_code == 200, listed.text
+    nowhere = alone.client.post("/api/membership/withdraw", headers=principal("1"))
+    assert (nowhere.status_code, nowhere.json()["error"]) == (404, "not_found")
+    asking = {"CONSOLE_MEMBERSHIP_URL": console.url, "CONSOLE_MEMBERSHIP_TOKEN_FILE": str(console.token_file),
+              "INGRESS_ATTESTATION_KEYS": ed25519_hex(CONSOLE_KEY), "TENANT_ACCESS_POLICY": "sso",
+              "TENANT_CONTAINER_ID": "ctr-acme"}
+    env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret(), **ACME)
+    policy = Settings.from_env({**env, **asking}).membership
+    assert (policy.url, policy.token_file, policy.container_id) == (console.url, console.token_file, "ctr-acme")
+    (tmp_path / "blank").write_text(" \n")
+    edge = ("INGRESS_ATTESTATION_KEYS", "TENANT_ACCESS_POLICY", "TENANT_CONTAINER_ID")
+    for change, said in (
+            ({"CONSOLE_MEMBERSHIP_TOKEN_FILE": None}, "set CONSOLE_MEMBERSHIP_TOKEN_FILE too"),
+            ({"CONSOLE_MEMBERSHIP_URL": " "}, "set CONSOLE_MEMBERSHIP_URL too"),
+            ({"CONSOLE_MEMBERSHIP_URL": "http://console.example/membership"}, "must be https:// beyond loopback"),
+            ({"CONSOLE_MEMBERSHIP_URL": "https://u:p@console.example/m"}, "must be an origin alone"),
+            ({"CONSOLE_MEMBERSHIP_URL": "https://console.example/m?for=all"}, "no query or fragment"),
+            ({"CONSOLE_MEMBERSHIP_TOKEN_FILE": "console-token"}, "must be an absolute path"),
+            ({"CONSOLE_MEMBERSHIP_TOKEN_FILE": str(tmp_path / "absent")}, "cannot read"),
+            ({"CONSOLE_MEMBERSHIP_TOKEN_FILE": str(tmp_path / "blank")}, "is empty"),
+            (dict.fromkeys(edge), "set TENANT_CONTAINER_ID")):
+        changed = {k: v for k, v in {**env, **asking, **change}.items() if v is not None}
+        with pytest.raises(ConfigError) as refused:
+            Settings.from_env(changed)
+        assert said in str(refused.value), (change, str(refused.value))
+    public = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret(), **asking)
+    with pytest.raises(ConfigError, match="this gateway is public"):
+        Settings.from_env(public)
 
 
 def test_move_relay_moves_sealed_keyrings_and_declarations_and_retires_old_invites(make_gateway, monkeypatch, capsys):
@@ -4762,8 +5147,9 @@ def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_ad
 
     def stamp(key=edge, **claims) -> str:
         now = int(time.time())
-        body = {"aud": PUBLIC_ORIGIN, "iat": now, "exp": now + 60, "tenant_id": "tenant-1", "container_id": "ctr-acme",
-                "transport": "tailscale", "policy_version": 7, **claims}
+        body = {"aud": PUBLIC_ORIGIN, "host": RELAY_HOST, "iat": now, "exp": now + ATTESTATION_MAX_S,
+                "tenant_id": "tenant-1", "container_id": "ctr-acme", "transport": "tailscale", "policy_version": 7,
+                **claims}
         return jwt.encode({k: v for k, v in body.items() if v is not None}, key, algorithm="EdDSA")
 
     edge_env = {"INGRESS_ATTESTATION_KEYS": f"{hexkey(retiring)}, {hexkey(edge)}", "TENANT_ACCESS_POLICY": "private",
@@ -4782,6 +5168,10 @@ def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_ad
             ((stamp(aud=[PUBLIC_ORIGIN, TENANT_ORIGIN]),), "ingress_unattested"),
             ((stamp(exp=int(time.time()) - 5),), "ingress_unattested"),
             ((stamp(exp=None),), "ingress_unattested"),
+            ((stamp(exp=int(time.time()) + 60),), "ingress_unattested"),        # longer than one request
+            ((stamp(host=None),), "ingress_unattested"),
+            ((stamp(host=TENANT_HOST),), "ingress_unattested"),
+            ((stamp(host=f"{RELAY_HOST}:443"),), "ingress_unattested"),
             ((stamp(tenant_id=None),), "ingress_unattested"),
             ((stamp(policy_version=None),), "ingress_unattested"),
             ((stamp(transport=None),), "ingress_unattested"),
@@ -4798,7 +5188,7 @@ def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_ad
     # The host is checked first: an attested request for a host the gateway does not serve is 421.
     assert gw.client.get(f"{TENANT_ORIGIN}/api/me", headers={ATTESTATION_HEADER: stamp()}).status_code == 421
     # A whole sign-in and a room, through the edge.
-    gw.client.headers[ATTESTATION_HEADER] = stamp(exp=int(time.time()) + 600)
+    gw.client.event_hooks = {"request": [lambda request: request.headers.setdefault(ATTESTATION_HEADER, stamp())]}
     ada = new_sub()
     assert gw.sign_in(ada, email="ada@work.example").status_code == 302
     assert [r["slug"] for r in gw.client.get("/api/me").json()["rooms"]] == ["main"]
@@ -4806,18 +5196,34 @@ def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_ad
     # and for this gateway. Anything but a non-empty string or an integer is no id.
     numbered = IngressPolicy(keys=(edge.public_key(),), policy="sso", container_id="12")
     for container in (12, "12"):
-        claims = numbered.verify(stamp(container_id=container, tenant_id=3), origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S)
+        claims = numbered.verify(stamp(container_id=container, tenant_id=3), origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S,
+                                 host=RELAY_HOST)
         assert (claims["container_id"], claims["tenant_id"], claims["policy_version"]) == ("12", "3", "7")
     for change, code in (({"container_id": True}, "ingress_unattested"), ({"container_id": 12.0}, "ingress_unattested"),
                          ({"container_id": " 12"}, "ingress_unattested"), ({"tenant_id": [3]}, "ingress_unattested"),
                          ({"policy_version": {"v": 7}}, "ingress_unattested"), ({"policy_version": ""}, "ingress_unattested"),
+                         ({"policy_version": -1}, "ingress_unattested"), ({"policy_version": "v8"}, "ingress_unattested"),
                          ({"container_id": "012"}, "wrong_container"), ({"host": "globex.example"}, "ingress_unattested")):
         with pytest.raises(Refused) as refused:
             numbered.verify(stamp(**{"container_id": 12, **change}), origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S,
                             host=RELAY_HOST)
         assert refused.value.code == code, change
-    assert numbered.verify(stamp(container_id=12, host=RELAY_HOST), origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S,
-                           host=RELAY_HOST)["host"] == RELAY_HOST
+    # The policy version never goes back: an edge still enforcing the one from before a change is
+    # refused from the first attestation under the new one on, even one whose transport was refused.
+    tightened = IngressPolicy(keys=(edge.public_key(),), policy="private", container_id="ctr-acme")
+
+    def under(version, **claims) -> str | None:
+        try:
+            tightened.verify(stamp(policy_version=version, **claims), origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S,
+                             host=RELAY_HOST)
+        except Refused as refused:
+            return refused.code
+        return None
+    assert [under(7), under(7), under("9"), under(8), under(9)] == [None, None, None, "ingress_unattested", None]
+    assert under(12, container_id="ctr-globex") == "wrong_container" and under(9) is None, "another company's says nothing"
+    assert under(10, transport="public") == "transport_not_permitted" and under(9) == "ingress_unattested"
+    assert me(stamp(policy_version=8)).status_code == 200 and me(stamp(policy_version=7)).status_code == 403
+    gw.app.state.settings.ingress.highest.value = 0                 # what a restart forgets
     assert me(" " + stamp(transport="private") + " ").status_code == 200, "the Console's name for a private transport"
     # What each policy admits, as the architecture states it.
     admitted = {"sso": {"public", "network", "private", "privatelink", "tailscale"},
@@ -4829,10 +5235,11 @@ def test_behind_a_tenant_edge_every_request_carries_an_attestation_its_policy_ad
         for transport in TRANSPORTS:
             token = stamp(transport=transport)
             if transport in transports:
-                assert checker.verify(token, origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S)["transport"] == transport
+                assert checker.verify(token, origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S,
+                                      host=RELAY_HOST)["transport"] == transport
             else:
                 with pytest.raises(Refused) as refused:
-                    checker.verify(token, origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S)
+                    checker.verify(token, origin=PUBLIC_ORIGIN, leeway=CLOCK_LEEWAY_S, host=RELAY_HOST)
                 assert refused.value.code == "transport_not_permitted", (policy, transport)
     # All three or none; each read strictly.
     env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())
@@ -4949,7 +5356,8 @@ def test_the_consoles_and_the_edges_keys_may_come_from_files_of_hex_or_pem_keys(
 
     def attested(key=edge) -> dict:
         now = int(time.time())
-        return {ATTESTATION_HEADER: jwt.encode({"aud": TENANT_ORIGIN, "iat": now, "exp": now + 60, "tenant_id": 12,
+        return {ATTESTATION_HEADER: jwt.encode({"aud": TENANT_ORIGIN, "host": TENANT_HOST, "iat": now,
+                                                "exp": now + ATTESTATION_MAX_S, "tenant_id": 12,
                                                 "container_id": "ctr-acme", "transport": "private",
                                                 "policy_version": 1}, key, algorithm="EdDSA")}
 

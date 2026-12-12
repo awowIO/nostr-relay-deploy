@@ -12,8 +12,9 @@ INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY and TENANT_CONTAINER_ID (gateway/
 together CONSOLE_PRINCIPAL_KEYS and CONSOLE_PRINCIPAL_ISSUER (gateway/principal.py), each list of
 keys from a file instead or as well (INGRESS_ATTESTATION_KEYS_FILE, CONSOLE_PRINCIPAL_KEYS_FILE: 64-hex
 or PEM public keys), SERVE_HOSTED_CONSOLE (gateway/hosted_console.py: true serves the hosted page
-under PUBLIC_PATH), and together THISBIT_IDENTITY_SECRET and THISBIT_SITE_KEY, with THISBIT_SITE_ID
-beside them (gateway/thisbit.py).
+under PUBLIC_PATH), together CONSOLE_MEMBERSHIP_URL and CONSOLE_MEMBERSHIP_TOKEN_FILE
+(gateway/membership.py), LEGACY_UNSCOPED_CLIENTS (gateway/oidc.py), and together
+THISBIT_IDENTITY_SECRET and THISBIT_SITE_KEY, with THISBIT_SITE_ID beside them (gateway/thisbit.py).
 gateway/README.md says what each one does. A value that is missing or malformed stops the
 process with a message naming it; nothing is guessed. ALLOWED_EMAIL_DOMAINS and ALLOWED_EMAILS
 make the gateway private (gateway/admission.py). Either one set but empty also stops the process:
@@ -39,8 +40,9 @@ from nostr_mailbox.errors import NostrError
 from nostr_mailbox.event import DEFAULT_WAIT_S
 from nostr_mailbox.profile import ProfileError, canonical_relay_url, slug
 
-from . import hosted_console, perimeter, principal, thisbit
+from . import hosted_console, membership, perimeter, principal, thisbit
 from .admission import DOMAINS_ENV, EMAILS_ENV, PUBLIC, Admission, parse_addresses, parse_domains
+from .membership import MembershipPolicy
 from .perimeter import (
     LEGACY_ENV,
     PATH_ENV,
@@ -53,6 +55,8 @@ from .principal import PrincipalPolicy
 from .thisbit import ThisbitIdentity
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+# The provider's clients that may run tools with a token that carries no tool scope (gateway/oidc.py).
+UNSCOPED_ENV = "LEGACY_UNSCOPED_CLIENTS"
 # RFC 2104 §3: an HMAC key shorter than the hash's output (32 bytes for SHA-256) weakens it.
 SESSION_SECRET_MIN_BYTES = 32
 # Hydra's own default `ttl.login_consent_request` (30m): an authorization flow older than
@@ -368,6 +372,34 @@ def _ingress(env: Mapping[str, str]) -> IngressPolicy | None:
         raise ConfigError(str(exc)) from exc
 
 
+def _membership(env: Mapping[str, str], admission: Admission, ingress: IngressPolicy | None) -> MembershipPolicy | None:
+    try:
+        policy = membership.membership_policy(env.get(membership.URL_ENV), env.get(membership.TOKEN_FILE_ENV),
+                                              ingress.container_id if ingress is not None else None)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    if policy is None:
+        return None
+    parts = urlsplit(policy.url)
+    _origin(membership.URL_ENV, f"{parts.scheme}://{parts.netloc}")
+    if not admission.restricted:
+        raise ConfigError(f"{membership.URL_ENV} holds bearers to a company's membership, and this gateway is public: "
+                          f"set {DOMAINS_ENV} or {EMAILS_ENV}, or unset it")
+    return policy
+
+
+def _unscoped_clients(env: Mapping[str, str]) -> frozenset[str]:
+    """LEGACY_UNSCOPED_CLIENTS: provider client ids, separated by commas or whitespace. Absent: none."""
+    raw = env.get(UNSCOPED_ENV)
+    if raw is None:
+        return frozenset()
+    clients = frozenset(item for item in re.split(r"[\s,]+", raw) if item)
+    if not clients:
+        raise ConfigError(f"{UNSCOPED_ENV} is set but lists nothing. Unset it, or list the provider's client ids that "
+                          "may still run tools without a tool scope")
+    return clients
+
+
 @dataclass(frozen=True)
 class Settings:
     public_origin: str
@@ -417,6 +449,11 @@ class Settings:
     # What a tenant edge's attestation must say (INGRESS_ATTESTATION_KEYS, TENANT_ACCESS_POLICY,
     # TENANT_CONTAINER_ID). None: no attestation is checked.
     ingress: IngressPolicy | None = None
+    # Who is asked whether a bearer's person is still a member (CONSOLE_MEMBERSHIP_URL,
+    # CONSOLE_MEMBERSHIP_TOKEN_FILE, gateway/membership.py). None: nobody is, as on a gateway of its own.
+    membership: MembershipPolicy | None = None
+    # Clients whose tokens, when they carry no tool scope, still run every tool (LEGACY_UNSCOPED_CLIENTS).
+    legacy_unscoped_clients: frozenset[str] = frozenset()
     # Thisbit host identity (THISBIT_IDENTITY_SECRET, THISBIT_SITE_KEY, THISBIT_SITE_ID): GET
     # /api/thisbit-identity signs the browser's account for a Thisbit review widget. None: the route is off.
     thisbit: ThisbitIdentity | None = None
@@ -549,13 +586,16 @@ class Settings:
         policy = _principal(env)
         company = _company(env, public_origin, path, relay_public, legacy, admission)
         _embedded(path, policy, admission)
+        ingress = _ingress(env)
         return cls(
             serve_hosted_console=_serve_hosted_console(env, path),
             legacy_origins=legacy,
             company=company,
             public_path=path,
             principal=policy,
-            ingress=_ingress(env),
+            ingress=ingress,
+            membership=_membership(env, admission, ingress),
+            legacy_unscoped_clients=_unscoped_clients(env),
             thisbit=_thisbit(env),
             meta_keys=_meta_keys(env),
             public_origin=public_origin,

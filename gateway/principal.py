@@ -23,9 +23,19 @@ CONSOLE_PRINCIPAL_ISSUER):
   gateway's allowlists (ALLOWED_EMAIL_DOMAINS, ALLOWED_EMAILS) admit or refuse as they do a sign-in;
 - `tenant_id` and `container_id`, ids as text; `container_id` equal to TENANT_CONTAINER_ID when the
   gateway sits behind a tenant edge;
-- `name`, optional display text.
+- `name`, optional display text;
+- `identities`, optional: the provider identities linked to that account, each `{"issuer", "subject"}`,
+  complete for the gateway's own OIDC_ISSUER (others are ignored, and need not be sent). It is the
+  one thing that links a provider bearer to an account a principal made (store.Store.link_identities).
+  Without the claim no link is made, and none is taken away.
 
-Anything else is refused with 401 `principal_invalid`, and the page asks the Console again."""
+Anything else is refused with 401 `principal_invalid`, and the page asks the Console again.
+
+The same keys sign a **withdrawal**: the Console telling the gateway that an account is no longer a
+member (POST <base>/api/membership/withdraw, app.py). It is a JWT with the same `iss`, `iat`, `exp`,
+`account_id`, `tenant_id`, `container_id` and optional `identities`, whose `aud` is that route's own
+URL, so a page's principal withdraws nobody and a withdrawal signs nobody in. It lives at most
+REVOCATION_LIMIT_S: it only ever takes away, and past that the membership check says the same."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -33,6 +43,7 @@ from dataclasses import dataclass
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .membership import REVOCATION_LIMIT_S
 from .perimeter import eddsa_claims, id_text, listed_keys, present
 
 KEYS_ENV, ISSUER_ENV = "CONSOLE_PRINCIPAL_KEYS", "CONSOLE_PRINCIPAL_ISSUER"
@@ -56,11 +67,32 @@ class Principal:
     expires_at: int
     tenant_id: str
     container_id: str
+    identities: tuple[tuple[str, str], ...] | None = None     # (issuer, subject) pairs; None: not said
 
     @property
     def sub(self) -> str:
         """The gateway's own subject for an account this principal makes."""
         return ACCOUNT_PREFIX + self.account_id
+
+
+@dataclass(frozen=True)
+class Withdrawal:
+    """The Console's word that an account is no longer a member."""
+    account_id: str
+    identities: tuple[tuple[str, str], ...]
+
+
+def _identities(claims: dict) -> tuple[tuple[str, str], ...] | None:
+    if "identities" not in claims:
+        return None
+    pairs = []
+    listed = claims["identities"]
+    for one in listed if isinstance(listed, list) else [None]:
+        pair = (one.get("issuer"), one.get("subject")) if isinstance(one, dict) else (None, None)
+        if not all(isinstance(part, str) and id_text(part) is not None for part in pair):
+            raise PrincipalRefused("the Console principal's `identities` is not a list of {issuer, subject} strings")
+        pairs.append(pair)
+    return tuple(pairs)
 
 
 @dataclass(frozen=True)
@@ -71,7 +103,8 @@ class PrincipalPolicy:
     def __repr__(self) -> str:
         return f"PrincipalPolicy(keys={len(self.keys)}, issuer={self.issuer!r})"
 
-    def verify(self, token: str, *, audience: str, container_id: str | None, leeway: float) -> Principal:
+    def _claims(self, token: str, *, audience: str, container_id: str | None, leeway: float) -> tuple[dict, dict]:
+        """The claims and ids of a JWT the Console signed for `audience` alone, or PrincipalRefused."""
         try:
             claims = eddsa_claims(token, self.keys, leeway=leeway, keys_env=KEYS_ENV, audience=audience,
                                   issuer=self.issuer, options={"require": ["iss", "aud", "exp", "iat"]})
@@ -85,14 +118,24 @@ class PrincipalPolicy:
             raise PrincipalRefused(f"the Console principal carries no {', '.join(missing)} as a string or an integer")
         if container_id is not None and ids["container_id"] != container_id:
             raise PrincipalRefused("the Console principal is for another company container than this gateway's")
-        email, name = claims.get("email"), claims.get("name")
-        issued, expires = claims["iat"], claims["exp"]
-        if not all(isinstance(t, int) and not isinstance(t, bool) for t in (issued, expires)):
+        if not all(isinstance(claims[t], int) and not isinstance(claims[t], bool) for t in ("iat", "exp")):
             raise PrincipalRefused("the Console principal's iat and exp are not whole seconds")
+        return claims, ids
+
+    def withdrawal(self, token: str, *, audience: str, container_id: str | None, leeway: float) -> Withdrawal:
+        claims, ids = self._claims(token, audience=audience, container_id=container_id, leeway=leeway)
+        if claims["exp"] - claims["iat"] > REVOCATION_LIMIT_S:
+            raise PrincipalRefused(f"a withdrawal lives at most {REVOCATION_LIMIT_S} s")
+        return Withdrawal(account_id=ids["account_id"], identities=_identities(claims) or ())
+
+    def verify(self, token: str, *, audience: str, container_id: str | None, leeway: float) -> Principal:
+        claims, ids = self._claims(token, audience=audience, container_id=container_id, leeway=leeway)
+        email, name = claims.get("email"), claims.get("name")
         return Principal(account_id=ids["account_id"], email=email if isinstance(email, str) and email else None,
                          email_verified=claims.get("email_verified") is True,
-                         name=name if isinstance(name, str) and name else None, issued_at=issued,
-                         expires_at=expires, tenant_id=ids["tenant_id"], container_id=ids["container_id"])
+                         name=name if isinstance(name, str) and name else None, issued_at=claims["iat"],
+                         expires_at=claims["exp"], tenant_id=ids["tenant_id"], container_id=ids["container_id"],
+                         identities=_identities(claims))
 
 
 def principal_policy(keys_raw: str | None, issuer_raw: str | None,

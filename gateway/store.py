@@ -17,9 +17,9 @@ holds takes over the one row a provider sign-in made with the same admitted addr
 exactly one (its keys, rooms and bearers carry on); none makes a new account; more than one is
 refused until an operator links one (`python -m gateway.migrate link-account`). A provider bearer
 reaches the row its `sub` names, or the principal-made account its (issuer, subject) is linked to in
-`oidc_links`. A link is made once, 1:1 per issuer, the first time a bearer whose verified, admitted
-address is a principal-made account's recorded one arrives (the same address check a bearer must
-pass anyway); it is never moved.
+`oidc_links`. Only a Console principal that lists the account's identities makes a link
+(`link_identities`), 1:1 per issuer: a bearer never links itself, whatever address it carries, since
+two people can hold one address at different times, or at different providers.
 
 A room is one account's membership of one NIP-29 group: unique per (owner_sub, slug) and per
 (owner_sub, group_id). Two accounts of one gateway may both hold a group, the keeper that made
@@ -92,6 +92,9 @@ ROOMS_COPIED = ("id", "owner_sub", "slug", "group_id", "encrypted_keyring", "cre
 # address that may redeem it here; `redeemed_at` and `cancelled_at`, epoch seconds.
 ADDED_COLUMNS = {
     "users": {"account_id": "TEXT"},
+    # When the Console said this account is no longer a member (NULL for any other withdrawal): a
+    # principal it signed before then does not admit the account again.
+    "private_admissions": {"withdrawn_at": "REAL"},
     "rooms": {"role": "TEXT CHECK (role IS NULL OR role IN ('read-write', 'read-only', 'write-only'))"},
     "invites": {"role": "TEXT CHECK (role IS NULL OR role IN ('read-write', 'read-only', 'write-only'))",
                 "history": "TEXT CHECK (history IS NULL OR history IN ('all', 'from-now'))",
@@ -147,7 +150,7 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 );
 CREATE TABLE IF NOT EXISTS private_admissions (
     sub TEXT PRIMARY KEY, address TEXT, revision TEXT NOT NULL, changed_at REAL NOT NULL,
-    valid_after REAL NOT NULL, active INTEGER NOT NULL
+    valid_after REAL NOT NULL, active INTEGER NOT NULL, withdrawn_at REAL
 );
 CREATE TABLE IF NOT EXISTS private_sessions (
     id TEXT PRIMARY KEY, sub TEXT NOT NULL REFERENCES users(sub), expires_at INTEGER NOT NULL
@@ -407,7 +410,7 @@ class Store:
             return self._user(db.execute("SELECT * FROM users WHERE sub = ?", (sub,)).fetchone())
 
     def begin_admission(self, sub: str, address: str | None, revision: str, started: float,
-                        now: float, ttl: float) -> str | None:
+                        now: float, ttl: float, *, by_console: bool = False) -> str | None:
         """Record a callback's decision before provisioning can block. An older sign-in
         cannot undo a withdrawal or an address change. The admission of a subject that holds
         an account is never forgotten: its row carries the revocation cutoff (`valid_after`),
@@ -419,7 +422,10 @@ class Store:
         A cutoff starts at 0 only for a subject that holds no account yet. A subject that holds
         an account but no admission record (one a gateway that pruned withdrawals forgot, or
         one made while the gateway was public) starts at `now`: nothing says what it was
-        admitted with before, so no bearer issued before this sign-in is taken."""
+        admitted with before, so no bearer issued before this sign-in is taken.
+
+        `by_console`: the Console withdrew the account (`address` None). A principal signed before
+        `now` does not admit it again (`principal_stale`)."""
         with self._db(write=True) as db:
             db.execute("DELETE FROM private_admissions WHERE active = 0 AND changed_at < ? "
                        "AND sub NOT IN (SELECT sub FROM users)", (now - ttl,))
@@ -438,9 +444,12 @@ class Store:
             # Concurrent first logins for the same address may share a grant. After a
             # withdrawal or address change, a pending flow from the old grant cannot.
             valid_after = now if row or account or address is None else 0
+            # A later refusal for another reason does not lift the Console's withdrawal.
+            withdrawn = now if by_console else row["withdrawn_at"] if row and address is None else None
             db.execute("INSERT OR REPLACE INTO private_admissions "
-                       "(sub, address, revision, changed_at, valid_after, active) VALUES (?, ?, ?, ?, ?, 0)",
-                       (sub, address, revision, now, valid_after))
+                       "(sub, address, revision, changed_at, valid_after, active, withdrawn_at) "
+                       "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                       (sub, address, revision, now, valid_after, withdrawn))
             return revision
 
     def finish_admission(self, sub: str, revision: str, email: str, name: str | None,
@@ -523,40 +532,61 @@ class Store:
                 raise ValueError(f"the row {sub!r} is already Console account {held['account_id']!r}")
             db.execute("UPDATE users SET account_id = ? WHERE sub = ?", (account_id, sub))
 
-    def bearer_sub(self, issuer: str, subject: str, address: str | None, *, now: float, made_prefix: str) -> str | None:
+    def bearer_sub(self, issuer: str, subject: str, *, made_prefix: str) -> str | None:
         """The row a provider bearer for (`issuer`, `subject`) acts as: the account it is linked to;
-        else the row its own `sub` names; else, when `address` (its verified, admitted email) is the
-        recorded email of exactly one principal-made account (sub starting `made_prefix`) that no
-        subject of this issuer reaches yet, that account, linked now; else None. A subject of the
-        form `made_prefix…` names nothing: the provider cannot speak for a Console account."""
+        else the row its own `sub` names; else None. Reading links nothing (`link_identities` does). A
+        subject of the form `made_prefix…` names nothing: the provider cannot speak for a Console
+        account."""
         if subject.startswith(made_prefix):
             return None
-        with self._db(write=True) as db:
+        with self._db() as db:
             row = db.execute("SELECT sub FROM oidc_links WHERE issuer = ? AND subject = ?", (issuer, subject)).fetchone()
             if row is not None:
                 return row["sub"]
-            if db.execute("SELECT 1 FROM users WHERE sub = ?", (subject,)).fetchone() is not None:
-                return subject
-            if address is None:
-                return None
-            rows = db.execute(
-                "SELECT u.sub FROM users u WHERE substr(u.sub, 1, ?) = ? AND u.account_id IS NOT NULL "
-                "AND lower(u.email) = ? AND NOT EXISTS (SELECT 1 FROM oidc_links l WHERE l.issuer = ? AND l.sub = u.sub)",
-                (len(made_prefix), made_prefix, address, issuer)).fetchall()
-            if len(rows) != 1:
-                return None
-            db.execute("INSERT INTO oidc_links (issuer, subject, sub, linked_at) VALUES (?, ?, ?, ?)",
-                       (issuer, subject, rows[0]["sub"], int(now)))
-            return rows[0]["sub"]
+            return subject if db.execute("SELECT 1 FROM users WHERE sub = ?", (subject,)).fetchone() else None
 
-    def admit_principal(self, sub: str, address: str, revision: str, *, fresh: bool, now: float) -> str:
-        """A principal for the account `sub` vouched for `address`, which the allowlists admit. The
+    def link_identities(self, issuer: str, sub: str, subjects: list[str], *, now: float) -> str | None:
+        """The Console says `subjects` are all the identities of `issuer` the account `sub` holds: the
+        one its bearers reach it by, or None. A link that is still among them stays; any other is
+        taken away, one a bearer once made by address alone included, and the first subject listed is
+        linked instead, leaving whichever account it reached before (an identity belongs to one
+        account). A subject that names an account row of its own keeps reaching that row."""
+        with self._db(write=True) as db:
+            free = [s for s in subjects if db.execute("SELECT 1 FROM users WHERE sub = ?", (s,)).fetchone() is None]
+            row = db.execute("SELECT subject FROM oidc_links WHERE issuer = ? AND sub = ?", (issuer, sub)).fetchone()
+            held = None if row is None else row["subject"]
+            wanted = held if held in free else (free[0] if free else None)
+            if wanted != held:
+                db.execute("DELETE FROM oidc_links WHERE issuer = ? AND (sub = ? OR subject = ?)", (issuer, sub, wanted))
+                if wanted is not None:
+                    db.execute("INSERT INTO oidc_links (issuer, subject, sub, linked_at) VALUES (?, ?, ?, ?)",
+                               (issuer, wanted, sub, int(now)))
+            return wanted
+
+    @staticmethod
+    def _principal_stale(db: sqlite3.Connection, sub: str, issued_from: float) -> bool:
+        row = db.execute("SELECT withdrawn_at FROM private_admissions WHERE sub = ?", (sub,)).fetchone()
+        return row is not None and row["withdrawn_at"] is not None and issued_from <= row["withdrawn_at"]
+
+    def principal_stale(self, sub: str, issued_from: float) -> bool:
+        """Whether the Console withdrew the account `sub` at or after `issued_from`, the earliest
+        moment a principal may have been signed: that principal no longer speaks for it."""
+        with self._db() as db:
+            return self._principal_stale(db, sub, issued_from)
+
+    def admit_principal(self, sub: str, address: str, revision: str, *, fresh: bool, now: float,
+                        issued_from: float) -> str | None:
+        """A principal for the account `sub` vouched for `address`, which the allowlists admit: the
+        account's admission revision, or None for a principal the Console has since withdrawn
+        (`principal_stale`), which changes nothing. The
         same active admission at the same address changes nothing. Anything else records a new one,
         active at once (a principal is its own sign-in), with the account's revocation cutoff at
         `now`, so a provider bearer issued before the address changed is refused, unless the account
         was `fresh`ly made for this principal and held no admission before. Browser sessions of the
-        account (cookie sign-ins at a legacy origin) end with a change. Its revision."""
+        account (cookie sign-ins at a legacy origin) end with a change."""
         with self._db(write=True) as db:
+            if self._principal_stale(db, sub, issued_from):
+                return None
             row = db.execute("SELECT * FROM private_admissions WHERE sub = ?", (sub,)).fetchone()
             if row is not None and row["active"] and row["address"] == address:
                 db.execute("UPDATE users SET email = ? WHERE sub = ? AND (email IS NULL OR lower(email) != ?)",
