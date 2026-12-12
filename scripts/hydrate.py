@@ -504,6 +504,22 @@ def token_audience(value: Any, where: str) -> str:
     return value
 
 
+_MEMBER_KEY = re.compile(r"npub1[02-9ac-hj-np-z]{58}|[0-9a-f]{64}")
+
+
+def member_key(value: Any, where: str) -> str:
+    """A relay member's public key. What was given is never repeated: it may be a secret key."""
+    _require(str, value, where, "a public key")
+    if not _MEMBER_KEY.fullmatch(value):
+        raise ConfigError(f"{where} must be a public key: npub1… or 64 lowercase hex characters")
+    return value
+
+
+def member_keys(value: Any, where: str) -> list[str]:
+    _require(list, value, where, "a list of public keys, or [] for none")
+    return [member_key(item, where) for item in value]
+
+
 def campaign_slug(value: Any, where: str) -> str:
     _require(str, value, where, "a campaign slug")
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", value):
@@ -569,6 +585,8 @@ SCHEMA: dict[str, dict[str, Field]] = {
         "enabled": Field(boolean),
         "image": Field(pinned_image, identifying=True),
         "gateway_image": Field(optional(pinned_image), identifying=True),
+        "gateway_pubkey": Field(optional(member_key), identifying=True),
+        "relay_allowlist": Field(member_keys, identifying=True),
         "control_url": Field(https_origin, identifying=True),
         "control_keys": Field(public_keys, identifying=True),
         "control_audience": Field(token_audience, identifying=True),
@@ -672,6 +690,11 @@ def parse_config(raw: dict[str, Any], path: Path, targets: Iterable[str] | None 
     if not problems and "console" in cfg and cfg["console"]["principal_url"] and not cfg["relay"]["relay_path"]:
         problems.append("console.principal_url is set but relay_path is empty: only the hosted console of a relay "
                         "under a path asks its origin for a principal. Set relay_path, or principal_url = \"\"")
+    if not problems and "reconciler" in cfg and cfg["reconciler"]["enabled"] and cfg["reconciler"]["gateway_image"] \
+            and not cfg["reconciler"]["gateway_pubkey"]:
+        problems.append("reconciler.gateway_image is set but reconciler.gateway_pubkey is empty: the reconciler evicts "
+                        "every key that nothing vouches for, the gateway's own among them. Name the public key of its "
+                        "GATEWAY_NSEC")
     if not problems and "kubernetes" in cfg:
         k8s = cfg["kubernetes"]
         if quantity_value(k8s["memory_request"]) > quantity_value(k8s["memory_limit"]):
@@ -801,6 +824,11 @@ def reconciler_environment(cfg: Config, identity: str) -> dict[str, str]:
     }
     if rec["gateway_image"]:
         env["RELEASE_GATEWAY_IMAGE"] = rec["gateway_image"]
+    # Who stays on the relay beside the directory's keys and the keeper's.
+    if rec["gateway_pubkey"]:
+        env["GATEWAY_PUBKEY"] = rec["gateway_pubkey"]
+    if rec["relay_allowlist"]:
+        env["RELAY_ALLOWLIST"] = " ".join(rec["relay_allowlist"])
     if identity == "workload":
         env["AZURE_AUTHORITY_HOST"] = rec["authority_host"]
         env["AZURE_FEDERATED_TOKEN_FILE"] = f"{FEDERATED_TOKEN_DIR}/{FEDERATED_TOKEN}"

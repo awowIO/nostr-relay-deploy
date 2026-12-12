@@ -22,7 +22,8 @@ Every `POLL_SECONDS`:
    1. each listed room is created if it is new; keys the document no longer lists are revoked
       (`topic revoke`: the relay stops serving them the room and the room rotates to a new
       epoch), and role changes that take something away are applied;
-   2. keys that left the directory are revoked from every other room this keeper keeps, evicted
+   2. keys that left the directory, and every other key on the relay that is not the keeper's, the
+      gateway's or on the allowlist, are revoked from every other room this keeper keeps and evicted
       from the relay (`ncli relay members remove`), and every open invite code is revoked;
    3. keys the document lists are enrolled on the relay (`ncli relay members add`);
    4. each room admits its new keys and applies the role changes that give something
@@ -98,6 +99,8 @@ Because it shares the relay's pod, two things follow, and both are costs:
 | `KEEPER_HOME` | no | Default `STATE_DIR/keeper-home`. Point it at a tmpfs. |
 | `RELEASE_NCLI_IMAGE`, `RELEASE_RECONCILER_IMAGE` | yes | The images this data plane was deployed with, each pinned by digest. |
 | `RELEASE_GATEWAY_IMAGE` | no | The gateway image, where one runs. |
+| `GATEWAY_PUBKEY` | with `RELEASE_GATEWAY_IMAGE` | The public key of the gateway's `GATEWAY_NSEC`, `npub1…` or 64 hex: its key stays on the relay. |
+| `RELAY_ALLOWLIST` | no | Other public keys that stay on the relay though the directory does not list them (`npub1…` or 64 hex, separated by commas or spaces). See [The relay's members](#the-relays-members). |
 
 A value that is missing or malformed stops the process with a message naming every one.
 
@@ -198,10 +201,23 @@ line or address, and an error is a code: its words stay in the data plane's own 
 
 ## The relay's members
 
-The reconciler enrolls every key the document lists. It evicts a key only if a desired state
-listed it once and the current one does not: the keys it manages are the directory's. A key a
-person invited, the gateway's own member key and the keeper's key are on the relay and in no
-directory, and are left alone. They are counted in `observed.members.enrolled`.
+The reconciler enrolls every key the document lists, and evicts every other key but these:
+
+- the keeper's own;
+- `GATEWAY_PUBKEY`, the gateway's own member key;
+- `RELAY_ALLOWLIST`, whoever else this data plane's operator names.
+
+The last two are set here, in the data plane: the control plane can neither add to them nor take from
+them. A key no directory ever listed is evicted like one that left it. A member can let a second key in
+with an invite, and that key could mint the code that brings a removed person back. Each eviction is a
+`relay.evict` in the receipt, and the log names the keys nothing vouched for.
+
+So an invite alone no longer keeps anyone on the relay: a guest's key stays from one poll to the next
+only once the directory or the allowlist names it. **That includes the keys a gateway makes for the
+accounts it hosts.** Where a gateway runs beside the reconciler, the directory must list those keys, or
+their accounts stop working at the next poll. Before the first pass on a relay that already has
+members, compare `ncli relay members list` with the directory, and list in `RELAY_ALLOWLIST` whoever is
+to stay.
 
 When a key is evicted, **every open invite code is revoked**, not only the ones that key
 minted: `ncli relay invites list` names no minter, so the relay cannot say whose a code is, and

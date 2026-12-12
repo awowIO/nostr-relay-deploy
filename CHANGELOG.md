@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Tool scopes, a breaking change for MCP clients.** A bearer on `/mcp` and `/tools/*` runs only the
+  tools of the scopes it was granted: `crosswire.read`, `crosswire.post`, `crosswire.invite`. They are
+  advertised in the RFC 9728 metadata and the OpenAPI document, and a call outside them is 403
+  `insufficient_scope`. Let the provider grant them before deploying this gateway, then authorize
+  clients again; `LEGACY_UNSCOPED_CLIENTS` lists client ids that keep every tool meanwhile.
+- **A bearer no longer links itself to a Console account by its email address.** Only the account's own
+  principal does, with the new optional claim `identities`; have the Console send it before deploying
+  this gateway, or no new MCP client reaches an account a principal made. Links already made stay
+  until a principal that carries the claim says otherwise.
+- `CONSOLE_MEMBERSHIP_URL` and `CONSOLE_MEMBERSHIP_TOKEN_FILE` hold every bearer to company membership:
+  the Console's yes is kept for at most 300 seconds, its no withdraws the account, and no answer past
+  that is 503. `POST /api/membership/withdraw` lets the Console end an account at once. Without them a
+  gateway asks nobody, as before.
+- The tenant edge's attestation must name the request's `host`, live at most 5 seconds and carry a
+  `policy_version` that is a whole number no older than the newest one seen.
+- **The reconciler evicts every key on the relay that nothing vouches for**, not only one that left the
+  directory: what stays is the directory, the keeper, `GATEWAY_PUBKEY` (needed with
+  `RELEASE_GATEWAY_IMAGE`) and `RELAY_ALLOWLIST`. A `[reconciler]` section gains `gateway_pubkey` and
+  `relay_allowlist`. Read "The relay's members" in `reconciler/README.md` before upgrading: a gateway's
+  hosted accounts must be in the directory.
 - The reconciler proves its identity a third way, `IDENTITY_MODE=token_file`: the pod's projected
   service account token at `TOKEN_FILE`, presented as it is to a control plane that verifies it
   against the cluster's own OIDC issuer (a K3s spoke), with no Azure client id or Entra token host.

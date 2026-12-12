@@ -18,6 +18,7 @@ from pathlib import Path
 
 import hydrate
 import pytest
+from nostr_mailbox import bech32, secp256k1
 
 from reconciler import config
 
@@ -25,7 +26,9 @@ REPO = Path(__file__).resolve().parents[2]
 IMAGE = "registry.example.com/crosswire-reconciler@sha256:" + "5e" * 32
 GATEWAY = "registry.example.com/crosswire-gateway@sha256:" + "6a" * 32
 CONTROL_KEY = "c3" * 32
-SETTINGS = {"enabled": True, "image": IMAGE, "gateway_image": GATEWAY, "control_url": "https://control.example.com",
+GATEWAY_KEY, GUEST_KEY = (secp256k1.pubkey_gen(bytes([n]) * 32).hex() for n in (1, 2))
+SETTINGS = {"enabled": True, "image": IMAGE, "gateway_image": GATEWAY, "gateway_pubkey": bech32.npub(GATEWAY_KEY),
+            "relay_allowlist": [GUEST_KEY], "control_url": "https://control.example.com",
             "control_keys": [CONTROL_KEY, "d4" * 32], "control_audience": "api://crosswire-control",
             "authority_host": "https://login.example.com", "tenant_id": "11111111-2222-3333-4444-555555555555",
             "relay_id": "relay-example", "identity_client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -116,6 +119,7 @@ def test_kubernetes_runs_the_reconciler_as_a_second_container_of_the_relays_pod(
     assert env["NCLI_NIP11_URL"] == "wss://relay.example.com/wire", "the admin CLI names the relay as the relay does"
     assert settings.running_images == {"ncli": hydrate.NCLI_IMAGE.rpartition("@")[2], "reconciler": "sha256:" + "5e" * 32,
                                        "gateway": "sha256:" + "6a" * 32}
+    assert (settings.gateway_pubkey, settings.relay_allowlist) == (GATEWAY_KEY, {GUEST_KEY})
     assert (settings.poll_seconds, settings.limit_window_s, settings.campaign) == (45, 60, "acme")
     assert str(settings.state_dir) == "/app/ncli/data/reconciler" and str(settings.keeper_home) == "/run/crosswire-keeper"
 
@@ -187,6 +191,12 @@ def test_a_reconciler_section_is_checked_in_full():
     assert "reconciler.relay_id must be" in refusal(relay_id="../other")
     assert "reconciler.poll_seconds must be a positive integer" in refusal(poll_seconds=0)
     assert "reconciler.enabled must be true or false" in refusal(enabled="yes")
+    assert "reconciler.gateway_pubkey is empty" in refusal(gateway_pubkey="")
+    assert configured({**SETTINGS, "gateway_image": "", "gateway_pubkey": "", "relay_allowlist": []})
+    pasted = bech32.encode(bech32.NSEC, bytes([1]) * 32)
+    for change in ({"gateway_pubkey": pasted}, {"relay_allowlist": [GUEST_KEY, pasted]}):
+        said = refusal(**change)
+        assert "must be a public key" in said and pasted not in said, "a secret key pasted by mistake is not repeated"
     assert "unknown key 'command' at the [reconciler]" in refusal(command="sh -c …")
     raw = example()
     del raw["reconciler"]["relay_id"]

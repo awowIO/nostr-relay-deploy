@@ -38,13 +38,17 @@ INGRESS_ATTESTATION_KEYS_FILE names (`listed_keys`: 64-hex or PEM public keys), 
 Secret or ConfigMap. Every request except GET /healthz must then carry exactly one
 `X-Ingress-Attestation` header: a JWT the edge signed with Ed25519 (`alg: EdDSA`) whose claims are
 - `aud`: the origin the edge routed the request to, one string, equal to the request's own origin;
-- `exp` and `iat`, checked with one second of leeway (the edge sets the lifetime; one request is
-  enough);
-- `tenant_id`, `container_id` and `policy_version`: ids, each a non-empty string or an integer,
-  compared as text (`id_text`: the integer 12 and the string "12" are one id), because the edge
-  signs one attestation for the Console, which reads integers, and for this gateway;
+- `exp` and `iat`, whole seconds checked with one second of leeway, and at most ATTESTATION_MAX_S
+  apart: an attestation is for one request, and one that lives longer is refused;
+- `host`, the request's own host, always present;
+- `tenant_id` and `container_id`: ids, each a non-empty string or an integer, compared as text
+  (`id_text`: the integer 12 and the string "12" are one id), because the edge signs one attestation
+  for the Console, which reads integers, and for this gateway;
 - `container_id` equal to TENANT_CONTAINER_ID: the company container this gateway serves;
-- `host`, when present, the request's own host;
+- `policy_version`, a whole number of 0 or more (or its decimal digits), never below the highest one
+  this process has seen for the company: an edge still enforcing the policy from before a change
+  classified this request under that one. The highest is kept in memory alone, so a policy store
+  restored to an older version needs a restart of the gateway, and no repair of its database;
 - `transport`, how the request reached the edge, one of `public` (public :443), `network`
   (public :443 from an allowlisted source network or with a managed client certificate), or a
   private transport bound to the company: `private` (the Console's name for any of them),
@@ -61,8 +65,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -103,6 +108,9 @@ POLICIES = {
 }
 TRANSPORTS = frozenset().union(*POLICIES.values())
 ID_CLAIMS = ("tenant_id", "container_id", "policy_version")
+# The longest an attestation may live (`exp - iat`), in seconds: the cap the Console holds the same
+# attestation to. The edge signs one per request, so a longer-lived one is not the edge's.
+ATTESTATION_MAX_S = 5
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}")
 # A PEM block (RFC 7468): its label, and everything to the END line that closes it.
 _PEM = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.DOTALL)
@@ -311,17 +319,33 @@ class Refused(Exception):
         self.code, self.message, self.status = code, message, status
 
 
+class _Highest:
+    """The highest policy version attested so far. `admits` is one step: two requests at once cannot
+    both pass on either side of a newer one."""
+
+    def __init__(self):
+        self._lock, self.value = threading.Lock(), 0
+
+    def admits(self, version: int) -> bool:
+        with self._lock:
+            if version < self.value:
+                return False
+            self.value = version
+            return True
+
+
 @dataclass(frozen=True)
 class IngressPolicy:
     """What a tenant edge's attestation must say for a request to reach this gateway."""
     keys: tuple[Ed25519PublicKey, ...]
     policy: str
     container_id: str
+    highest: _Highest = field(default_factory=_Highest, compare=False)
 
     def __repr__(self) -> str:
         return f"IngressPolicy(keys={len(self.keys)}, policy={self.policy!r}, container_id={self.container_id!r})"
 
-    def verify(self, token: str, *, origin: str, leeway: float, host: str | None = None) -> dict:
+    def verify(self, token: str, *, origin: str, leeway: float, host: str) -> dict:
         """The attestation's claims, ids as text, when it admits a request for `origin`, else Refused."""
         try:
             claims = eddsa_claims(token, self.keys, leeway=leeway, keys_env=KEYS_ENV, audience=origin,
@@ -331,6 +355,13 @@ class IngressPolicy:
         if claims["aud"] != origin:
             raise Refused("ingress_unattested", "The ingress attestation must name this request's origin alone "
                           "in `aud`.", status=403)
+        issued, expires = claims["iat"], claims["exp"]
+        if not all(isinstance(at, int) and not isinstance(at, bool) for at in (issued, expires)):
+            raise Refused("ingress_unattested", "The ingress attestation's iat and exp are not whole seconds.",
+                          status=403)
+        if expires - issued > ATTESTATION_MAX_S:
+            raise Refused("ingress_unattested", f"The ingress attestation lives {expires - issued} s, over the "
+                          f"{ATTESTATION_MAX_S} s one request's may.", status=403)
         for name in ID_CLAIMS:
             said = id_text(claims.get(name))
             if said is None:
@@ -339,12 +370,20 @@ class IngressPolicy:
             claims[name] = said
         if not isinstance(claims.get("transport"), str) or not claims["transport"]:
             raise Refused("ingress_unattested", "The ingress attestation carries no `transport`.", status=403)
-        if host is not None and "host" in claims and claims["host"] != host:
-            raise Refused("ingress_unattested", "The ingress attestation is for another host than this request's.",
-                          status=403)
+        if claims.get("host") != host:
+            raise Refused("ingress_unattested", "The ingress attestation does not name this request's host in "
+                          "`host`.", status=403)
         if claims["container_id"] != self.container_id:
             raise Refused("wrong_container", "The ingress attestation is for another company container than "
                           "the one this gateway serves.", status=403)
+        if not claims["policy_version"].isdigit():
+            raise Refused("ingress_unattested", "The ingress attestation's `policy_version` is not a whole number of "
+                          "0 or more.", status=403)
+        # Signed, live and for this company, so its version counts, whatever the transport it attests.
+        if not self.highest.admits(int(claims["policy_version"])):
+            raise Refused("ingress_unattested", f"The ingress attestation is under policy version "
+                          f"{claims['policy_version']}, older than {self.highest.value}, which this gateway has "
+                          "already seen.", status=403)
         if claims["transport"] not in POLICIES[self.policy]:
             raise Refused("transport_not_permitted", f"This company's access policy ({self.policy}) does not "
                           f"admit requests that arrive over {claims['transport']!r}.", status=403)

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from nostr_mailbox import bech32
+
 # How the reconciler proves who it is to the control plane (IDENTITY_MODE): AKS Workload Identity, an
 # Azure VM's metadata service, or a projected service account token presented as it is, which the
 # control plane verifies against the cluster's own OIDC issuer (a K3s spoke). AZURE_IDENTITY, the older
@@ -60,6 +62,17 @@ def _origin(value: str, name: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def _pubkeys(value: str, name: str) -> frozenset[str]:
+    """Relay member keys, npub1… or 64 hex, separated by commas or whitespace, as hex."""
+    keys = set()
+    for item in value.replace(",", " ").split():
+        try:
+            keys.add(bech32.pubkey_hex(item))
+        except bech32.Bech32Error as exc:
+            raise ConfigError(f"{name} must list public keys, npub1… or 64 hex characters each: {exc}") from exc
+    return frozenset(keys)
+
+
 @dataclass(frozen=True)
 class Settings:
     control_url: str                    # the control plane's origin
@@ -84,6 +97,9 @@ class Settings:
     relay_timeout_s: float | None       # None: nostr-mailbox's own wait
     running_images: dict[str, str]      # component -> the digest this data plane was deployed with
     token_file: Path | None = None      # token_file: the projected service account token, for CONTROL_AUDIENCE
+    # The keys that stay on the relay beside the directory's and the keeper's; every other is evicted.
+    gateway_pubkey: str | None = None   # the gateway's own member key, where one runs
+    relay_allowlist: frozenset[str] = frozenset()       # whoever else this data plane's operator names
 
     @property
     def desired_state_url(self) -> str:
@@ -195,6 +211,19 @@ def load(env: Mapping[str, str]) -> Settings:
             except ConfigError as exc:
                 problems.append(str(exc))
 
+    kept: dict[str, frozenset[str]] = {}
+    for name in ("GATEWAY_PUBKEY", "RELAY_ALLOWLIST"):
+        kept[name] = frozenset()
+        try:
+            kept[name] = _pubkeys(env.get(name, ""), name)
+        except ConfigError as exc:
+            problems.append(str(exc))
+    if len(kept["GATEWAY_PUBKEY"]) > 1:
+        problems.append("GATEWAY_PUBKEY must be one key, the gateway's own. Others belong in RELAY_ALLOWLIST")
+    elif "gateway" in running and not env.get("GATEWAY_PUBKEY", "").strip():
+        problems.append("GATEWAY_PUBKEY is not set, and RELEASE_GATEWAY_IMAGE says a gateway runs here: name the public "
+                        "key of its GATEWAY_NSEC, or the reconciler would evict it from the relay")
+
     state_dir = Path(env.get("STATE_DIR", "").strip() or "/var/lib/crosswire-reconciler")
     keeper_home = Path(env.get("KEEPER_HOME", "").strip() or state_dir / "keeper-home")
     for name, path in (("STATE_DIR", state_dir), ("KEEPER_HOME", keeper_home)):
@@ -212,7 +241,8 @@ def load(env: Mapping[str, str]) -> Settings:
         campaign=checked("CAMPAIGN", _CAMPAIGN, "a campaign slug", optional=True) or "crosswire",
         state_dir=state_dir, keeper_home=keeper_home, poll_seconds=int(poll) if poll.isdigit() and poll.isascii() else 0,
         limit_window_s=int(window) if window.isdigit() and window.isascii() else 0,
-        relay_timeout_s=relay_timeout, running_images=running, token_file=service_token)
+        relay_timeout_s=relay_timeout, running_images=running, token_file=service_token,
+        gateway_pubkey=next(iter(kept["GATEWAY_PUBKEY"]), None), relay_allowlist=kept["RELAY_ALLOWLIST"])
     if problems:
         raise ConfigError("the reconciler's environment is not complete:\n  - " + "\n  - ".join(problems))
     return settings

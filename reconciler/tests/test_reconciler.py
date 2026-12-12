@@ -552,6 +552,19 @@ def test_the_settings_name_everything_that_is_missing_or_malformed(plane, tmp_pa
         assert named in said, named
     with pytest.raises(config.ConfigError, match="AZURE_FEDERATED_TOKEN_FILE is not set"):
         config.load({**env, "AZURE_IDENTITY": "workload"})
+    # Who stays on the relay: a gateway that runs here must be named, or it would be evicted.
+    assert (settings.gateway_pubkey, settings.relay_allowlist) == (None, frozenset())
+    ours = {**env, "RELEASE_GATEWAY_IMAGE": RECONCILER_IMAGE}
+    with pytest.raises(config.ConfigError, match="GATEWAY_PUBKEY is not set, and RELEASE_GATEWAY_IMAGE"):
+        config.load(ours)
+    key = secp256k1.pubkey_gen(secp256k1.generate_secret()).hex()
+    assert config.load({**ours, "GATEWAY_PUBKEY": key}).gateway_pubkey == key
+    with pytest.raises(config.ConfigError, match="GATEWAY_PUBKEY must be one key"):
+        config.load({**ours, "GATEWAY_PUBKEY": f"{key} {'ab' * 32}"})
+    pasted = bech32.encode(bech32.NSEC, secp256k1.generate_secret())
+    with pytest.raises(config.ConfigError, match="RELAY_ALLOWLIST must list public keys") as refused:
+        config.load({**env, "RELAY_ALLOWLIST": pasted})
+    assert pasted not in str(refused.value), "a secret key pasted by mistake is not repeated"
 
 
 # ========================================================================== azure identity
@@ -786,7 +799,7 @@ def test_a_key_that_leaves_a_room_is_revoked_at_once_and_the_room_rotates(world,
 
 
 def test_a_key_that_leaves_the_directory_leaves_every_room_and_the_relay_with_the_open_invites(world, relay):
-    alice, bob, guest = world.member("alice"), world.member("bob"), world.member("guest")
+    alice, bob = world.member("alice"), world.member("bob")
     world.apply([alice, bob], [room("eng", {alice: "read-write", bob: "read-write"}),
                                room("ops", {alice: "read-only", bob: "read-write"})])
     # A room the directory stops listing keeps its members, and is still this keeper's.
@@ -794,8 +807,6 @@ def test_a_key_that_leaves_the_directory_leaves_every_room_and_the_relay_with_th
     assert receipt["audit"] == [] and receipt["observed"]["unlisted_rooms"] == 1
     assert world.keeper.roles("ops") == {alice.pubkey: "read-only", bob.pubkey: "read-write"}
 
-    # A key a person invited is on the relay and in no directory: it is nobody's to evict.
-    relay.add_member(guest.pubkey)
     # Bob minted an invite before he left; ncli keeps no record of who minted which code.
     info = fetch_info(relay.url)
     with RelayClient(relay.url, bob.signer(), timeout_s=10, auth_url=RELAY_PUBLIC) as client:
@@ -810,9 +821,9 @@ def test_a_key_that_leaves_the_directory_leaves_every_room_and_the_relay_with_th
     assert receipt["audit"][-1]["count"] == 2
     assert world.keeper.epoch("eng") > eng and world.keeper.epoch("ops") > ops, "every room it was in rotated"
     assert world.keeper.roles("ops") == {alice.pubkey: "read-only"}
-    assert relay.members == {world.keeper.pubkey, alice.pubkey, guest.pubkey}
+    assert relay.members == {world.keeper.pubkey, alice.pubkey}
     assert relay._invites.get(kept, 0) == 0 and relay._invites.get(spare, 0) == 0, "no code he may hold still admits"
-    assert receipt["observed"]["members"] == {"enrolled": 3, "managed": 1}
+    assert receipt["observed"]["members"] == {"enrolled": 2, "managed": 1}
     state = world.state()
     assert bob.pubkey not in state.managed_members and not state.revoke_invites
     # With a fresh key and his old code he is refused.
@@ -821,6 +832,51 @@ def test_a_key_that_leaves_the_directory_leaves_every_room_and_the_relay_with_th
             pytest.raises(Exception, match="restricted"):
         client.join(kept)
     assert world.run()["audit"] == []
+
+
+def test_a_key_nothing_vouches_for_is_evicted_so_a_removed_member_has_nobody_to_let_them_back_in(
+        plane, tmp_path, relay):
+    """The second key of a removed person: enrolled with an invite, listed by no directory, and able
+    to mint the code that brings them back. The directory, the keeper, GATEWAY_PUBKEY and
+    RELAY_ALLOWLIST say who stays; every other key leaves every room and the relay."""
+    gateway, guest = (secp256k1.pubkey_gen(secp256k1.generate_secret()).hex() for _ in range(2))
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=bech32.npub(gateway),
+                  RELAY_ALLOWLIST=f"{guest}, {bech32.npub(guest)}")
+    for key in (gateway, guest):
+        relay.add_member(key)
+    alice, bob, second = world.member("alice"), world.member("bob"), world.member("bobs-second-key")
+    eng = room("eng", {alice: "read-write", bob: "read-write"})
+    receipt = world.apply([alice, bob], [eng])
+    assert receipt["status"] == "applied" and "relay.evict" not in [record["action"] for record in receipt["audit"]]
+    assert receipt["observed"]["members"] == {"enrolled": 5, "managed": 2}
+
+    relay_key = fetch_info(relay.url).self_pubkey
+    with RelayClient(relay.url, bob.signer(), timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+        code = client.request_invite(relay_pubkey=relay_key)["code"]
+    with RelayClient(relay.url, second.signer(), timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+        client.join(code)
+        spare = client.request_invite(relay_pubkey=relay_key)["code"]
+    assert second.pubkey in relay.members
+
+    receipt = world.apply([alice], [room("eng", {alice: "read-write"})])
+    assert receipt["status"] == "applied", receipt["errors"]
+    assert sorted(record[2] for record in actions(receipt) if record[0] == "relay.evict") == sorted(
+        [bob.pubkey, second.pubkey])
+    assert relay.members == {world.keeper.pubkey, alice.pubkey, gateway, guest}
+    assert relay._invites.get(spare, 0) == 0
+    with RelayClient(relay.url, bob.signer(), timeout_s=10, auth_url=RELAY_PUBLIC) as client, \
+            pytest.raises(Exception, match="restricted"):
+        client.join(spare)
+    assert world.run()["audit"] == [], "and the next pass finds nothing to do"
+
+    # A key let in later, with no one leaving, goes at the next pass as well; so do the open codes.
+    relay.add_member(second.pubkey)
+    receipt = world.run()
+    assert actions(receipt) == [("relay.evict", None, second.pubkey, None), ("relay.invites_revoked", None, None, None)]
+    # Nothing is evicted on a document that is refused.
+    relay.add_member(second.pubkey)
+    plane.publish(desired(world.generation + 1, [alice], now=time.time() - 3600))
+    assert world.run()["status"] == "refused" and second.pubkey in relay.members
 
 
 def test_nothing_changes_without_a_valid_document(world, relay):

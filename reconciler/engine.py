@@ -6,8 +6,11 @@
     3. Compare it with what the relay holds, and apply the difference, removals first:
          a. each listed room: created if it is new; keys the document no longer lists are
             revoked (the room rotates), and roles that take something away are applied;
-         b. keys that left the directory are revoked from every other room this keeper keeps,
-            then evicted from the relay, and every open invite code is revoked;
+         b. every key on the relay that is neither in the directory, nor the keeper's, nor the
+            gateway's, nor on this data plane's own allowlist is revoked from every other room this
+            keeper keeps, then evicted from the relay, and every open invite code is revoked. A key
+            the directory never listed goes like one that left it: a person who is removed may have
+            let a second key in with an invite;
          c. keys the document lists are enrolled on the relay;
          d. each listed room admits its new keys and applies the roles that give something.
             A sealed room does that only for a key one of its pinned owners approved.
@@ -239,7 +242,16 @@ class Reconciler:
             run.throttled, run.throttled_at = True, state.resume_room
             run.error("rate_limited")
         wanted = set(desired.members)
-        leaving = state.managed_members - wanted    # keys the directory listed once and lists no more
+        kept = {self.keeper.pubkey, *self.settings.relay_allowlist}
+        if self.settings.gateway_pubkey is not None:
+            kept.add(self.settings.gateway_pubkey)
+        # Keys the directory listed once and lists no more, whether or not they are still on the relay
+        # (they leave every room), and every other key on it that nothing here vouches for.
+        leaving = (state.managed_members | members) - wanted - kept
+        strangers = sorted((leaving & members) - state.managed_members)
+        if strangers:
+            log.warning("evicting %d key(s) that are on the relay and in no directory, and are not the keeper's, the "
+                        "gateway's (GATEWAY_PUBKEY) or on RELAY_ALLOWLIST: %s", len(strangers), ", ".join(strangers))
         rooms = list(desired.rooms)
         start = next((index for index, room in enumerate(rooms) if room.id == state.resume_room), 0)
         rooms = rooms[start:] + rooms[:start]       # where the last pass was rate-limited, if it was
@@ -442,10 +454,10 @@ class Reconciler:
             "release": {"images": dict(self.settings.running_images), "ncli_version": _version(info),
                         "gates": {gate: getattr(info, gate) for gate in contract.GATES}},
             "drift": drift(run.desired, self.settings.running_images, info),
-            # `enrolled` is every key on the relay, the keeper's and any a person invited
+            # `enrolled` is every key on the relay, the keeper's, the gateway's and the allowlist's
             # included; `managed` is how many of them the directory lists.
             "members": {} if members is None else {"enrolled": len(members),
-                                                    "managed": len(members & state.managed_members)},
+                                                    "managed": len(members & set(run.desired.members))},
             "rooms": rooms,
             "unlisted_rooms": len(state.rooms - {room.id for room in run.desired.rooms}),
             "store": {"total_bytes": usage.total, "used_bytes": usage.used},

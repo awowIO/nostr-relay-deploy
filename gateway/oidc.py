@@ -19,6 +19,13 @@ under, and nothing else, and on a private gateway `<base>/mcp` alone, with `iat`
 required (its revocation cutoff reads it). A JWKS that cannot be fetched is an outage, not a
 bad token: it propagates as `PyJWKClientConnectionError` and is never answered with a 401.
 
+What a client may do here is what its access token was granted: TOOL_SCOPES, read from `scope` (RFC
+9068, space-separated) and `scp` (Hydra's list). The gateway advertises them and holds each tool to
+one (gateway/mcp_bridge.py); the provider must know them, let its MCP clients register for them, and
+put the granted ones in the token. A token that carries none of them runs no tool, unless its
+`client_id` is one LEGACY_UNSCOPED_CLIENTS lists: a client from before the scopes, which keeps every
+tool until it is granted some.
+
 `email` and `email_verified` are read as a pair, from the same set of claims: the top level, or
 for an access token that names no email at the top level, Hydra's `ext`. A verified flag in one
 set never vouches for an address in the other. Only the JSON value true counts as verified."""
@@ -43,7 +50,16 @@ from .config import Settings
 # whose key would be public.
 ALGORITHMS = ["RS256", "ES256"]
 BROWSER_SCOPE = "openid email profile"
-SCOPES_SUPPORTED = ["openid", "email", "profile", "offline_access"]
+SCOPE_READ, SCOPE_POST, SCOPE_INVITE = "crosswire.read", "crosswire.post", "crosswire.invite"
+# What each lets a client do, as the provider's consent page and the OpenAPI document may say it.
+TOOL_SCOPES = {
+    SCOPE_READ: "Read your rooms, their messages and their boards",
+    SCOPE_POST: "Post messages, acknowledgements and board entries as you",
+    SCOPE_INVITE: "Invite people into your rooms, and join rooms as you",
+}
+# Who the person is, and a refresh token: what every client needs to be admitted at all.
+IDENTITY_SCOPES = ["openid", "email", "profile", "offline_access"]
+SCOPES_SUPPORTED = [*IDENTITY_SCOPES, *TOOL_SCOPES]
 # JWT times (`iat`, `nbf`, `exp`) are whole seconds (RFC 7519 NumericDate, as Hydra writes
 # them), and PyJWT compares them with a fractional `now`. With no leeway, an issuer whose clock
 # runs a few milliseconds ahead of this one stamps a token it mints early in a second with an
@@ -66,6 +82,7 @@ class Claims:
     expires_at: int
     email_verified: bool = False
     issued_at: int | None = None
+    scopes: frozenset[str] = frozenset()        # of TOOL_SCOPES, for an access token
 
 
 def _b64url(raw: bytes) -> str:
@@ -83,8 +100,9 @@ def authorize_url(settings: Settings, *, base: str, state: str, nonce: str, chal
     `base`. It asks for exactly one audience, `<base>/mcp`: Hydra's `audience` and RFC
     8707's `resource` name the same resource, the one that origin's RFC 9728 metadata
     advertises. An issuer that grants one audience per authorization refuses a request naming
-    two at its consent step (400 `invalid_target`), and the person never comes back. The gateway reads only the ID token of this sign-in; the
-    access token beside it is one `Verifier.access_token` would admit at /mcp."""
+    two at its consent step (400 `invalid_target`), and the person never comes back. The gateway
+    reads only the ID token of this sign-in; the access token beside it carries no tool scope, so it
+    runs no tool at /mcp."""
     query = urlencode({
         "response_type": "code", "client_id": settings.oidc_client_id,
         "redirect_uri": settings.redirect_uri_at(base), "scope": BROWSER_SCOPE, "state": state, "nonce": nonce,
@@ -148,6 +166,19 @@ def _access_email(claims: dict, ext: dict) -> tuple[str | None, bool]:
     return email, verified
 
 
+def _scopes(claims: dict) -> frozenset[str]:
+    """Every scope an access token says it was granted, in `scope` and `scp` alike; a claim of
+    another shape is InvalidTokenError, never read as none or as all."""
+    said: set[str] = set()
+    for name in ("scope", "scp"):
+        value = claims.get(name)
+        listed = value.split() if isinstance(value, str) else [] if value is None else value
+        if not isinstance(listed, list) or not all(isinstance(one, str) for one in listed):
+            raise jwt.InvalidTokenError(f"the token's `{name}` is neither a string nor a list of strings")
+        said.update(listed)
+    return frozenset(said)
+
+
 class Verifier:
     """JWTs from OIDC_ISSUER. The JWKS is fetched by PyJWT's client and cached by `kid`."""
 
@@ -198,10 +229,13 @@ class Verifier:
         ext = claims.get("ext") if isinstance(claims.get("ext"), dict) else {}
         email, verified = _access_email(claims, ext)
         issued = claims.get("iat")
+        scopes = _scopes(claims).intersection(TOOL_SCOPES)
+        if not scopes and claims.get("client_id") in self.settings.legacy_unscoped_clients:
+            scopes = frozenset(TOOL_SCOPES)
         return Claims(sub=claims["sub"], email=email, name=_text(claims.get("name")) or _text(ext.get("name")),
                       expires_at=int(claims["exp"]), email_verified=verified,
                       issued_at=int(issued) if isinstance(issued, (int, float)) and not isinstance(issued, bool)
-                      else None)
+                      else None, scopes=scopes)
 
 
 class SessionCodec:
