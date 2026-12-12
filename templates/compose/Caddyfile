@@ -32,6 +32,7 @@
 # and a NIP-11 request reach the relay, never a browser's page load. The rest of the host,
 # `/` included, answers 404 here.
 {$RELAY_HOST} {
+	{{ caddy_hsts_block }}
 	{{ caddy_root_block }}
 
 	@upload {

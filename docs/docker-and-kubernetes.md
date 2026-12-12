@@ -4,6 +4,11 @@ Both targets run the digest-pinned ncli image as UID/GID 65532 with a read-only 
 filesystem. Each relay needs its own data store and signing key. Run examples from the
 repository root unless a step names another directory.
 
+On a dedicated host (`relay_path = ""`), Caddy and Traefik send
+`Strict-Transport-Security: max-age=31536000` on relay and console responses. Browsers
+remember HTTPS for this host for a year. This policy leaves subdomains alone. When the
+relay shares a host under a path, set HSTS at the edge that owns the whole host.
+
 ## Docker Compose and Caddy
 
 1. Prepare a host with Docker Engine, Compose v2 and OpenSSL. Set the relay hostname's
@@ -65,7 +70,8 @@ repository root unless a step names another directory.
 ## Kubernetes StatefulSet and Traefik
 
 1. Prepare a cluster with kubectl access, a provisioner for a ReadWriteOnce PVC,
-   Traefik's `IngressRoute` CRD, a `websecure` entry point and a working TLS resolver.
+   Traefik's `IngressRoute` and `Middleware` CRDs, a `websecure` entry point and either a
+   working TLS resolver or a provisioned certificate in Traefik's TLS store.
    Use a NetworkPolicy-capable CNI. For a fleet relay, give Traefik a private ingress
    reachable only through the cluster or VPN. All clients must trust its certificate.
 
@@ -77,6 +83,19 @@ repository root unless a step names another directory.
    named `<namespace>-backend` in the Traefik namespace, so each relay on a cluster, in
    a namespace of its own, keeps its own. The relay's namespace also gets a default-deny
    policy, so a pod added there later starts with no traffic at all.
+
+   Set `cert_resolver` to the Traefik resolver name, or explicitly set `cert_resolver = ""`
+   to render `tls: {}` when the cluster already provides the certificate. Verify the
+   certificate and chain for every advertised name, including aliases. An HTTPS redirect
+   requires a successful TLS handshake on the alias first. Configure alias routes and
+   certificates separately. The relay accepts only its configured host.
+
+   To keep an existing access policy on every route, set
+   `ingress_middlewares = ["response-headers", "access-gate"]` under `[kubernetes]`.
+   Create these Traefik Middleware resources in the relay namespace first. They run in
+   list order after the dedicated host's HSTS middleware and before any path rewrite
+   or blob cache override. The gate must handle WebSocket upgrades and signed requests.
+   Omit the list or use `[]` for no extra middleware.
 
    Set `web_console = true` to serve the Web Console at the root and both join paths: one
    page hydrate.py assembles from `templates/console/`, with its own script and style

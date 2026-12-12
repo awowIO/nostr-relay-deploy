@@ -39,6 +39,8 @@
 # Nothing here routes the rest of the host, `/` included; whatever else routes it
 # answers there.
 #
+# Dedicated hosts send HSTS on every route. For a shared host the owner sets HSTS.
+# Any ingress_middlewares run before the relay changes the path.
 # Rendered only with `kubernetes.ingress_enabled = true`. A relay without it has no route
 # on any Traefik entry point; its members dial the Service or its external IPs
 # (service.yaml).
@@ -59,7 +61,8 @@ spec:
       priority: {{ ingress_priority }}
       services: [{ name: {{ statefulset_name }}, port: 5500 }]
       {{ blob_middlewares_block }}
-  tls: { certResolver: {{ cert_resolver }} }
+  tls: {{ ingress_tls }}
+{{ hsts_middleware_block }}
 ---
 # A blob download's Cache-Control, set in place of the relay's own (above).
 apiVersion: traefik.io/v1alpha1
