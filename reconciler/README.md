@@ -23,8 +23,9 @@ Every `POLL_SECONDS`:
       (`topic revoke`: the relay stops serving them the room and the room rotates to a new
       epoch), and role changes that take something away are applied;
    2. keys that left the directory, and every other key on the relay that is not the keeper's, the
-      gateway's or on the allowlist, are revoked from every other room this keeper keeps and evicted
-      from the relay (`ncli relay members remove`), and every open invite code is revoked;
+      gateway's, on the gateway's hosted roster or on the allowlist, are revoked from every other
+      room this keeper keeps and evicted from the relay (`ncli relay members remove`), and every
+      open invite code is revoked;
    3. keys the document lists are enrolled on the relay (`ncli relay members add`);
    4. each room admits its new keys and applies the role changes that give something
       (`topic approve`). A sealed room does that only for a key one of its owners approved.
@@ -99,7 +100,7 @@ Because it shares the relay's pod, two things follow, and both are costs:
 | `KEEPER_HOME` | no | Default `STATE_DIR/keeper-home`. Point it at a tmpfs. |
 | `RELEASE_NCLI_IMAGE`, `RELEASE_RECONCILER_IMAGE` | yes | The images this data plane was deployed with, each pinned by digest. |
 | `RELEASE_GATEWAY_IMAGE` | no | The gateway image, where one runs. |
-| `GATEWAY_PUBKEY` | with `RELEASE_GATEWAY_IMAGE` | The public key of the gateway's `GATEWAY_NSEC`, `npub1…` or 64 hex: its key stays on the relay. |
+| `GATEWAY_PUBKEY` | with `RELEASE_GATEWAY_IMAGE` | The public key of the gateway's `GATEWAY_NSEC`, `npub1…` or 64 hex: its key stays on the relay, and so do the keys on the hosted roster it signs. See [The relay's members](#the-relays-members). |
 | `RELAY_ALLOWLIST` | no | Other public keys that stay on the relay though the directory does not list them (`npub1…` or 64 hex, separated by commas or spaces). See [The relay's members](#the-relays-members). |
 
 A value that is missing or malformed stops the process with a message naming every one.
@@ -192,7 +193,7 @@ A room that leaves the document is left as it is. To empty a room, list it with 
 | `status` | `applied`, `partial` (something failed or waits; `errors` says what) or `refused`. |
 | `sent_at` | Unix seconds. |
 | `refusal` | `{}`, or `{ "code": … }` when refused: `malformed`, `unsupported_schema`, `bad_signature`, `unpinned_key`, `wrong_tenant`, `wrong_relay`, `stale_generation`, `generation_reused`, `expired`. |
-| `observed` | `{}` when refused or the relay did not answer. Otherwise `release` (the image digests this data plane was deployed with, the relay's NIP-11 `version` and both gates), `drift` (`[{ field, desired, observed }]`), `members` (`enrolled`: every key on the relay; `managed`: how many the directory lists), `rooms` (`[{ id, admission, epoch, members, pending, owners }]`), `unlisted_rooms` and `store` (`total_bytes`, `used_bytes` of the volume). |
+| `observed` | `{}` when refused or the relay did not answer. Otherwise `release` (the image digests this data plane was deployed with, the relay's NIP-11 `version` and both gates), `drift` (`[{ field, desired, observed }]`), `members` (`enrolled`: every key on the relay; `managed`: how many the directory lists; `hosted`: how many the gateway's hosted roster lists), `rooms` (`[{ id, admission, epoch, members, pending, owners }]`), `unlisted_rooms` and `store` (`total_bytes`, `used_bytes` of the volume). |
 | `audit` | One record per change: `action`, `ordered_at` (the document's `issued_at`), `applied_at`, and where they apply `room`, `pubkey`, `role`, `epoch`, `count`. Actions: `relay.enroll`, `relay.evict`, `relay.invites_revoked`, `room.create`, `room.sealed`, `room.admit`, `room.role`, `room.remove`. |
 | `errors` | `[{ code, room?, pubkey? }]`: `relay_unreachable`, `admin_failed`, `keeper_failed`, `rate_limited`, `room_not_ours`, `approval_invalid`, `sealed_downgrade_refused`, `no_owner`. |
 
@@ -205,19 +206,48 @@ The reconciler enrolls every key the document lists, and evicts every other key 
 
 - the keeper's own;
 - `GATEWAY_PUBKEY`, the gateway's own member key;
+- the keys on that gateway's **hosted roster**: its own accounts in good standing;
 - `RELAY_ALLOWLIST`, whoever else this data plane's operator names.
 
-The last two are set here, in the data plane: the control plane can neither add to them nor take from
-them. A key no directory ever listed is evicted like one that left it. A member can let a second key in
-with an invite, and that key could mint the code that brings a removed person back. Each eviction is a
-`relay.evict` in the receipt, and the log names the keys nothing vouched for.
+`GATEWAY_PUBKEY` and `RELAY_ALLOWLIST` are set here, in the data plane: the control plane can neither
+add to them nor take from them. A key no directory ever listed is evicted like one that left it. A
+member can let a second key in with an invite, and that key could mint the code that brings a removed
+person back. Each eviction is a `relay.evict` in the receipt, and the log names the keys nothing
+vouched for.
 
 So an invite alone no longer keeps anyone on the relay: a guest's key stays from one poll to the next
-only once the directory or the allowlist names it. **That includes the keys a gateway makes for the
-accounts it hosts.** Where a gateway runs beside the reconciler, the directory must list those keys, or
-their accounts stop working at the next poll. Before the first pass on a relay that already has
-members, compare `ncli relay members list` with the directory, and list in `RELAY_ALLOWLIST` whoever is
-to stay.
+only once the directory, the gateway's roster or the allowlist names it. Before the first pass on a
+relay that already has members, compare `ncli relay members list` with the directory, and list in
+`RELAY_ALLOWLIST` whoever is to stay.
+
+### The gateway's hosted accounts
+
+A gateway makes a relay key of its own for each account it hosts, and no directory lists those keys.
+Run the gateway with `HOSTED_KEY_ROSTER=true` (gateway/README.md) and it says which they are, in one
+event on the relay itself, where the gateway and the keeper already are:
+
+| | |
+|---|---|
+| Kind | `30078` (NIP-78), addressable: the relay keeps the newest. |
+| `d` tag | `crosswire/hosted-keys` |
+| Author | The gateway's own key. The reconciler takes a roster from `GATEWAY_PUBKEY` and from no other key, with the event's signature checked. |
+| Content | `{"v": 1, "keys": ["<64 hex>", …]}`, the keys sorted. Anything else is not a roster, and nothing is taken from it. |
+
+The gateway lists an account's key before the relay enrolls it, and takes it off when the account's
+admission ends (a refused sign-in, an address the allowlists no longer admit, the Console's
+withdrawal) or its operator suspends it. The reconciler reads the roster at every pass and keeps
+exactly the keys on it: a key that left the roster is evicted at the next pass, like a key that left
+the directory. The reconciler enrolls none of them and gives them no room: enrolling is the
+gateway's own step. The roster names keys, never whose they are, and any member of the relay can
+read it.
+
+**Where `GATEWAY_PUBKEY` is set, a pass that reads no roster evicts no key the directory never
+listed.** It cannot tell a stranger from the gateway's accounts, so it holds all of them, logs how
+many, and reports `keeper_failed` with the gateway's key as its `pubkey`: for a gateway that has
+published none (it runs without `HOSTED_KEY_ROSTER=true`, or has not started), for an event that is
+not a roster, and while the relay rate-limits the keeper. A key the directory listed once and lists
+no more still leaves in that pass. So the order of an upgrade does not matter, and a gateway that
+is down evicts nobody: the relay keeps the roster it last published.
 
 When a key is evicted, **every open invite code is revoked**, not only the ones that key
 minted: `ncli relay invites list` names no minter, so the relay cannot say whose a code is, and

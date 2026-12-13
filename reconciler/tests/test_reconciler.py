@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -47,8 +48,11 @@ from nostr_mailbox.loopback import LoopbackRelay
 from nostr_mailbox.profile import Trust
 from nostr_mailbox.relay import RelayClient, fetch_info
 
+from gateway import roster as gateway_roster
+from gateway.store import Sealer, Store
 from reconciler import __main__ as entry
 from reconciler import config, contract
+from reconciler import relay as reconciler_relay
 from reconciler.azure import TokenError, TokenSource
 from reconciler.contract import ContractError
 from reconciler.control import ControlError, ControlPlane
@@ -327,6 +331,40 @@ class World:
 
     def state(self) -> State:
         return State.load(self.settings.state_dir)
+
+
+class HostedGateway:
+    """The gateway's side of the hosted roster, as the gateway runs it: its own store (a SQLite
+    file), its accounts' relay keys, and gateway/roster.py's publisher signing as GATEWAY_NSEC on
+    the relay. What the reconciler reads is what the gateway really wrote."""
+
+    def __init__(self, tmp_path: Path, relay: LoopbackRelay):
+        self.relay = relay
+        self.signer = LocalSigner(secp256k1.generate_secret())
+        self.pubkey = self.signer.pubkey
+        relay.add_member(self.pubkey)
+        self.store = Store(tmp_path / "gateway" / "gateway.db", Sealer(os.urandom(32)))
+        self.store.migrate()
+        self.roster = gateway_roster.HostedRoster(
+            self.store, self.signer, lambda key: RelayClient(relay.url, key, timeout_s=10, auth_url=RELAY_PUBLIC))
+
+    def account(self, sub: str) -> str:
+        """A new account, as a sign-in makes one: its key listed first, then enrolled on the relay."""
+        secret = secp256k1.generate_secret()
+        user = self.store.insert_user(sub, f"{sub}@acme.example", None, secret=secret,
+                                      pubkey=secp256k1.pubkey_gen(secret).hex(), campaign_key="ab" * 32,
+                                      now=time.time(), daily_limit=1000)
+        self.roster.publish()
+        self.relay.add_member(user.pubkey)
+        self.store.mark_joined(sub, time.time())
+        return user.pubkey
+
+    def withdraw(self, sub: str) -> None:
+        """The account's admission ends, as the Console's withdrawal ends it."""
+        now = time.time()
+        self.store.begin_admission(sub, None, f"withdrawn-{sub}", now, now, 600.0, by_console=True)
+        self.store.forget_membership(sub)
+        self.roster.publish()
 
 
 class BudgetedRelay(LoopbackRelay):
@@ -759,7 +797,7 @@ def test_the_first_pass_enrolls_the_directory_and_admits_each_key_in_its_role(wo
     assert [m["body"] for m in read["messages"]] == ["the directory put us here"], (posted, read)
 
     observed = receipt["observed"]
-    assert observed["members"] == {"enrolled": 4, "managed": 3}
+    assert observed["members"] == {"enrolled": 4, "managed": 3, "hosted": 0}
     assert observed["rooms"] == [{"id": "eng", "admission": "standard", "epoch": epoch, "members": 3, "pending": 0,
                                   "owners": 0}]
     assert observed["unlisted_rooms"] == 0 and observed["store"]["total_bytes"] >= observed["store"]["used_bytes"] > 0
@@ -823,7 +861,7 @@ def test_a_key_that_leaves_the_directory_leaves_every_room_and_the_relay_with_th
     assert world.keeper.roles("ops") == {alice.pubkey: "read-only"}
     assert relay.members == {world.keeper.pubkey, alice.pubkey}
     assert relay._invites.get(kept, 0) == 0 and relay._invites.get(spare, 0) == 0, "no code he may hold still admits"
-    assert receipt["observed"]["members"] == {"enrolled": 2, "managed": 1}
+    assert receipt["observed"]["members"] == {"enrolled": 2, "managed": 1, "hosted": 0}
     state = world.state()
     assert bob.pubkey not in state.managed_members and not state.revoke_invites
     # With a fresh key and his old code he is refused.
@@ -839,16 +877,17 @@ def test_a_key_nothing_vouches_for_is_evicted_so_a_removed_member_has_nobody_to_
     """The second key of a removed person: enrolled with an invite, listed by no directory, and able
     to mint the code that brings them back. The directory, the keeper, GATEWAY_PUBKEY and
     RELAY_ALLOWLIST say who stays; every other key leaves every room and the relay."""
-    gateway, guest = (secp256k1.pubkey_gen(secp256k1.generate_secret()).hex() for _ in range(2))
+    hosting = HostedGateway(tmp_path, relay)
+    gateway, guest = hosting.pubkey, secp256k1.pubkey_gen(secp256k1.generate_secret()).hex()
     world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=bech32.npub(gateway),
                   RELAY_ALLOWLIST=f"{guest}, {bech32.npub(guest)}")
-    for key in (gateway, guest):
-        relay.add_member(key)
+    relay.add_member(guest)
+    assert hosting.roster.publish()["keys"] == 0        # a gateway with no account yet says so
     alice, bob, second = world.member("alice"), world.member("bob"), world.member("bobs-second-key")
     eng = room("eng", {alice: "read-write", bob: "read-write"})
     receipt = world.apply([alice, bob], [eng])
     assert receipt["status"] == "applied" and "relay.evict" not in [record["action"] for record in receipt["audit"]]
-    assert receipt["observed"]["members"] == {"enrolled": 5, "managed": 2}
+    assert receipt["observed"]["members"] == {"enrolled": 5, "managed": 2, "hosted": 0}
 
     relay_key = fetch_info(relay.url).self_pubkey
     with RelayClient(relay.url, bob.signer(), timeout_s=10, auth_url=RELAY_PUBLIC) as client:
@@ -1365,7 +1404,7 @@ def test_the_reconciler_runs_a_directory_on_the_pinned_ncli(ncli, plane, tmp_pat
     assert receipt["status"] == "applied", receipt["errors"]
     assert receipt["observed"]["drift"] == [], "the running relay is the release: its digest, version and both gates"
     assert receipt["observed"]["release"]["ncli_version"] == version
-    assert receipt["observed"]["members"] == {"enrolled": 3, "managed": 2}
+    assert receipt["observed"]["members"] == {"enrolled": 3, "managed": 2, "hosted": 0}
     assert world.admin.members() == {world.keeper.pubkey, alice.pubkey, bob.pubkey}
     epoch = receipt["observed"]["rooms"][0]["epoch"]
     assert epoch in alice.epochs("eng") and epoch in bob.epochs("eng")
@@ -1432,3 +1471,127 @@ def test_the_example_relays_budget_holds_the_keeper_to_a_few_changes_a_minute(nc
     [seen] = receipt["observed"]["rooms"]
     assert (seen["members"], seen["pending"]) == (2, 0) and world.state().intents == {}
     assert seen["epoch"] in alice.epochs("eng") and seen["epoch"] in bob.epochs("eng")
+
+
+# ====================================================================== the gateway's hosted roster
+def stranger_on(relay: LoopbackRelay) -> str:
+    """A key that got onto the relay with an invite, and that nobody vouches for."""
+    signer = LocalSigner(secp256k1.generate_secret())
+    with RelayClient(relay.url, signer, timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+        client.join(relay.create_invite())
+    return signer.pubkey
+
+
+def test_the_two_packages_name_one_roster():
+    """The gateway writes the roster and the reconciler reads it, in two images with no module in
+    common: the event they mean is the same one."""
+    assert (gateway_roster.KIND, gateway_roster.D_TAG, gateway_roster.VERSION) == (
+        reconciler_relay.ROSTER_KIND, reconciler_relay.ROSTER_D, reconciler_relay.ROSTER_VERSION)
+
+
+def test_the_gateways_accounts_in_good_standing_stay_and_leave_with_their_admission(plane, tmp_path, relay):
+    """A gateway makes a relay key for each of its accounts, and no directory lists those. With the
+    gateway's hosted roster the reconciler keeps exactly them beside the directory's keys: a stranger
+    still leaves, and so does an account's key once its admission ends or its operator suspends it,
+    at the next pass, with every open invite code."""
+    hosting = HostedGateway(tmp_path, relay)
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=hosting.pubkey)
+    ada, grace = hosting.account("ada"), hosting.account("grace")
+    alice = world.member("alice")
+    stranger = stranger_on(relay)
+    eng = room("eng", {alice: "read-write"})
+
+    receipt = world.apply([alice], [eng])
+    assert receipt["status"] == "applied", receipt["errors"]
+    assert [record[2] for record in actions(receipt) if record[0] == "relay.evict"] == [stranger]
+    assert relay.members == {world.keeper.pubkey, hosting.pubkey, alice.pubkey, ada, grace}
+    assert receipt["observed"]["members"] == {"enrolled": 5, "managed": 1, "hosted": 2}
+    assert world.run()["audit"] == [], "and they stay, pass after pass"
+
+    hosting.withdraw("grace")
+    receipt = world.run()
+    assert actions(receipt) == [("relay.evict", None, grace, None), ("relay.invites_revoked", None, None, None)]
+    assert receipt["observed"]["members"] == {"enrolled": 4, "managed": 1, "hosted": 1}
+    hosting.store.suspend("ada", time.time())
+    hosting.roster.publish()
+    assert actions(world.run())[0][:3] == ("relay.evict", None, ada)
+    assert relay.members == {world.keeper.pubkey, hosting.pubkey, alice.pubkey}
+    # Lifted, the gateway lists the key again and enrolls it again; the reconciler leaves it be.
+    hosting.store.unsuspend("ada")
+    hosting.roster.publish()
+    relay.add_member(ada)
+    receipt = world.run()
+    assert receipt["audit"] == [] and receipt["observed"]["members"]["hosted"] == 1
+
+
+def test_without_a_roster_it_can_read_no_key_the_directory_never_listed_is_evicted(plane, tmp_path, relay):
+    """Fail static: where a gateway runs, a key outside the directory may be one of its accounts. A
+    pass that reads no roster (the gateway has published none, another key wrote one, or the
+    gateway's is not a roster this reconciler reads) evicts none of them, and says so for the
+    gateway's key. A key the directory listed and lists no more still leaves in that pass."""
+    hosting = HostedGateway(tmp_path, relay)
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=hosting.pubkey)
+    alice, bob = world.member("alice"), world.member("bob")
+    eng = room("eng", {alice: "read-write", bob: "read-write"})
+    assert world.apply([alice, bob], [eng])["errors"] == [{"code": "keeper_failed", "pubkey": hosting.pubkey}]
+    account = secp256k1.pubkey_gen(secp256k1.generate_secret()).hex()
+    relay.add_member(account)                   # an account of a gateway that publishes no roster yet
+    stranger = stranger_on(relay)
+
+    def held_back(receipt: dict) -> None:
+        assert receipt["status"] == "partial"
+        assert {"code": "keeper_failed", "pubkey": hosting.pubkey} in receipt["errors"], receipt["errors"]
+        assert {account, stranger} <= relay.members, "no key outside the directory left"
+
+    receipt = world.apply([alice], [room("eng", {alice: "read-write"})])
+    held_back(receipt)
+    assert ("relay.evict", None, bob.pubkey, None) in actions(receipt), "a key that left the directory leaves"
+    assert receipt["observed"]["members"]["hosted"] == 0
+
+    # A roster another member signs is nobody's word: it names the stranger, and changes nothing.
+    forger = LocalSigner(secp256k1.generate_secret())
+    relay.add_member(forger.pubkey)
+    with RelayClient(relay.url, forger, timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+        client.publish(client.sign(gateway_roster.KIND, [["d", gateway_roster.D_TAG]],
+                                   gateway_roster.content([stranger, forger.pubkey])))
+    held_back(world.run())
+    assert forger.pubkey in relay.members
+    # The gateway's own key, and not a roster: a version this reconciler does not read, keys that
+    # are not keys, more than the two members, text that is not JSON.
+    for text in (json.dumps({"v": 2, "keys": []}), json.dumps({"v": 1, "keys": [account.upper()]}),
+                 json.dumps({"v": 1, "keys": [], "note": "x"}), json.dumps({"v": True, "keys": []}), "hosted: all"):
+        with RelayClient(relay.url, hosting.signer, timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+            newest = max((event.created_at for event in client.query(
+                {"kinds": [gateway_roster.KIND], "authors": [hosting.pubkey]})), default=int(time.time()))
+            client.publish(client.sign(gateway_roster.KIND, [["d", gateway_roster.D_TAG]], text,
+                                       created_at=newest + 1))
+        held_back(world.run())
+    assert world.keeper.hosted_keys(forger.pubkey) == frozenset({stranger, forger.pubkey}), "a roster, were it pinned"
+
+    # The gateway lists its account: the strangers go at once, the account stays.
+    with contextlib.closing(sqlite3.connect(hosting.store.path)) as db, db:
+        db.execute("INSERT INTO users (sub, pubkey, encrypted_nsec, encrypted_campaign_key, created_at, last_login_at) "
+                   "VALUES ('listed', ?, x'00', x'00', 0, 0)", (account,))
+    assert hosting.roster.publish()["keys"] == 1
+    receipt = world.run()
+    assert receipt["status"] == "applied", receipt["errors"]
+    assert sorted(record[2] for record in actions(receipt) if record[0] == "relay.evict") == sorted(
+        [stranger, forger.pubkey])
+    assert relay.members == {world.keeper.pubkey, hosting.pubkey, alice.pubkey, account}
+
+
+def test_a_rate_limited_keeper_reads_no_roster_and_evicts_no_stranger(plane, tmp_path, relay):
+    """The roster is a read the keeper makes under its own budget. While the relay holds the keeper
+    back, no roster is read, so no key outside the directory leaves."""
+    hosting = HostedGateway(tmp_path, relay)
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=hosting.pubkey)
+    ada = hosting.account("ada")
+    assert world.apply()["status"] == "applied"
+    hosting.withdraw("ada")
+    relay.reads_left = 0
+    receipt = world.run()
+    assert codes(receipt) == ["rate_limited"] and ada in relay.members
+    relay.reads_left = None
+    assert ada in relay.members and "rate_limited" in codes(world.run()), "quiet for one window: still nothing read"
+    world.ahead += world.settings.limit_window_s + 1
+    assert ("relay.evict", None, ada, None) in actions(world.run())

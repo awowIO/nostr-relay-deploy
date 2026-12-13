@@ -26,7 +26,11 @@ passes the checks below. These things are done at the edge, around nostr-mailbox
   unless its server hands them over: the gateway hands over minting alone
   (`HOSTED_OPERATOR_ACTS`), call by call, since an account has no CLI to mint from. A
   revoke and a claim ruling stay refused, and no environment is set for it, so nothing
-  else this process or its children serve changes.
+  else this process or its children serve changes. Every invite minted this way counts
+  against the account's one daily invite quota, the console's too (MAX_INVITES_PER_USER_DAY,
+  `Provisioner.check_invite_quota`): it is checked before nostr-mailbox mints, under the
+  account's lock, and the invite is recorded there once minted, so the console lists and
+  cancels it like its own.
 - an account that keeps rooms is served them as its channels (`RoomChannels`): the legacy
   `bus` (the account's own campaign bus, which nobody else reads) is left out of
   `mailbox_list`, whose `default_channel` is the account's room `main` (or its first room); a
@@ -74,7 +78,7 @@ from .errors import ApiError
 from .membership import MembershipUnavailable
 from .oidc import CLOCK_LEEWAY_S, SCOPE_INVITE, SCOPE_POST, SCOPE_READ, TOOL_SCOPES
 from .provisioning import DEFAULT_ROOM, PERSONA, Provisioner
-from .store import Room, User
+from .store import QuotaExceeded, Room, User
 from .tokens import RESERVED_CHANNELS
 
 log = logging.getLogger("gateway")
@@ -517,7 +521,17 @@ class Bridge:
         if arguments is not params.get("arguments"):
             message = {**message, "params": {**params, "arguments": arguments}}
         with self._serialized(user, name, arguments, authorize) as home:
+            if name == INVITE:
+                try:
+                    self.provisioner.check_invite_quota(user.sub)
+                except QuotaExceeded as exc:
+                    return {"jsonrpc": "2.0", "id": message["id"], "result": mcp._answer(
+                        {"code": exc.code, "hint": exc.message, **exc.extra}, error=True, results="both")}
             reply = mcp.handle_rpc(message, results="both", **self.server(user, client, home))
+            result = reply.get("result") if isinstance(reply, dict) else None
+            if (name == INVITE and isinstance(result, dict) and result.get("isError") is False
+                    and isinstance(result.get("structuredContent"), dict)):
+                self.provisioner.record_tool_invite(user, result["structuredContent"])
         result = reply.get("result") if isinstance(reply, dict) else None
         if name == INVITE and isinstance(result, dict):
             reply["result"] = self._public_result(user, result)
@@ -546,15 +560,19 @@ class Bridge:
              authorize: Authorize = None) -> dict:
         """One tool call (`POST /tools/<name>`): what the tool says, or the exception
         nostr-mailbox raised (`mcp.failure` describes it), or `ApiError` for a token
-        the gateway does not redeem, a credential `authorize` no longer admits or a tool whose scope
-        `scopes` lacks."""
+        the gateway does not redeem, a credential `authorize` no longer admits, a tool whose scope
+        `scopes` lacks or an invite past the account's daily quota (429 invite_limit)."""
         require_scope(name, arguments, scopes)
         if name == JOIN:
             return self.join(user, arguments, authorize)
         channels = self.channels(user)
         arguments = channels.arguments(name, arguments)
         with self._serialized(user, name, arguments, authorize) as home:
+            if name == INVITE:
+                self.provisioner.check_invite_quota(user.sub)
             payload = mcp.call_tool(name, arguments, **self.server(user, client, home))
+            if name == INVITE:
+                self.provisioner.record_tool_invite(user, payload)
         if name == INVITE and isinstance(payload.get("join_url"), str):
             payload = {**payload, "join_url": self.tokens.outbound_link(payload["join_url"],
                                                                         signer=self.provisioner.signer(user))}

@@ -77,9 +77,10 @@ from nostr_mailbox.loopback import LoopbackRelay
 from nostr_mailbox.profile import Kind, ProfileError, Trust
 from nostr_mailbox.relay import RelayClient, RelayError, RelayTimeout
 
-from gateway import hosted_console, migrate
+from gateway import hosted_console, migrate, roster
 from gateway.app import FEED_LIMIT_MAX, MESSAGE_BODY_MAX_BYTES, create_app
 from gateway.config import ConfigError, Settings
+from gateway.errors import ApiError
 from gateway.mcp_bridge import BOARD_READS, Bridge, needed_scope
 from gateway.membership import REVOCATION_LIMIT_S
 from gateway.oidc import (
@@ -295,19 +296,33 @@ class Gateway:
         self.provisioner: Provisioner = app.state.provisioner
 
     def sign_in(self, sub: str, *, email: str | None = None, name: str | None = None, at: str = "", **approve):
-        """A browser sign-in, at the client's base origin or at the served origin `at`."""
+        """A browser sign-in, at the client's base origin or at the served origin `at`. On a public
+        gateway the provider vouches for a verified address of the subject's own unless the test
+        says what it vouches for (`email`, `email_verified`): no gateway admits less."""
+        if not self.settings.admission.restricted:
+            email = email if email is not None or "email_verified" in approve else signup_address(sub)
+            approve.setdefault("email_verified", True)
         login = self.client.get(f"{at}/auth/login", follow_redirects=False)
         assert login.status_code == 302, login.text
         code, state = self.issuer.approve(login.headers["location"], sub=sub, email=email, name=name, **approve)
         return self.client.get(f"{at}/auth/callback", params={"code": code, "state": state}, follow_redirects=False)
 
     def bearer(self, sub: str, **kwargs) -> dict:
-        """A remote MCP client's bearer: one audience, this gateway's /mcp, as the issuer grants it."""
+        """A remote MCP client's bearer: one audience, this gateway's /mcp, as the issuer grants it.
+        On a public gateway it carries a verified address of the subject's own unless the test says
+        otherwise, as `sign_in` does: a bearer makes an account for nothing less."""
+        if not self.settings.admission.restricted and not {"email", "email_verified", "ext"} & kwargs.keys():
+            kwargs.update(email=signup_address(sub), email_verified=True)
         token = self.issuer.access_token(sub, aud=[MCP_URL], **kwargs)
         return {"Authorization": f"Bearer {token}"}
 
     def post_json(self, path: str, body, **headers):
         return self.client.post(path, json=body, headers={"X-Crosswire-Requested-With": "1", **headers})
+
+
+def signup_address(sub: str) -> str:
+    """The address the stand-in provider vouches for when a test names none: the subject's own."""
+    return f"{re.sub(r'[^a-z0-9]+', '-', sub.lower()).strip('-') or 'someone'}@signup.example"
 
 
 def gateway_env(tmp_path: Path, relay_url: str, issuer: Issuer, gateway_secret: bytes, **overrides) -> dict:
@@ -674,7 +689,8 @@ def test_a_forged_replayed_or_cross_browser_sign_in_makes_no_session(gateway):
     # A completed sign-in replayed, even with its state cookie put back, is refused: the
     # state is single-use on the server.
     login = gateway.client.get("/auth/login", follow_redirects=False)
-    code, state = gateway.issuer.approve(login.headers["location"], sub=sub)
+    code, state = gateway.issuer.approve(login.headers["location"], sub=sub, email=signup_address(sub),
+                                         email_verified=True)
     bound = gateway.client.cookies.get("cw_oauth")
     assert gateway.client.get("/auth/callback", params={"code": code, "state": state},
                               follow_redirects=False).status_code == 302
@@ -710,7 +726,8 @@ def test_a_browser_signs_in_across_sites_then_reads_and_posts_its_room(gateway):
     flags = ("path", "samesite", "secure", "httponly")
     state_cookie = browser.jar["cw_oauth"][1]
     assert {k: state_cookie.get(k) for k in flags} == {"path": "/auth", "samesite": "lax", "secure": "", "httponly": ""}
-    code, state = gateway.issuer.approve(login.headers["location"], sub=sub, email="grace@example.com", name="Grace")
+    code, state = gateway.issuer.approve(login.headers["location"], sub=sub, email="grace@example.com", name="Grace",
+                                         email_verified=True)
     back = browser.request("GET", "/auth/callback?" + urlencode({"code": code, "state": state}),
                            cross_site_navigation=True)
     assert (back.status_code, back.headers["location"]) == (302, "/#relay"), back.text
@@ -927,7 +944,7 @@ def test_sign_in_provisions_a_relay_member_with_a_private_room_it_keeps(gateway,
     assert (out.status_code, out.headers["location"]) == (302, "/#relay")
     assert gateway.client.get("/api/me").json() == {
         "enabled": True, "authenticated": False, "login_url": "/auth/login", "relay_url": RELAY_PUBLIC,
-        "mcp_url": f"{PUBLIC_ORIGIN}/mcp"}
+        "mcp_url": f"{PUBLIC_ORIGIN}/mcp", "signups": "open"}
 
 
 def test_first_sign_ins_at_once_make_one_key_one_enrollment_and_one_room(gateway, relay_server):
@@ -1644,7 +1661,7 @@ def test_remote_mcp_clients_get_cors_on_mcp_and_its_discovery_documents(gateway)
 
 def test_hosted_mcp_provisions_a_new_subject_and_serves_its_tools_in_its_home(gateway):
     sub = new_sub()
-    headers = gateway.bearer(sub, ext={"email": "grace@example.com", "name": "Grace"})
+    headers = gateway.bearer(sub, ext={"email": "grace@example.com", "email_verified": True, "name": "Grace"})
     opened = mcp_call(gateway, headers, "initialize", {"protocolVersion": "2025-06-18",
                                                         "clientInfo": {"name": "Claude"}})
     assert opened.status_code == 200, opened.text
@@ -3673,7 +3690,8 @@ def test_first_use_after_the_credential_expired_in_the_lock_queue_provisions_not
 
     def send() -> httpx.Response:
         if credential == "bearer":
-            token = gw.issuer.access_token(sub, aud=[MCP_URL], lifetime=lifetime)
+            token = gw.issuer.access_token(sub, aud=[MCP_URL], lifetime=lifetime, email=signup_address(sub),
+                                           email_verified=True)
             return gw.client.post("/tools/mailbox_list", headers={"Authorization": f"Bearer {token}"}, json={})
         browser_as(gw, None)
         return gw.sign_in(sub, exp=expires)
@@ -4576,7 +4594,7 @@ def test_on_its_company_origin_the_gateway_answers_only_under_its_path(make_gate
         assert (answer.status_code, answer.json()["error"]) == (404, "not_found"), path
     me = client.get(f"{WIRE}/api/me").json()
     assert me == {"enabled": True, "authenticated": False, "principal": True, "relay_url": TENANT_RELAY,
-                  "mcp_url": TENANT_MCP}
+                  "mcp_url": TENANT_MCP, "signups": "open"}
     for method, path in (("GET", "/auth/callback"), ("GET", "/auth/logout"), ("POST", "/auth/logout")):
         answer = client.request(method, f"{WIRE}{path}", headers={**CSRF, "Origin": TENANT_ORIGIN})
         assert (answer.status_code, answer.json()["error"]) == (404, "not_found"), path
@@ -5498,10 +5516,14 @@ def test_a_signed_in_browser_gets_a_short_lived_thisbit_identity_for_its_own_acc
     assert gw.sign_in(new_sub(), email="grace@example.com", name=None, exp=soon).status_code == 302
     claims = thisbit_claims(client.get(IDENTITY))
     assert (claims["exp"], claims["name"]) == (soon, "grace@example.com"), "no name: the email is shown"
-    # No name Thisbit can show (1 character, or one with an invisible format character) and no email.
+    # No name Thisbit can show (1 character, or one with an invisible format character) and no email:
+    # an account from before every sign-in carried a verified address.
     for name in ("X", "Ada\u200b Lovelace"):
         browser_as(gw, None)
-        assert gw.sign_in(new_sub(), email=None, name=name).status_code == 302
+        legacy = new_sub()
+        assert gw.sign_in(legacy, name=name).status_code == 302
+        with contextlib.closing(sqlite3.connect(gw.store.path)) as db, db:
+            db.execute("UPDATE users SET email = NULL WHERE sub = ?", (legacy,))
         refused = client.get(IDENTITY)
         assert (refused.status_code, refused.json()["error"]) == (422, "identity_refused"), name
     browser_as(gw, None)
@@ -5638,3 +5660,389 @@ def test_thisbit_admits_the_identities_this_gateway_signs(make_gateway):
     assert "refused" in thisbit_verify(plain.client.get(IDENTITY).json()["identity"], site_id=THISBIT_SITE_ID,
                                        require_aud=True), "an identity_only site needs THISBIT_SITE_ID"
 
+
+
+# ================================================================ who gets an account at all
+def raw_sign_in(gw: Gateway, sub: str, **claims):
+    """A browser sign-in whose ID token says exactly `claims` and nothing more: no address or
+    verification the test did not name (`Gateway.sign_in` vouches for one on a public gateway)."""
+    browser_as(gw, None)
+    login = gw.client.get("/auth/login", follow_redirects=False)
+    code, state = gw.issuer.approve(login.headers["location"], sub=sub, **claims)
+    return gw.client.get("/auth/callback", params={"code": code, "state": state}, follow_redirects=False)
+
+
+def test_a_public_relay_gives_an_account_to_a_verified_address_and_to_nothing_less(make_gateway):
+    """A public gateway lists nobody, and still admits only a person its provider vouches for by
+    a mailbox: `email_verified` must be the JSON value true, on the browser's door and on a
+    bearer's first use alike. Every refusal comes before anything is made: no key, no daily
+    signup, no session. The relay has two signups a day and the refusals run first, so the two
+    admitted afterwards prove none was taken."""
+    gw = make_gateway(MAX_DAILY_SIGNUPS="2")
+    unverified, missing, unreadable = "has not verified yours", "carried no email address", "so it is not admitted"
+    refused = [
+        ({"email": "mallory@example.com"}, unverified, "email_unverified"),
+        ({"email": "mallory@example.com", "email_verified": False}, unverified, "email_unverified"),
+        ({"email": "mallory@example.com", "email_verified": "true"}, unverified, "email_unverified"),
+        ({"email": "mallory@example.com", "email_verified": 1}, unverified, "email_unverified"),
+        ({"email_verified": True}, missing, "email_missing"),
+        ({"email": "mallory@example.com@evil.test", "email_verified": True}, unreadable, "email_malformed"),
+        ({"email": "mallory@localhost", "email_verified": True}, unreadable, "email_malformed"),
+    ]
+    for claims, says, code in refused:
+        sub = new_sub()
+        page = raw_sign_in(gw, sub, **claims)
+        assert page.status_code == 403 and says in page.text, (claims, page.text)
+        assert "gives accounts to verified email addresses" in page.text and "private" not in page.text
+        assert "cw_session=" not in page.headers.get("set-cookie", "").replace('cw_session="";', "")
+        token = gw.issuer.access_token(sub, aud=[MCP_URL], **claims)
+        first_use = mcp_call(gw, {"Authorization": f"Bearer {token}"}, "initialize", {"protocolVersion": "2025-06-18"})
+        assert (first_use.status_code, first_use.json()["error"]) == (403, code), (claims, first_use.text)
+        assert f"{PUBLIC_ORIGIN}/auth/login" in first_use.json()["message"]
+        assert gw.store.user(sub) is None, claims
+    ada, grace = new_sub(), new_sub()
+    assert raw_sign_in(gw, ada, email="Ada@Example.com", email_verified=True).status_code == 302
+    by_bearer = gw.issuer.access_token(grace, aud=[MCP_URL], ext={"email": "grace@example.com", "email_verified": True})
+    assert mcp_call(gw, {"Authorization": f"Bearer {by_bearer}"}, "initialize",
+                    {"protocolVersion": "2025-06-18"}).status_code == 200
+    assert gw.store.user(ada).email == "Ada@Example.com" and gw.store.user(grace).email == "grace@example.com"
+    # A verified flag in one set of claims never vouches for an address in the other.
+    split = gw.issuer.access_token(new_sub(), aud=[MCP_URL], email="eve@example.com", ext={"email_verified": True})
+    assert mcp_call(gw, {"Authorization": f"Bearer {split}"}, "initialize",
+                    {"protocolVersion": "2025-06-18"}).json()["error"] == "email_unverified"
+
+    # An account that exists is reached by a bearer whatever address it carries: a token of a
+    # narrow scope names none. A browser sign-in the provider no longer vouches for is refused,
+    # and the session the browser held goes with it.
+    bare = gw.issuer.access_token(ada, aud=[MCP_URL])
+    assert mcp_call(gw, {"Authorization": f"Bearer {bare}"}, "tools/list").status_code == 200
+    assert gw.sign_in(ada).status_code == 302 and gw.client.get("/api/me").json()["authenticated"]
+    session = gw.client.cookies.get("cw_session")
+    login = gw.client.get("/auth/login", follow_redirects=False)
+    code, state = gw.issuer.approve(login.headers["location"], sub=ada, email="ada@example.com", email_verified=False)
+    lapsed = gw.client.get("/auth/callback", params={"code": code, "state": state}, follow_redirects=False)
+    assert lapsed.status_code == 403 and unverified in lapsed.text
+    assert session and gw.client.cookies.get("cw_session") is None, "the refused sign-in clears the session cookie"
+
+
+def test_closed_signups_make_no_account_and_leave_every_account_that_exists(make_gateway, tmp_path, issuer):
+    """SIGNUPS=closed is the operator's switch for new accounts: nobody gets one, at the browser's
+    door or a bearer's, and the page and the console's signed-out panel say so. An account made
+    before signs in, reads and posts as it did."""
+    gw = make_gateway()
+    ada = new_sub()
+    assert gw.sign_in(ada, name="Ada").status_code == 302
+    assert gw.client.get("/api/me").json()["authenticated"]
+    with pytest.raises(ConfigError, match="SIGNUPS must be open or closed"):
+        Settings.from_env({**gw.env, "SIGNUPS": "paused"})
+    app = create_app(Settings.from_env({**gw.env, "SIGNUPS": "closed"}))
+    with TestClient(app, base_url=PUBLIC_ORIGIN) as client:
+        closed = Gateway(client, app, gw.env, gw.issuer, gw.relay_server)
+        assert not closed.settings.signups_open
+        assert client.get("/api/me").json()["signups"] == "closed"
+        late = new_sub()
+        page = closed.sign_in(late)
+        assert page.status_code == 403 and "New accounts are closed on this relay" in page.text
+        assert "cw_session" not in page.headers.get("set-cookie", "")
+        by_bearer = mcp_call(closed, closed.bearer(late), "initialize", {"protocolVersion": "2025-06-18"})
+        assert (by_bearer.status_code, by_bearer.json()["error"]) == (403, "signups_closed")
+        assert closed.store.user(late) is None
+        assert closed.sign_in(ada).status_code == 302
+        assert client.get("/api/me").json()["user"]["name"] == "Ada"
+        assert say(closed, "main", {"body": "still here"}).status_code == 201
+        assert mcp_call(closed, closed.bearer(ada), "tools/list").status_code == 200
+
+
+def test_a_suspended_account_is_refused_at_every_door_until_its_operator_lifts_it(make_gateway, monkeypatch, capsys):
+    """`python -m gateway.migrate suspend` beside a serving gateway: the account's next request is
+    refused at each door (its browser session, a new sign-in, its bearer, a tool call of an MCP
+    session it already holds), and nothing of it is deleted. `unsuspend` gives all of it back."""
+    gw = make_gateway()
+    ada, grace = new_sub(), new_sub()
+    assert gw.sign_in(grace, email="grace@example.com").status_code == 302
+    browser_as(gw, None)
+    assert gw.sign_in(ada, email="ada@example.com").status_code == 302
+    assert say(gw, "main", {"body": "before"}).status_code == 201
+    bearer = gw.bearer(ada)
+    opened = mcp_call(gw, bearer, "initialize", {"protocolVersion": "2025-06-18"})
+    held = {**bearer, "Mcp-Session-Id": opened.headers["mcp-session-id"]}
+    assert not tool(gw, held, "mailbox_list")["isError"]
+    for name, value in gw.env.items():
+        monkeypatch.setenv(name, value)
+
+    assert migrate.main(["suspend", "--email", "ADA@example.com"]) == 0
+    [done] = json.loads(capsys.readouterr().out)["suspended"]
+    assert (done["sub"], done["email"]) == (ada, "ada@example.com") and done["npub"].startswith("npub1")
+    assert gw.store.user(ada).suspended_at == done["suspended_at"]
+    assert not gw.client.get("/api/me").json()["authenticated"], "the session it held no longer holds"
+    assert say(gw, "main", {"body": "after"}).status_code == 401
+    page = gw.sign_in(ada, email="ada@example.com")
+    assert page.status_code == 403 and "This account is suspended on this relay" in page.text
+    for answer in (mcp_call(gw, bearer, "tools/list"), mcp_call(gw, held, "tools/call", {"name": "mailbox_list"}),
+                   gw.client.post("/tools/mailbox_list", json={}, headers=bearer)):
+        assert (answer.status_code, answer.json()["error"]) == (403, "account_suspended"), answer.text
+    # Another account is untouched, and the listing says who is suspended.
+    assert mcp_call(gw, gw.bearer(grace), "tools/list").status_code == 200
+    assert migrate.main(["accounts"]) == 0
+    listed = {row["sub"]: row["suspended_at"] for row in json.loads(capsys.readouterr().out)["accounts"]}
+    assert listed == {grace: None, ada: done["suspended_at"]}
+    assert migrate.main(["suspend", "--sub", "nobody"]) == 2 and "no account row" in capsys.readouterr().err
+
+    assert migrate.main(["unsuspend", "--sub", ada]) == 0
+    assert json.loads(capsys.readouterr().out)["unsuspended"][0]["suspended_at"] is None
+    assert not tool(gw, held, "mailbox_list")["isError"], "its open MCP session carries on"
+    assert gw.sign_in(ada, email="ada@example.com").status_code == 302
+    read = gw.client.get("/api/rooms/main/messages", headers=CONSOLE).json()
+    assert [m["body"] for m in read["messages"]] == ["before"], "its room and what it wrote are as they were"
+
+
+def test_one_network_address_makes_only_so_many_accounts_a_day(make_gateway):
+    """MAX_SIGNUPS_PER_IP_DAY, through a real uvicorn server, which takes X-Forwarded-For from the
+    proxies FORWARDED_ALLOW_IPS trusts (loopback, here): an IPv4 address is one source and an IPv6
+    /64 is one source, each counted apart; a source past its limit makes no account, while the
+    accounts it made carry on; and what is kept is a keyed digest, never an address."""
+    gw = make_gateway(MAX_SIGNUPS_PER_IP_DAY="2")
+    # A request that names no client address makes no account while the limit is set (the test
+    # client's own peer is the word "testclient"): refused loudly, not counted as nobody.
+    unknown = new_sub()
+    page = gw.sign_in(unknown)
+    assert page.status_code == 500 and "could not tell which one this sign-in came from" in page.text
+    assert gw.store.user(unknown) is None
+    first_use = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+    with served(gw.app) as base, httpx.Client(headers=AT_RELAY_HOST, base_url=base,
+                                              timeout=gw.settings.relay_timeout_s) as http:
+        def arrive(sub: str, address: str) -> httpx.Response:
+            return http.post("/mcp", json=first_use, headers={**gw.bearer(sub), "X-Forwarded-For": address,
+                                                              "Accept": "application/json"})
+
+        home, office = "203.0.113.7", "2001:db8:1:2::"
+        made = [new_sub() for _ in range(5)]
+        assert [arrive(sub, address).status_code for sub, address in zip(
+            made, (home, home, f"{office}5", f"{office}ffff:1", "::ffff:203.0.113.8"), strict=True)] == [200] * 5
+        third = new_sub()
+        refused = arrive(third, home)
+        assert (refused.status_code, refused.json()["error"]) == (429, "signup_source_limit"), refused.text
+        assert (refused.json()["limit"], refused.json()["used"]) == (2, 2) and "100%" in refused.json()["message"]
+        assert refused.json()["resets_at"] == day_start(time.time()) + DAY_S
+        # Another host of the same IPv6 /64 is the same source; the next /64 is another.
+        assert arrive(new_sub(), f"{office}dead:beef").json()["error"] == "signup_source_limit"
+        assert arrive(new_sub(), "2001:db8:1:3::5").status_code == 200
+        # An IPv4-mapped address is its IPv4 address: 203.0.113.8 has made one, and makes one more.
+        assert arrive(new_sub(), "203.0.113.8").status_code == 200
+        assert arrive(new_sub(), "203.0.113.8").json()["error"] == "signup_source_limit"
+        assert gw.store.user(third) is None
+        assert arrive(made[0], home).status_code == 200, "an account that exists is not a signup"
+    raw = b"".join(path.read_bytes() for path in Path(gw.env["DATA_DIR"]).glob("gateway.db*"))
+    assert b"203.0.113" not in raw and b"2001:db8" not in raw, "no address is kept"
+    with sqlite3.connect(gw.store.path) as db:
+        assert sorted(count for (count,) in db.execute("SELECT signups FROM signup_sources")) == [1, 2, 2, 2]
+
+
+def test_the_per_address_count_and_the_account_are_one_transaction(tmp_path):
+    store = Store(tmp_path / "gateway.db", Sealer(os.urandom(32)))
+    store.migrate()
+    now = time.time()
+
+    def signup(sub: str, source: str | None, limit: int | None, *, at: float = now):
+        secret = secp256k1.generate_secret()
+        return store.insert_user(sub, None, None, secret=secret, pubkey=secp256k1.pubkey_gen(secret).hex(),
+                                 campaign_key="ab" * 32, now=at, daily_limit=100, source=source, source_limit=limit)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = [f.exception() for f in [pool.submit(signup, f"s{i}", "home", 3) for i in range(8)]]
+    assert sum(1 for outcome in outcomes if outcome is None) == 3, "exactly the limit, however many arrive at once"
+    assert {type(outcome) for outcome in outcomes if outcome is not None} == {QuotaExceeded}
+    assert store.signups_from("home", now) == 3
+    with pytest.raises(ValueError, match="needs the address"):
+        signup("nowhere", None, 3)
+    # No limit: nothing is counted or kept. Tomorrow the count starts again, and yesterday's is gone.
+    signup("uncounted", "home", None)
+    assert store.signups_from("home", now) == 3
+    signup("tomorrow", "home", 3, at=now + DAY_S)
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT day, signups FROM signup_sources").fetchall() == [(day_start(now + DAY_S), 1)]
+    with pytest.raises(ApiError, match="New accounts are closed") as closed:
+        store.insert_user("late", None, None, secret=b"\x01" * 32, pubkey="cd" * 32, campaign_key="ab" * 32, now=now,
+                          daily_limit=100, signups_open=False)
+    assert (closed.value.code, closed.value.status) == ("signups_closed", 403)
+
+
+# ================================================================ one invite quota, every way to mint
+def test_console_and_mcp_invites_count_against_one_daily_quota(make_gateway):
+    """MAX_INVITES_PER_USER_DAY is one quota: an invite an MCP client mints with mailbox_invite
+    counts beside the console's, whichever comes first, over /mcp and over /tools. A mint past it
+    is refused before nostr-mailbox mints anything (the room does not rotate), and an invite an
+    MCP client minted is listed and cancelled by the console like its own."""
+    gw = make_gateway(MAX_INVITES_PER_USER_DAY="3")
+    sub = new_sub()
+    assert gw.sign_in(sub).status_code == 302
+    headers = gw.bearer(sub)
+    group = f"main-{gw.store.user(sub).pubkey[:12]}"
+
+    def used() -> int:
+        return gw.client.get("/api/me").json()["quotas"]["invites_today"]["used"]
+
+    assert gw.post_json("/api/invites", {"room": "main"}).status_code == 201
+    by_mcp = tool(gw, headers, "mailbox_invite", {"target": "main", "history": "from-now"})
+    assert not by_mcp["isError"] and used() == 2, by_mcp
+    by_action = gw.client.post("/tools/mailbox_invite", json={"target": group}, headers=headers)
+    assert by_action.status_code == 200 and used() == 3, by_action.text
+    epoch = gw.client.get("/api/me").json()["rooms"][0]["epoch"]
+
+    over = tool(gw, headers, "mailbox_invite", {"target": "main", "history": "from-now"})
+    assert over["isError"] and over["structuredContent"]["code"] == "invite_limit", over
+    assert (over["structuredContent"]["limit"], over["structuredContent"]["used"]) == (3, 3)
+    assert "console and connected apps together" in over["structuredContent"]["hint"]
+    action = gw.client.post("/tools/mailbox_invite", json={"target": group}, headers=headers)
+    assert (action.status_code, action.json()["code"]) == (429, "invite_limit"), action.text
+    console = gw.post_json("/api/invites", {"room": "main"})
+    assert (console.status_code, console.json()["error"]) == (429, "invite_limit")
+    assert used() == 3 and gw.client.get("/api/me").json()["rooms"][0]["epoch"] == epoch, "nothing was minted"
+
+    # The console's keeper sees all three open, the MCP client's among them, and cancels one of those.
+    _, _, _, extra = cli._decode_invite_token(cli._token_from_link(by_mcp["structuredContent"]["join_url"]))
+    minted_by_mcp = keyrings.code_digest(extra["group_code"])
+    access = gw.client.get("/api/rooms/main/access", headers=CONSOLE).json()
+    assert len(access["invites"]) == 3 and minted_by_mcp in {invite["id"] for invite in access["invites"]}
+    row = gw.store.invite(minted_by_mcp)
+    assert (row["owner_sub"], row["room_slug"], row["role"], row["history"]) == (sub, "main", "read-write", "from-now")
+    cancelled = gw.client.delete(f"/api/rooms/main/invites/{minted_by_mcp}", headers=CONSOLE)
+    assert cancelled.status_code == 200, cancelled.text
+    guest = new_sub()
+    guest_headers = gw.bearer(guest)
+    assert mcp_call(gw, guest_headers, "initialize", {"protocolVersion": "2025-06-18"}).status_code == 200
+    spent = tool(gw, guest_headers, "mailbox_join", {"token_or_url": by_mcp["structuredContent"]["join_url"]})
+    assert spent["isError"] and spent["structuredContent"]["code"] == "invite_cancelled", spent
+    assert used() == 3, "a cancelled invite was still minted today"
+
+
+# ================================================================ the hosted roster
+def hosted_roster(gw: Gateway) -> list[str] | None:
+    """The gateway's hosted roster as the relay holds it, read by the gateway's own key."""
+    signer = gw.provisioner.gateway_signer
+    with gw.provisioner._client(signer) as relay:
+        held = relay.query({"kinds": [roster.KIND], "authors": [signer.pubkey], "#d": [roster.D_TAG]})
+    if not held:
+        return None
+    newest = max(held, key=lambda event: (event.created_at, event.id))
+    body = json.loads(newest.content)
+    assert body.keys() == {"v", "keys"} and body["v"] == roster.VERSION and body["keys"] == sorted(body["keys"])
+    return body["keys"]
+
+
+def test_only_a_private_gateway_publishes_a_hosted_roster(tmp_path, issuer):
+    env = gateway_env(tmp_path, "ws://127.0.0.1:1", issuer, secp256k1.generate_secret())
+    assert not Settings.from_env(env).publish_hosted_roster
+    with pytest.raises(ConfigError, match="HOSTED_KEY_ROSTER=true vouches .* this gateway is public"):
+        Settings.from_env({**env, "HOSTED_KEY_ROSTER": "true"})
+    with pytest.raises(ConfigError, match="HOSTED_KEY_ROSTER must be true or false"):
+        Settings.from_env({**env, **PRIVATE, "HOSTED_KEY_ROSTER": "yes"})
+    assert Settings.from_env({**env, **PRIVATE, "HOSTED_KEY_ROSTER": "true"}).publish_hosted_roster
+
+
+def test_the_hosted_roster_lists_each_account_before_its_key_is_enrolled_and_until_its_admission_ends(
+        make_gateway, relay_server, monkeypatch):
+    """HOSTED_KEY_ROSTER=true, for a relay whose reconciler evicts every key nobody vouches for: the
+    gateway's key signs which keys are its accounts in good standing. A new account's key is on the
+    relay's copy before the relay enrolls it; a withdrawal takes it off, and forgets the relay
+    membership, so the account enrolls again when it is admitted again (here after the relay evicted
+    it, as the reconciler does); a suspension takes it off too. A roster that cannot be published
+    enrolls nothing."""
+    gw = make_gateway(**PRIVATE, HOSTED_KEY_ROSTER="true")
+
+    def published(keys: list[str]) -> None:
+        deadline = time.monotonic() + gw.settings.relay_timeout_s
+        while hosted_roster(gw) != sorted(keys):
+            assert time.monotonic() < deadline, (hosted_roster(gw), sorted(keys))
+            time.sleep(0.05)
+
+    published([])                                       # the gateway's start says so, with no account yet
+    enroll, listed_at_enrollment = Provisioner._enroll, []
+
+    def enrolls(self, signer):
+        listed_at_enrollment.append(signer.pubkey in (hosted_roster(gw) or []))
+        return enroll(self, signer)
+
+    monkeypatch.setattr(Provisioner, "_enroll", enrolls)
+    ada, grace = new_sub(), new_sub()
+    private_sign_in(gw, ada, "ada@work.example")
+    private_sign_in(gw, grace, "grace@work.example")
+    ada_key, grace_key = gw.store.user(ada).pubkey, gw.store.user(grace).pubkey
+    assert listed_at_enrollment == [True, True], "each key was on the relay's roster before the relay enrolled it"
+    published([ada_key, grace_key])
+
+    # Ada's provider now vouches for an address this relay does not admit: her admission ends.
+    browser_as(gw, None)
+    assert gw.sign_in(ada, email="ada@elsewhere.example", **VOUCHED).status_code == 403
+    published([grace_key])
+    assert gw.store.user(ada).joined_relay_at is None, "her relay membership is unknown from now on"
+    relay_server.remove_member(ada_key)                 # what the relay's reconciler does next
+    # Admitted again, she is listed, then enrolled again, and reads her room.
+    private_sign_in(gw, ada, "ada@work.example")
+    assert listed_at_enrollment == [True, True, True] and ada_key in relay_server.members
+    published([ada_key, grace_key])
+    assert gw.client.get("/api/rooms/main/messages", headers=CONSOLE).status_code == 200
+
+    # A suspension by the operator's tool takes the key off the roster itself.
+    for name, value in gw.env.items():
+        monkeypatch.setenv(name, value)
+    assert migrate.main(["suspend", "--sub", grace]) == 0
+    assert hosted_roster(gw) == [ada_key]
+    assert migrate.main(["unsuspend", "--sub", grace]) == 0
+    assert hosted_roster(gw) == sorted([ada_key, grace_key])
+
+    # The relay refuses the roster (the gateway's key is no member any more): nobody new is enrolled.
+    relay_server.remove_member(gw.provisioner.gateway_signer.pubkey)
+    late = new_sub()
+    browser_as(gw, None)
+    refused = gw.sign_in(late, email="late@work.example", **VOUCHED)
+    assert refused.status_code == 502, refused.text
+    assert listed_at_enrollment == [True, True, True], "no enrollment was tried"
+    assert gw.store.user(late).joined_relay_at is None
+    relay_server.add_member(gw.provisioner.gateway_signer.pubkey)
+
+
+def test_a_roster_one_event_cannot_carry_is_refused_with_how_full_it_is(tmp_path, relay_server):
+    """The roster is one event. The same set is not written twice, a changed one is stamped after
+    the one the relay holds, and one past what nostr-mailbox's relay client reads back in one
+    message is refused before it is sent, saying how full it is: the relay keeps the last one."""
+    store = Store(tmp_path / "gateway.db", Sealer(os.urandom(32)))
+    store.migrate()
+    signer = LocalSigner(secp256k1.generate_secret())
+    relay_server.add_member(signer.pubkey)
+    published = roster.HostedRoster(store, signer,
+                                    lambda key: RelayClient(relay_server.url, key, auth_url=RELAY_PUBLIC))
+
+    def accounts(count: int) -> list[str]:
+        """Account rows up to `count`, for keys nobody holds: what the roster's query reads."""
+        keys = [hashlib.sha256(f"account {index}".encode()).hexdigest() for index in range(count)]
+        with contextlib.closing(sqlite3.connect(store.path)) as db, db:
+            have = db.execute("SELECT count(*) FROM users").fetchone()[0]
+            db.executemany("INSERT INTO users (sub, pubkey, encrypted_nsec, encrypted_campaign_key, created_at, "
+                           "last_login_at) VALUES (?, ?, x'00', x'00', 0, 0)",
+                           [(f"sub-{index}", keys[index]) for index in range(have, count)])
+        return sorted(keys)
+
+    def held() -> tuple[int, list[str]]:
+        with RelayClient(relay_server.url, signer, auth_url=RELAY_PUBLIC) as relay:
+            events = relay.query({"kinds": [roster.KIND], "authors": [signer.pubkey], "#d": [roster.D_TAG]})
+        newest = max(events, key=lambda event: (event.created_at, event.id))
+        return newest.created_at, json.loads(newest.content)["keys"]
+
+    two = accounts(2)
+    first = published.publish()
+    assert (first["published"], first["keys"]) == (True, 2) and first["bytes"] < first["cap"]
+    stamped, listed = held()
+    assert listed == two
+    assert published.publish() == {**first, "published": False}, "the same roster is not written twice"
+    three = accounts(3)
+    assert published.publish()["keys"] == 3
+    later, listed = held()
+    assert later > stamped and listed == three, "stamped after the one the relay held, within the same second too"
+    # One key is 64 characters of the content, so this many cannot fit whatever else the event holds.
+    too_many = first["cap"] // 64 + 1
+    accounts(too_many)
+    with pytest.raises(ApiError, match=rf"would list {too_many} keys in [0-9,]+ bytes, 1[0-9]{{2}}% of the") as full:
+        published.publish()
+    assert (full.value.code, full.value.status) == ("hosted_roster_full", 503)
+    assert held() == (later, three), "the relay keeps the last roster that fit"

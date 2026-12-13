@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- **A public gateway admits verified email addresses only, a breaking change for a provider that
+  does not verify them.** A sign-in, and a bearer's first use, makes an account only when one token
+  carries `email` and `email_verified: true`; anything less is refused before a key is made (403
+  `email_missing`, `email_unverified`, `email_malformed`). An account that exists is reached by its
+  bearer as before, and its browser sign-in needs the verified address too.
+- `SIGNUPS=closed` stops new accounts at every door, `MAX_SIGNUPS_PER_IP_DAY` caps them per network
+  address (an IPv4 address or an IPv6 /64, kept as a keyed digest; set uvicorn's
+  `FORWARDED_ALLOW_IPS` behind an ingress), and `python -m gateway.migrate suspend` / `unsuspend`
+  refuses one account at every door or lifts that. `/api/me` tells a signed-out console whether new
+  accounts are open.
+- **One daily invite quota.** An invite an MCP client mints with `mailbox_invite` now counts against
+  `MAX_INVITES_PER_USER_DAY` beside the console's, is refused past it before anything is minted, and
+  is listed and cancelled by the console like its own.
+- **The gateway's hosted accounts stay on a reconciled relay.** With `HOSTED_KEY_ROSTER=true` a
+  private gateway publishes which relay keys are its accounts in good standing (one addressable
+  event its key signs), and the reconciler keeps exactly those beside the directory's: a key leaves
+  the relay at the pass after its account's admission ends or it is suspended, and is enrolled again
+  when the account is admitted again. Where `GATEWAY_PUBKEY` is set, a pass that reads no roster
+  evicts no key the directory never listed and reports `keeper_failed` for the gateway's key, so no
+  upgrade order evicts a hosted account. A receipt's `observed.members` gains `hosted`. This replaces
+  "a gateway's hosted accounts must be in the directory" below.
+- `member_claims` is a relay setting (top level of `relay.toml`): `true`, the default where it is
+  left out, keeps member-minted invite codes; `false` leaves minting to the relay's admin CLI.
+- **Deploy to Render.** `render.yaml` and `render/` are a single-container relay for one owner: the
+  pinned ncli and a digest-pinned Caddy serving the shared route table on `PORT`, with
+  `Cache-Control: private, no-store` on every blob and `/healthz` for the platform. `OWNER_NPUB` is
+  the one key enrolled and the only one that mints invites; the start refuses a missing or replaced
+  owner and a regenerated signing secret. See `docs/deploy-to-render.md`.
+- The Web Console's Rooms tab leads with "Start free with your email" where a gateway answers, says
+  plainly that a hosted account's keys are kept by the relay's sign-in service, and labels a key of
+  one's own and the CLI as the advanced ways in.
+
 - **Tool scopes, a breaking change for MCP clients.** A bearer on `/mcp` and `/tools/*` runs only the
   tools of the scopes it was granted: `crosswire.read`, `crosswire.post`, `crosswire.invite`. They are
   advertised in the RFC 9728 metadata and the OpenAPI document, and a call outside them is 403

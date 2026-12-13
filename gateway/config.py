@@ -2,8 +2,9 @@
 
 Required: PUBLIC_ORIGIN, RELAY_PUBLIC_URL, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET,
 SESSION_SECRET, KEY_ENCRYPTION_KEY, GATEWAY_NSEC. Optional: RELAY_INTERNAL_URL,
-OIDC_AUTH_ORIGIN, DATA_DIR, HOMES_DIR, MAX_DAILY_SIGNUPS, MAX_ROOMS_PER_USER,
-MAX_INVITES_PER_USER_DAY, MAX_ROOM_STREAMS_PER_USER, MAX_MCP_SESSIONS_PER_USER, CAMPAIGN,
+OIDC_AUTH_ORIGIN, DATA_DIR, HOMES_DIR, SIGNUPS, MAX_DAILY_SIGNUPS, MAX_SIGNUPS_PER_IP_DAY,
+MAX_ROOMS_PER_USER, MAX_INVITES_PER_USER_DAY, HOSTED_KEY_ROSTER (gateway/roster.py),
+MAX_ROOM_STREAMS_PER_USER, MAX_MCP_SESSIONS_PER_USER, CAMPAIGN,
 RELAY_TIMEOUT_SECONDS, OIDC_STATE_TTL_SECONDS, MCP_SSE_KEEPALIVE_SECONDS,
 ROOM_STREAM_POLL_SECONDS, ROOM_STREAM_KEEPALIVE_SECONDS, ALLOWED_EMAIL_DOMAINS, ALLOWED_EMAILS,
 TRUSTED_ROOM_AUTHORITIES, CROSSWIRE_META_KEYS (nostr-mailbox's own: which `meta` keys hosted
@@ -148,6 +149,27 @@ def _positive_count(env: Mapping[str, str], name: str, default: int | None) -> i
     if value is not None and value < 1:
         raise ConfigError(f"{name} must be 1 or more, got {env.get(name)!r}")
     return value
+
+
+def _switch(env: Mapping[str, str], name: str, on: str, off: str, *, default: bool) -> bool:
+    """A two-word switch: `on` or `off` (any case), and nothing else. Unset or blank: `default`."""
+    raw = (env.get(name) or "").strip().lower()
+    if raw not in ("", on, off):
+        raise ConfigError(f"{name} must be {on} or {off}, got {env.get(name)!r}")
+    return default if not raw else raw == on
+
+
+def _roster(env: Mapping[str, str], admission: Admission) -> bool:
+    """HOSTED_KEY_ROSTER: `true` publishes the keys of this gateway's accounts in good standing for
+    the relay's reconciler (gateway/roster.py). Only a private gateway may: the roster keeps its
+    keys on a relay a directory governs, and a public gateway would vouch for anyone its provider
+    signs in."""
+    publish = _switch(env, "HOSTED_KEY_ROSTER", "true", "false", default=False)
+    if publish and not admission.restricted:
+        raise ConfigError(f"HOSTED_KEY_ROSTER=true vouches to the relay's reconciler for every account of this "
+                          f"gateway, and this gateway is public: set {DOMAINS_ENV} or {EMAILS_ENV} to the "
+                          "company's own domains or people, or unset it")
+    return publish
 
 
 def _homes_dir(env: Mapping[str, str], data_dir: Path) -> Path:
@@ -459,6 +481,14 @@ class Settings:
     thisbit: ThisbitIdentity | None = None
     # SERVE_HOSTED_CONSOLE: the gateway serves the hosted page at PUBLIC_PATH (gateway/hosted_console.py).
     serve_hosted_console: bool = False
+    # SIGNUPS=closed: no new account is made, whoever signs in; accounts that exist carry on.
+    signups_open: bool = True
+    # MAX_SIGNUPS_PER_IP_DAY: the accounts one network address (an IPv4 address, an IPv6 /64) may
+    # make in a UTC day. None: no address is counted or kept.
+    max_signups_per_ip_day: int | None = None
+    # HOSTED_KEY_ROSTER=true: the keys of the accounts in good standing are published, signed by
+    # GATEWAY_NSEC, for the relay's reconciler to keep (gateway/roster.py).
+    publish_hosted_roster: bool = False
 
     def __repr__(self) -> str:                  # never the secrets
         return f"Settings(public_origin={self.public_origin!r}, relay={self.relay_public_url!r})"
@@ -589,6 +619,9 @@ class Settings:
         ingress = _ingress(env)
         return cls(
             serve_hosted_console=_serve_hosted_console(env, path),
+            signups_open=_switch(env, "SIGNUPS", "open", "closed", default=True),
+            max_signups_per_ip_day=_positive_count(env, "MAX_SIGNUPS_PER_IP_DAY", None),
+            publish_hosted_roster=_roster(env, admission),
             legacy_origins=legacy,
             company=company,
             public_path=path,

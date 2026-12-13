@@ -34,7 +34,10 @@ others in [gateway/README.md](../gateway/README.md)) are not part of these edges
   shared with the key's other REQs), so one member mints at most that many codes a
   minute. Redeeming the code uses kind 28934. The default is one use within seven days.
   Removing a member leaves their outstanding invites valid until they expire or an
-  operator revokes them.
+  operator revokes them. This is `member_claims = true`, the default. With
+  `member_claims = false` a member's request is closed `restricted:`, and only the
+  relay's admin CLI mints, or a key that holds a role listing `createclaim` (the
+  [single container](deploy-to-render.md)'s owner).
 - **Run a private group.** Kind 9007 creates a NIP-29 group with its creator as admin.
   New groups are private and closed. Members can read the group's messages, signed
   state (39000–39003) and accepted moderation log. Admins can review pending joins

@@ -12,7 +12,8 @@
     POST /auth/logout                                cw_session cleared → 302 /#relay
     GET  /auth/logout                                a page whose button posts the logout
     GET  /api/me                                     the console's account panel; each room with
-                                                     keeper, role, epoch and held_epochs
+                                                     keeper, role, epoch and held_epochs; signed out,
+                                                     whether new accounts are open (`signups`)
     GET  /api/thisbit-identity                       {identity}: a short-lived Thisbit host assertion
                                                      for the signed-in account, when THISBIT_IDENTITY_SECRET
                                                      and THISBIT_SITE_KEY are set (gateway/thisbit.py)
@@ -44,7 +45,9 @@
     POST /api/invites      {room, role?, history?, target_email?}
                                                      the keeper's single-use nm1_ CLI invite into a
                                                      room: read-write and from-now unless said, and
-                                                     for one email address when target_email is set
+                                                     for one email address when target_email is set;
+                                                     it counts against the one daily quota an MCP
+                                                     client's mailbox_invite counts against too
     POST|GET|DELETE /mcp                             Streamable HTTP MCP, JWT bearer
     GET  /openapi.json, POST /tools/<tool>           the same tools as OpenAPI 3.1 operations
 
@@ -101,8 +104,19 @@ person only when the provider vouches for a listed address. It checks that at ea
   browser sign-in. With CONSOLE_MEMBERSHIP_URL set, the company's Console must also have said, at
   most membership.REVOCATION_LIMIT_S ago, that the person is still a member (gateway/membership.py):
   a no withdraws the admission, and no answer is 503.
-A public gateway (neither variable set) checks none of this. On either, each tool a bearer calls
-needs the scope mcp_bridge.needed_scope names, or it is 403 `insufficient_scope`.
+A public gateway (neither variable set) lists nobody, and still gives an account only to a
+verified email address (gateway/admission.py): /auth/callback refuses a sign-in whose ID token does
+not carry `email` with `email_verified: true` before anything is provisioned, whoever it is, and a
+bearer's first use makes an account under the same rule (an account that exists is reached by its
+bearer as before). On either, each tool a bearer calls needs the scope mcp_bridge.needed_scope
+names, or it is 403 `insufficient_scope`.
+
+New accounts are the operator's to stop and to slow, on any gateway: SIGNUPS=closed makes none
+(403 `signups_closed`), MAX_DAILY_SIGNUPS and MAX_SIGNUPS_PER_IP_DAY cap them for everyone and
+per network address (429), and an account its operator suspended (`gateway.migrate suspend`) is
+refused at every door, 403 `account_suspended`, from its next request on. With
+HOSTED_KEY_ROSTER=true the keys of the accounts in good standing are published for the relay's
+reconciler (gateway/roster.py): at start, before each enrollment, and after an admission ends.
 
 nostr-mailbox internals used here: `mcp_http._ARGUMENT_CODES` (which tool refusals are 400) and
 `mcp_http._media` (an Accept header's media types)."""
@@ -110,7 +124,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import html
+import ipaddress
 import json
 import logging
 import math
@@ -127,14 +143,14 @@ import jwt
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from jwt import PyJWKClientConnectionError
-from nostr_mailbox import backend, mcp, mcp_http, origin
+from nostr_mailbox import backend, mcp, mcp_http, origin, spool
 from nostr_mailbox.errors import NostrError
 from nostr_mailbox.profile import ProfileError
 from nostr_mailbox.relay import RelayError, RelayRejected
 from starlette.datastructures import MutableHeaders
 
 from . import hosted_console
-from .admission import NotAdmitted
+from .admission import NotAdmitted, suspended
 from .config import Settings
 from .errors import ApiError
 from .mcp_bridge import (
@@ -551,12 +567,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     bridge = Bridge(settings, provisioner)
     membership = Membership(settings.membership) if settings.membership is not None else None
     ready: set[str] = set()         # subjects whose home this process has written
+    roster = provisioner.roster     # None unless HOSTED_KEY_ROSTER=true
     watch = RoomWatch(settings, provisioner.dial)
     admission = settings.admission
     host_cookies = admission.restricted and settings.secure_cookies
     session_cookie = "__Host-cw_session" if host_cookies else SESSION_COOKIE
     state_cookie = "__Host-cw_oauth" if host_cookies else STATE_COOKIE
     state_path = "/" if host_cookies else "/auth"
+
+    async def keep_roster(stale: asyncio.Event) -> None:
+        """Publish the hosted roster (gateway/roster.py) whenever it is marked stale: at start, and
+        after an admission ended. One that cannot be published is logged whole and tried again
+        after nostr-mailbox's own longest redial wait, until it is."""
+        while True:
+            await stale.wait()
+            stale.clear()
+            try:
+                await blocking(roster.publish)
+            except (NostrError, OSError, ApiError) as exc:
+                log.error("the hosted roster was not published (%s: %s): the reconciler keeps the last one the relay "
+                          "holds. Tried again in %d s", type(exc).__name__, exc, spool.RECONNECT_MAX_SECONDS,
+                          exc_info=exc)
+                await asyncio.sleep(spool.RECONNECT_MAX_SECONDS)
+                stale.set()
 
     async def sweep_sessions(opened: asyncio.Event) -> None:
         """Close each MCP session when the newest bearer that used it expires: wait for the
@@ -596,10 +629,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.warning("LEGACY_UNSCOPED_CLIENTS: %d provider client(s) run every tool with a token that carries no "
                         "tool scope. Take each off the list once it has been authorized again with %s",
                         len(settings.legacy_unscoped_clients), ", ".join(TOOL_SCOPES))
+        if not settings.signups_open:
+            log.warning("SIGNUPS=closed: no new account is made here, whoever signs in. Accounts that exist carry on")
+        if settings.max_signups_per_ip_day is not None:
+            log.info("one network address (an IPv4 address, an IPv6 /64) makes at most %d account(s) a UTC day "
+                     "(MAX_SIGNUPS_PER_IP_DAY), counted by the client address uvicorn reports: it takes a proxy's "
+                     "X-Forwarded-For only from FORWARDED_ALLOW_IPS (%s). Behind a proxy that is not listed there, "
+                     "every sign-in counts as the proxy's one address", settings.max_signups_per_ip_day,
+                     os.environ.get("FORWARDED_ALLOW_IPS") or "unset: loopback alone")
+        elif not admission.restricted:
+            log.warning("this public gateway counts no signups per network address (MAX_SIGNUPS_PER_IP_DAY is unset): "
+                        "MAX_DAILY_SIGNUPS (%d a day, for everyone together) is its only signup limit",
+                        settings.max_daily_signups)
         loop, opened = asyncio.get_running_loop(), asyncio.Event()
         app.state.loop = loop
         sessions.opened = partial(loop.call_soon_threadsafe, opened.set)
         sweeper = loop.create_task(sweep_sessions(opened))
+        roster_task = None
+        if roster is not None:
+            stale = asyncio.Event()
+            roster.stale = partial(loop.call_soon_threadsafe, stale.set)
+            stale.set()                         # what the relay holds may predate this process
+            roster_task = loop.create_task(keep_roster(stale))
+            log.info("HOSTED_KEY_ROSTER: the keys of the accounts in good standing are published as %s for the "
+                     "relay's reconciler to keep (its GATEWAY_PUBKEY)", npub(provisioner.gateway_signer.pubkey))
         # What every post this process signs for an account carries in its `meta`: never this
         # pod's host name (config.HOSTED_META_KEYS). nostr-mailbox reads it from the process
         # environment at each post; it is put back as it was when the app stops.
@@ -612,6 +665,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             sweeper.cancel()
             sessions.opened = None
+            if roster_task is not None:
+                roster_task.cancel()
+                roster.stale = None
             if meta_keys_before is None:
                 os.environ.pop(origin.META_KEYS_ENV, None)
             else:
@@ -635,9 +691,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """`fn(*args)` on the MCP thread pool. The bearer is checked before it runs and again
         by `fn` once the account's lock is held (`authorize`), before each tool call of a batch:
         on a private gateway, everything `check_bearer_access` checks; on a public one, that it
-        has not expired, so a call queued behind the lock or late in a batch never acts after
-        its bearer did."""
-        authorize = partial(check_bearer_access if admission.restricted else check_bearer_expiry, request)
+        has not expired and its account is not suspended, so a call queued behind the lock or late
+        in a batch never acts after its bearer did."""
+        authorize = partial(check_bearer_access if admission.restricted else check_bearer_public, request)
 
         def dispatch():
             authorize()
@@ -735,6 +791,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     subject = _digest
 
+    def signup_source(request: Request) -> str | None:
+        """Which network a new account's sign-in came from, for MAX_SIGNUPS_PER_IP_DAY: a keyed
+        digest (HMAC under SESSION_SECRET) of the client's IPv4 address, or of its IPv6 /64, the
+        one subnet an IPv6 site is given (RFC 6177), so neither the address nor anything that
+        leads back to it is kept. None when no per-address limit is set. The address is the one
+        uvicorn reports as the client: a proxy's X-Forwarded-For counts only from
+        FORWARDED_ALLOW_IPS, uvicorn's own setting."""
+        if settings.max_signups_per_ip_day is None:
+            return None
+        host = request.client.host if request.client is not None else None
+        try:
+            address = ipaddress.ip_address(host or "")
+        except ValueError as exc:
+            log.error("%s %s: MAX_SIGNUPS_PER_IP_DAY is set, and this request names no client address (%r): no "
+                      "account is made for it", request.method, request.url.path, host)
+            raise ApiError("client_address_unknown", "This relay counts new accounts per network address, and could "
+                           "not tell which one this sign-in came from. No account was made.", status=500) from exc
+        if address.version == 6 and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        network = (str(address) if address.version == 4
+                   else str(ipaddress.ip_network((address, 64), strict=False).network_address) + "/64")
+        return hmac.new(settings.session_secret, b"crosswire-gateway/signup-source/v1\x1f" + network.encode("ascii"),
+                        hashlib.sha256).hexdigest()[:32]
+
+    def admission_ended(sub: str) -> None:
+        """The account `sub` lost its admission (a refused sign-in, an address the allowlists no
+        longer admit, the Console's withdrawal). With a hosted roster its key leaves the roster, so
+        the relay's reconciler evicts it, and its relay membership is forgotten here, so a later
+        admission enrolls it again. Blocking: SQLite."""
+        if roster is not None:
+            store.forget_membership(sub)
+            roster.changed()
+
     def session_admitted(session: dict, user: User) -> bool:
         """A private gateway's session holds while the address it was admitted with is still
         admitted and is still the account's recorded email. A cookie from before the gateway
@@ -801,6 +890,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             known = store.account_sub(principal.account_id)
             if known is not None:
                 store.begin_admission(known, None, secrets.token_urlsafe(16), now, now, settings.oauth_state_ttl_s)
+                admission_ended(known)
             log.info("principal of Console account %s refused by the allowlists", principal.account_id)
             raise
         sub = store.principal_sub(principal.account_id, address, made_prefix=ACCOUNT_PREFIX)
@@ -819,17 +909,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if store.principal_stale(sub, issued_from):         # before anything is made for it
             raise withdrawn
         known = store.user(sub)
-        if known is None or known.joined_relay_at is None:
-            provisioner.ensure_user_provisioned(sub, address, principal.name, record_login=False, authorize=holds)
+        if known is not None and known.suspended_at is not None:
+            raise suspended()
+
+        def admit() -> None:
+            if store.admit_principal(sub, address, secrets.token_urlsafe(16), fresh=fresh and known is None, now=now,
+                                     issued_from=issued_from) is None:
+                raise withdrawn
+
+        def provision() -> None:
+            provisioner.ensure_user_provisioned(sub, address, principal.name, record_login=False, authorize=holds,
+                                                source=signup_source(request) if known is None else None)
             if fresh:
                 store.claim_account(sub, principal.account_id)
             log.info("Console account %s %s", principal.account_id,
                      "made its account" if fresh else "finished the account it took over")
-        elif not fresh and known.account_id is None:
-            raise RuntimeError(f"the account {subject(sub)} was found for a principal but names no Console account")
-        if store.admit_principal(sub, address, secrets.token_urlsafe(16), fresh=fresh and known is None, now=now,
-                                 issued_from=issued_from) is None:
-            raise withdrawn
+
+        if known is None:
+            # A new account: made first (its key is on the hosted roster from the moment it has
+            # one), then admitted.
+            provision()
+            admit()
+        else:
+            if not fresh and known.account_id is None and known.joined_relay_at is not None:
+                raise RuntimeError(f"the account {subject(sub)} was found for a principal but names no Console account")
+            # An account that exists is admitted before its key is enrolled (again): the hosted
+            # roster lists an admitted account's key, and an enrollment the roster does not cover
+            # would be evicted by the relay's reconciler.
+            admit()
+            if known.joined_relay_at is None:
+                provision()
         if principal.identities is not None:
             store.link_identities(settings.oidc_issuer, sub, [subject for issuer, subject in principal.identities
                                                               if issuer == settings.oidc_issuer], now=now)
@@ -859,7 +968,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             user = store.private_user(session["sub"], session["sid"])
         else:
             user = store.user(session["sub"])
-        if user is None or user.joined_relay_at is None:
+        if user is None or user.joined_relay_at is None or user.suspended_at is not None:
             return None
         if session["exp"] <= time.time():
             return None
@@ -903,6 +1012,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.state.bearer_claims.expires_at + CLOCK_LEEWAY_S <= time.time():
             raise ApiError("unauthorized", "The bearer token expired.", status=401)
 
+    def check_bearer_public(request: Request) -> None:
+        """What a public gateway checks of a bearer again once its account's lock is held: that it
+        has not expired, and that its account was not suspended meanwhile. Blocking: SQLite."""
+        check_bearer_expiry(request)
+        user = store.user(request.state.bearer_sub)
+        if user is not None and user.suspended_at is not None:
+            raise suspended()
+
     def end_open(sub: str) -> None:
         """End what the account `sub` holds open: its MCP sessions and streams, and its room streams,
         which wake, find no admission and say signed_out. Event loop only."""
@@ -917,6 +1034,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         now = time.time()
         store.begin_admission(sub, None, secrets.token_urlsafe(16), now, now, settings.oauth_state_ttl_s,
                               by_console=True)
+        admission_ended(sub)
         if membership is not None:
             membership.forget(sub)
         app.state.loop.call_soon_threadsafe(end_open, sub)
@@ -1065,20 +1183,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.error("sign-in could not reach the provider at %s: %s", settings.oidc_base, exc, exc_info=exc)
             return failed(502, f"The sign-in provider could not be reached ({type(exc).__name__}). "
                                "Try again in a minute.")
-        admitted = None
         revision = None
-        if admission.restricted:
-            try:
-                admitted = admission.admit(claims.email, verified=claims.email_verified)
-            except NotAdmitted as exc:
-                # Refused before anything is provisioned. An account this subject already
-                # holds loses its recorded email, so the sessions it holds elsewhere end too.
+        try:
+            admitted = admission.admit(claims.email, verified=claims.email_verified)
+        except NotAdmitted as exc:
+            # Refused before anything is provisioned: a sign-in without a verified address makes
+            # no account on any gateway, public or private. On a private one, an account this
+            # subject already holds loses its recorded email, so the sessions it holds elsewhere
+            # end too.
+            if admission.restricted:
                 await blocking(store.begin_admission, claims.sub, None, state, flow["created_at"],
                                time.time(), settings.oauth_state_ttl_s)
-                response = failed(exc.status, exc.message)
-                forget(response, state_cookie, state_path)
-                forget(response, session_cookie, "/")
-                return response
+                await blocking(admission_ended, claims.sub)
+            log.info("sign-in of %s refused: %s", subject(claims.sub), exc.code)
+            response = failed(exc.status, exc.message)
+            forget(response, state_cookie, state_path)
+            forget(response, session_cookie, "/")
+            return response
+        if admission.restricted:
             revision = await blocking(store.begin_admission, claims.sub, admitted, state, flow["created_at"],
                                       time.time(), settings.oauth_state_ttl_s)
             if revision is None:
@@ -1092,10 +1214,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                status=401)
 
         try:
+            # Only a new account is counted against its network address.
+            source = signup_source(request) if await blocking(store.user, claims.sub) is None else None
             user = await blocking(provisioner.ensure_user_provisioned, claims.sub,
                                   None if admission.restricted else claims.email, claims.name,
-                                  record_login=not admission.restricted, authorize=sign_in_holds)
+                                  record_login=not admission.restricted, authorize=sign_in_holds, source=source)
         except QuotaExceeded as exc:
+            log.warning("sign-in of %s made no account: %s (%s of %s)", subject(claims.sub), exc.code, exc.used,
+                        exc.limit)
             return failed(exc.status, exc.message)
         except ApiError as exc:
             log.log(logging.ERROR if exc.status >= 500 else logging.WARNING,
@@ -1152,6 +1278,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                            "Referrer-Policy": LOGOUT_PAGE_REFERRER})
 
     # ------------------------------------------------------------------ the console's API
+    # What a signed-out console is told of new accounts: "open", or "closed" (SIGNUPS=closed).
+    signups = "open" if settings.signups_open else "closed"
+
     def me_payload(user: User, *, principal: bool) -> dict:
         rooms = store.rooms(user.sub)
         return {"enabled": True, "authenticated": True, "relay_url": settings.relay_public_url,
@@ -1169,8 +1298,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if embedded(request):
             if principal_of(request) is None:
                 return JSONResponse({"enabled": True, "authenticated": False, "principal": True,
-                                     "relay_url": settings.relay_public_url, "mcp_url": settings.mcp_url},
-                                    headers=NO_STORE)
+                                     "relay_url": settings.relay_public_url, "mcp_url": settings.mcp_url,
+                                     "signups": signups}, headers=NO_STORE)
             user = await blocking(principal_enter, request)
             await home_ready(user)
             return JSONResponse(await blocking(me_payload, user, principal=True), headers=NO_STORE)
@@ -1180,8 +1309,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not admission.restricted or await signed_in(request) is not None:
                 return JSONResponse(payload, headers=NO_STORE)
         response = JSONResponse({"enabled": True, "authenticated": False, "login_url": "/auth/login",
-                                 "relay_url": settings.relay_public_url, "mcp_url": settings.mcp_url},
-                                headers=NO_STORE)
+                                 "relay_url": settings.relay_public_url, "mcp_url": settings.mcp_url,
+                                 "signups": signups}, headers=NO_STORE)
         if request.cookies.get(session_cookie):
             forget(response, session_cookie, "/")
         return response
@@ -1738,6 +1867,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             sub = await blocking(store.bearer_sub, settings.oidc_issuer, claims.sub, made_prefix=ACCOUNT_PREFIX)
             request.state.bearer_sub = sub
             user = None if sub is None else await blocking(store.private_user, sub)
+            held = None if sub is None or user is not None else await blocking(store.user, sub)
+            if held is not None and held.suspended_at is not None:
+                raise suspended()
             if user is None or user.joined_relay_at is None:
                 raise NotAdmitted("sign_in_required", "This relay is private, and an account here begins with a "
                                   f"browser sign-in at {sign_in_at(request)}. Sign in there, then "
@@ -1782,15 +1914,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request.state.admission_revision = user.admission_revision
                 await recheck(request)
             return user
-        if claims.sub in ready:
-            user = await blocking(store.user, claims.sub)
-            if user is not None and user.joined_relay_at is not None:
-                return user
+        known = await blocking(store.user, claims.sub)
+        if known is not None and known.suspended_at is not None:
+            log.info("bearer of %s refused: account_suspended", subject(claims.sub))
+            return forbidden(suspended())
+        if known is not None and known.joined_relay_at is not None and claims.sub in ready:
+            return known
+        source = None
+        if known is None:
+            # A bearer makes an account only for a verified address, as a browser sign-in does.
+            # An account that exists is reached as it always was, whatever its token carries.
+            try:
+                admission.admit(claims.email, verified=claims.email_verified)
+            except NotAdmitted as exc:
+                log.info("bearer of %s makes no account: %s", subject(claims.sub), exc.code)
+                return forbidden(NotAdmitted(exc.code, f"{exc.message} Or sign in at {sign_in_at(request)} first: an "
+                                             "account made there is reached by this token as it is."))
+            source = signup_source(request)
         # The bearer's expiry is checked again once the account's lock is held: a first use that
         # waited behind another request until its bearer expired creates no account, relay
         # membership or room.
         user = await blocking(provisioner.ensure_user_provisioned, claims.sub, claims.email, claims.name,
-                              record_login=False, authorize=partial(check_bearer_expiry, request))
+                              record_login=False, authorize=partial(check_bearer_expiry, request), source=source)
         ready.add(user.sub)
         return user
 

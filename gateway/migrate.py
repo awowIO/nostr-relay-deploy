@@ -1,10 +1,24 @@
 """Operator tools for a gateway's database. Run them in the gateway's image, with the gateway's own
 environment (the same DATA_DIR and KEY_ENCRYPTION_KEY), while the gateway is stopped: it runs one
-replica, and these tools write what it reads.
+replica, and these tools write what it reads. `accounts`, `suspend` and `unsuspend` are the
+exception: each is one read or one row's change, and may run beside a serving gateway.
 
     python -m gateway.migrate accounts
-        Every account row: its subject (as the log names it, a digest), recorded email, Console
-        account and provider links. What `link-account` needs to decide by hand.
+        Every account row: its subject (as the log names it, a digest), recorded email, relay key,
+        Console account, provider links and when it was suspended. What `link-account` and
+        `suspend` need to decide by hand.
+
+    python -m gateway.migrate suspend (--sub <sub> | --email <address>)
+    python -m gateway.migrate unsuspend (--sub <sub> | --email <address>)
+        Suspend an account, or lift that. A suspended account is refused at every door from its
+        next request on (403 `account_suspended`): browser sign-in and session, Console principal,
+        bearer, each tool call of an open MCP session and each frame of an open stream. Its rooms,
+        keys and invites stay as they are, so lifting the suspension gives all of it back. --email
+        names every account recorded with that address. The gateway is one member of the relay
+        among others and removes no key from it: the account's own relay key (`npub` below) and
+        any CLI seat it invited stay enrolled until the relay's operator removes them (`ncli relay
+        members remove <npub>`), or, with HOSTED_KEY_ROSTER=true, until the relay's reconciler
+        evicts the account's key, which leaves the roster this tool then publishes again.
 
     python -m gateway.migrate link-account --sub <sub> --account-id <id>
         The account row <sub> is the Console account <id>. For the case the first principal cannot
@@ -34,9 +48,14 @@ import sys
 import time
 from collections.abc import Sequence
 
+from nostr_mailbox import bech32
+from nostr_mailbox.errors import NostrError
 from nostr_mailbox.profile import ProfileError, canonical_relay_url
 
+from .admission import parse_address
 from .config import ConfigError, Settings
+from .errors import ApiError
+from .provisioning import Provisioner
 from .store import Sealer, SealError, Store
 
 
@@ -57,8 +76,53 @@ def _canonical(value, where: str) -> str:
 
 def accounts(store: Store) -> dict:
     return {"accounts": [{"sub": row["sub"], "digest": _digest(row["sub"]), "email": row["email"],
-                          "account_id": row["account_id"], "links": row["links"].split("; ") if row["links"] else []}
+                          "npub": bech32.encode(bech32.NPUB, bytes.fromhex(row["pubkey"])),
+                          "account_id": row["account_id"], "suspended_at": row["suspended_at"],
+                          "links": row["links"].split("; ") if row["links"] else []}
                          for row in store.account_rows()]}
+
+
+def _named(store: Store, sub: str | None, email: str | None) -> list[str]:
+    """The account rows --sub or --email names: one subject, or every account recorded with the address."""
+    if sub is not None:
+        if store.user(sub) is None:
+            raise MigrationError(f"no account row {sub!r} (see `accounts`)")
+        return [sub]
+    try:
+        address = parse_address(email or "")[0]
+    except ValueError as exc:
+        raise MigrationError(f"--email {email!r} {exc}") from exc
+    subs = store.subs_by_email(address)
+    if not subs:
+        raise MigrationError(f"no account is recorded with {address} (see `accounts`)")
+    return subs
+
+
+def suspension(store: Store, settings: Settings, sub: str | None, email: str | None, *, suspend: bool,
+               now: float) -> dict:
+    """Suspend the accounts --sub or --email names, or lift that; then, on a gateway that
+    publishes a hosted roster, publish it again, so the relay's reconciler learns of it now and
+    not at the gateway's next start."""
+    changed = []
+    for named in _named(store, sub, email):
+        user = store.user(named)
+        if suspend:
+            at = store.suspend(named, now)
+        else:
+            store.unsuspend(named)
+            at = None
+        changed.append({"sub": named, "digest": _digest(named), "email": user.email,
+                        "npub": bech32.encode(bech32.NPUB, bytes.fromhex(user.pubkey)), "suspended_at": at})
+    said = {"suspended" if suspend else "unsuspended": changed}
+    if settings.publish_hosted_roster:
+        try:
+            said["roster"] = Provisioner(settings, store).roster.publish()
+        except (NostrError, OSError, ApiError) as exc:
+            raise MigrationError(f"{'suspended' if suspend else 'unsuspended'} {len(changed)} account(s), but the hosted "
+                                 f"roster was not published ({type(exc).__name__}: {exc}): the relay's reconciler keeps "
+                                 "the roster the relay holds until this gateway publishes again, at its next start or "
+                                 "when this tool is run again") from exc
+    return said
 
 
 def link_account(store: Store, sub: str, account_id: str) -> dict:
@@ -147,6 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
     link = tools.add_parser("link-account", help="record that an account row is a Console account")
     link.add_argument("--sub", required=True, help="the account row's subject (from `accounts`)")
     link.add_argument("--account-id", required=True, help="the Console account id")
+    for name, what in (("suspend", "refuse an account at every door until it is unsuspended"),
+                       ("unsuspend", "lift an account's suspension")):
+        tool = tools.add_parser(name, help=what)
+        which = tool.add_mutually_exclusive_group(required=True)
+        which.add_argument("--sub", help="the account row's subject (from `accounts`)")
+        which.add_argument("--email", help="every account recorded with this email address")
     move = tools.add_parser("move-relay", help="move sealed keyrings and declarations onto RELAY_PUBLIC_URL")
     move.add_argument("--from", dest="old", required=True, help="the relay URL the database names today")
     move.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
@@ -168,6 +238,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             said = accounts(store)
         elif args.tool == "link-account":
             said = link_account(store, args.sub, args.account_id)
+        elif args.tool in ("suspend", "unsuspend"):
+            said = suspension(store, settings, args.sub, args.email, suspend=args.tool == "suspend", now=time.time())
         else:
             said = move_relay(store, sealer, settings, args.old, apply=not args.dry_run,
                               cancel_invites=not args.keep_invites, now=time.time())

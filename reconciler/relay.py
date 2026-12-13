@@ -11,6 +11,11 @@ implementation: a person with the same access would run the same commands.
   approve` and `topic revoke`, run in this process as its CLI runs them. The home is written
   from KEEPER_KEY at start and may sit on a memory-backed tmpfs: a room's keyring comes back
   from the backup its keeper addresses to itself on the relay (`topic create` restores it).
+- `Keeper.hosted_keys`: the gateway's hosted roster, read from the relay: the keys of the
+  gateway's own accounts in good standing, in one event the gateway's key signs (kind 30078, `d`
+  "crosswire/hosted-keys", content {"v": 1, "keys": [...]}; gateway/roster.py writes it). It is
+  taken from GATEWAY_PUBKEY alone, the newest one the relay holds, and read strictly: one that
+  is not exactly that shape is RosterError, never a shorter list.
 - `relay_info`: the relay's NIP-11 document, read where the reconciler dials it.
 """
 from __future__ import annotations
@@ -18,11 +23,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import subprocess
 from pathlib import Path
 
 from nostr_mailbox import bech32, cli, identity, secp256k1
 from nostr_mailbox._files import make_private_dirs, write_private
+from nostr_mailbox.errors import NostrError
 from nostr_mailbox.groups import Topic
 from nostr_mailbox.identity import load_identity
 from nostr_mailbox.keyring import KeyRing
@@ -33,6 +40,16 @@ from .config import Settings
 
 log = logging.getLogger("reconciler")
 PERSONA = "keeper"
+# The gateway's hosted roster (gateway/roster.py, which a test holds to these): an addressable
+# NIP-78 event of the gateway's own key.
+ROSTER_KIND = 30078
+ROSTER_D = "crosswire/hosted-keys"
+ROSTER_VERSION = 1
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+class RosterError(NostrError):
+    """The gateway's hosted roster on the relay is not one this reconciler reads."""
 
 
 class AdminError(Exception):
@@ -165,6 +182,35 @@ class Keeper:
             roles = Topic(client, room, operators=trust.operator_pubkeys).roles()
         roles.pop(self.pubkey, None)
         return roles
+
+    def hosted_keys(self, gateway: str) -> frozenset[str] | None:
+        """The keys the gateway `gateway` (its public key, 64 hex) lists as its own accounts in
+        good standing: its newest hosted roster on the relay, whose signature and author the
+        relay client has checked. None when the relay holds none: that gateway has published no
+        roster (it runs without HOSTED_KEY_ROSTER=true, or has not started). RosterError for one
+        that is not a roster of this version."""
+        trust = Trust.load(self.declaration)
+        signer = load_identity(PERSONA, base=self.home).signer(timeout_s=self.timeout_s)
+        with RelayClient(trust.relay, signer, timeout_s=self.timeout_s, allow_cleartext=trust.allow_cleartext,
+                         auth_url=trust.relay_auth_url) as client:
+            held = client.query({"kinds": [ROSTER_KIND], "authors": [gateway], "#d": [ROSTER_D]})
+        rosters = [event for event in held
+                   if event.pubkey == gateway and event.kind == ROSTER_KIND and event.values("d") == [ROSTER_D]]
+        if not rosters:
+            return None
+        # The newest; of two stamped the same second, the one NIP-01 has a relay keep (the lower id).
+        newest = min(rosters, key=lambda event: (-event.created_at, event.id))
+        try:
+            body = json.loads(newest.content)
+        except json.JSONDecodeError as exc:
+            raise RosterError(f"the hosted roster {newest.id[:12]}… of {gateway[:12]}… is not JSON: {exc}") from exc
+        keys = body.get("keys") if isinstance(body, dict) else None
+        if (not isinstance(body, dict) or body.keys() != {"v", "keys"} or type(body["v"]) is not int
+                or body["v"] != ROSTER_VERSION or not isinstance(keys, list)
+                or not all(isinstance(key, str) and _HEX64.fullmatch(key) for key in keys)):
+            raise RosterError(f"the hosted roster {newest.id[:12]}… of {gateway[:12]}… is not "
+                              f'{{"v": {ROSTER_VERSION}, "keys": [<64 hex>, …]}}: nothing was taken from it')
+        return frozenset(keys)
 
     def sync(self, room: str) -> dict:
         """`topic sync`: the keeper's duty, safe to repeat. Every member that reads the room is

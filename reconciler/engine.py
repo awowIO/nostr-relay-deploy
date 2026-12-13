@@ -7,10 +7,11 @@
          a. each listed room: created if it is new; keys the document no longer lists are
             revoked (the room rotates), and roles that take something away are applied;
          b. every key on the relay that is neither in the directory, nor the keeper's, nor the
-            gateway's, nor on this data plane's own allowlist is revoked from every other room this
-            keeper keeps, then evicted from the relay, and every open invite code is revoked. A key
-            the directory never listed goes like one that left it: a person who is removed may have
-            let a second key in with an invite;
+            gateway's, nor one the gateway lists as an account of its own in good standing (its
+            hosted roster), nor on this data plane's own allowlist is revoked from every other
+            room this keeper keeps, then evicted from the relay, and every open invite code is
+            revoked. A key the directory never listed goes like one that left it: a person who is
+            removed may have let a second key in with an invite;
          c. keys the document lists are enrolled on the relay;
          d. each listed room admits its new keys and applies the roles that give something.
             A sealed room does that only for a key one of its pinned owners approved.
@@ -18,7 +19,10 @@
 
 It fails static. With no document, or one that is refused, nothing changes. A step that fails
 is logged here in full, named in the receipt by a code, and tried again by the next pass; the
-steps after it still run.
+steps after it still run. Where a gateway runs (GATEWAY_PUBKEY), so does its hosted roster: a
+pass that cannot read one evicts no key the directory never listed, since it cannot tell a
+stranger from the gateway's own accounts, and says `keeper_failed` for the gateway's key. A key
+the directory listed once and lists no more still leaves in that pass.
 
 The keeper is one key under the relay's per-key budgets (relay.yaml `limits`), and one `topic
 approve` or `topic revoke` is some seventy to a hundred reads. When the relay says
@@ -234,7 +238,7 @@ class Reconciler:
                 run.did("relay.enroll", pubkey=self.keeper.pubkey)
             members = listed
         if members is None:                         # no admin CLI: nothing else can be read or changed
-            return self._observed(run, info, None, {})
+            return self._observed(run, info, None, {}, frozenset())
 
         if run.now < state.quiet_until:
             log.info("the keeper stays quiet for %ds more: the relay rate-limited it, and its budget is filling",
@@ -243,15 +247,27 @@ class Reconciler:
             run.error("rate_limited")
         wanted = set(desired.members)
         kept = {self.keeper.pubkey, *self.settings.relay_allowlist}
+        hosted: frozenset[str] | None = frozenset()
         if self.settings.gateway_pubkey is not None:
             kept.add(self.settings.gateway_pubkey)
+            hosted = self._hosted(run)
+            kept |= hosted or frozenset()
         # Keys the directory listed once and lists no more, whether or not they are still on the relay
         # (they leave every room), and every other key on it that nothing here vouches for.
         leaving = (state.managed_members | members) - wanted - kept
+        if hosted is None:
+            # No roster could be read: a key the directory never listed may be an account of the
+            # gateway's, so none of them leaves in this pass.
+            held_back = sorted((leaving & members) - state.managed_members)
+            leaving &= state.managed_members
+            if held_back:
+                log.error("%d key(s) on the relay are in no directory and stay this pass: without the gateway's "
+                          "hosted roster they cannot be told from its accounts", len(held_back))
         strangers = sorted((leaving & members) - state.managed_members)
         if strangers:
             log.warning("evicting %d key(s) that are on the relay and in no directory, and are not the keeper's, the "
-                        "gateway's (GATEWAY_PUBKEY) or on RELAY_ALLOWLIST: %s", len(strangers), ", ".join(strangers))
+                        "gateway's (GATEWAY_PUBKEY), on its hosted roster or on RELAY_ALLOWLIST: %s", len(strangers),
+                        ", ".join(strangers))
         rooms = list(desired.rooms)
         start = next((index for index, room in enumerate(rooms) if room.id == state.resume_room), 0)
         rooms = rooms[start:] + rooms[:start]       # where the last pass was rate-limited, if it was
@@ -292,7 +308,28 @@ class Reconciler:
         for room in rooms:
             if room.id in views:
                 self._give(run, room, views[room.id], members)
-        return self._observed(run, info, members, views)
+        return self._observed(run, info, members, views, hosted or frozenset())
+
+    def _hosted(self, run: _Pass) -> frozenset[str] | None:
+        """The keys on the gateway's hosted roster (`Keeper.hosted_keys`), or None, with the
+        failure recorded for the gateway's key, when this pass cannot read one: the relay refused
+        or rate-limited the keeper, the roster is not one this reconciler reads, the keeper is
+        staying quiet, or the gateway has published none."""
+        gateway = self.settings.gateway_pubkey
+        if run.throttled:
+            log.warning("the gateway's hosted roster is not read while the keeper stays quiet")
+            return None
+        roster: list[frozenset[str] | None] = []
+        with self._step(run, "reading the gateway's hosted roster", pubkey=gateway):
+            roster.append(self.keeper.hosted_keys(gateway))
+        if not roster:
+            return None
+        if roster[0] is None:
+            log.error("the gateway %s has published no hosted roster on the relay: start it with "
+                      "HOSTED_KEY_ROSTER=true (gateway/README.md), or its accounts' keys cannot be told from "
+                      "strangers", gateway)
+            run.error("keeper_failed", pubkey=gateway)
+        return roster[0]
 
     def _held(self, room_id: str) -> bool:
         """Whether the keeper's home holds the room: its declaration and its keyring."""
@@ -439,7 +476,8 @@ class Reconciler:
             run.error("no_owner", room=room.id)
 
     # ---------------------------------------------------------------------- observing
-    def _observed(self, run: _Pass, info: RelayInfo, members: set[str] | None, views: dict[str, _RoomView]) -> dict:
+    def _observed(self, run: _Pass, info: RelayInfo, members: set[str] | None, views: dict[str, _RoomView],
+                  hosted: frozenset[str]) -> dict:
         state, rooms = run.state, []
         for room in run.desired.rooms:
             view = views.get(room.id)
@@ -455,9 +493,11 @@ class Reconciler:
                         "gates": {gate: getattr(info, gate) for gate in contract.GATES}},
             "drift": drift(run.desired, self.settings.running_images, info),
             # `enrolled` is every key on the relay, the keeper's, the gateway's and the allowlist's
-            # included; `managed` is how many of them the directory lists.
+            # included; `managed` is how many of them the directory lists, and `hosted` how many
+            # the gateway's roster does.
             "members": {} if members is None else {"enrolled": len(members),
-                                                    "managed": len(members & set(run.desired.members))},
+                                                    "managed": len(members & set(run.desired.members)),
+                                                    "hosted": len(members & hosted)},
             "rooms": rooms,
             "unlisted_rooms": len(state.rooms - {room.id for room in run.desired.rooms}),
             "store": {"total_bytes": usage.total, "used_bytes": usage.used},

@@ -230,6 +230,14 @@ def fresh_key() -> Key:
     return Key.numbered(next(_key_counter))
 
 
+def single_entrypoint():
+    """render/entrypoint.py, the single container's start, as a module."""
+    if str(REPO / "render") not in sys.path:
+        sys.path.insert(0, str(REPO / "render"))
+    import entrypoint
+    return entrypoint
+
+
 # =========================================================================== fixtures
 @pytest.fixture(scope="session")
 def example_ws(tmp_path_factory) -> Path:
@@ -1425,6 +1433,27 @@ def test_compose_hydrates_one_host_with_the_same_relay_config(build):
         assert line in shared, line
 
 
+def test_member_claims_is_a_setting_and_a_configuration_from_before_it_keeps_true(tmp_path):
+    """`member_claims` chooses whether every member mints invite codes. A configuration written
+    before it was a setting has none, and renders what the relay always did; no Kubernetes or
+    Compose relay names a role of its own."""
+    data = example_dict()
+    assert data["member_claims"] is True, "the example keeps what the relay always did"
+    path = tmp_path / "relay.local.toml"
+    for value, said in ((True, "  memberClaims: true\n"), (False, "  memberClaims: false\n")):
+        path.write_text(dump_toml({**data, "member_claims": value}))
+        for render in (hydrate.compose_files, hydrate.kubernetes_files):
+            relay = render(hydrate.load_config(path))["relay.yaml"]
+            assert said in relay and relay_settings(relay)["membership.memberClaims"] is value
+            assert "roles:" not in relay.split("membership:")[1].split("groups:")[0]
+    path.write_text(dump_toml({key: value for key, value in data.items() if key != "member_claims"}))
+    assert hydrate.load_config(path)["relay"]["member_claims"] is True
+    assert "  memberClaims: true\n" in hydrate.compose_files(hydrate.load_config(path))["relay.yaml"]
+    path.write_text(dump_toml({**data, "member_claims": "false"}))
+    with pytest.raises(hydrate.ConfigError, match="member_claims must be true or false"):
+        hydrate.load_config(path)
+
+
 def test_relay_yaml_turns_on_self_service_invites_groups_and_recipient_only_kinds(build):
     settings = relay_settings((build / "compose" / "relay.yaml").read_text())
     assert settings["membership.memberClaims"] is True, "members mint invites over REQ kind 28935"
@@ -1820,7 +1849,7 @@ class Routed(NamedTuple):
 
 
 # The backends, by the name each edge gives them.
-BACKENDS = {"relay:5500": "relay", f"{hydrate.STATEFULSET_NAME}:5500": "relay",
+BACKENDS = {"relay:5500": "relay", f"{hydrate.STATEFULSET_NAME}:5500": "relay", hydrate.SINGLE_UPSTREAM: "relay",
             f"{hydrate.CONSOLE_NAME}:{hydrate.CONSOLE_PORT}": "console"}
 # The paths ncli answers at (relay.yaml keeps its default uploadPaths and blobPrefix): its root,
 # its two upload paths and its blobs.
@@ -1841,13 +1870,20 @@ def _stripped(path: str, prefix: str, edge: str) -> str:
     return rest
 
 
-def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict[str, str]) -> Routed | None:
+def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict[str, str], *,
+                site: str = "{$RELAY_HOST}", backend: str = "relay:5500") -> Routed | None:
     """Evaluate the hydrated Caddyfile: named matchers, then the first `handle` block whose
-    matcher matches, its directives applied in Caddy's own order (rewrite, uri, header,
-    reverse_proxy or respond). Caddy 2's `path` matcher ignores case (caddy:2-alpine, 2.11.9,
-    answers PUT /UPLOAD from the relay) and its regular expressions do not."""
+    matcher matches, its directives applied in Caddy's own order (rewrite, uri, request_header,
+    header, reverse_proxy or respond). Caddy 2's `path` matcher ignores case (caddy:2-alpine,
+    2.11.9, answers PUT /UPLOAD from the relay) and its regular expressions do not. `site` is the
+    one site it serves and `backend` the relay it proxies to: the compose target's, or the single
+    container's (a port with no host name, which answers whatever host its platform sends it,
+    after global options that turn Caddy's admin API and certificates off)."""
     lines = [ln.strip() for ln in caddyfile.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    assert lines[0] == "{$RELAY_HOST} {", "one site block, for RELAY_HOST only"
+    if lines[0] == "{":
+        assert site != "{$RELAY_HOST}" and lines[1:4] == ["admin off", "auto_https off", "}"], lines[:4]
+        lines = lines[4:]
+    assert lines[0] == f"{site} {{", f"one site block, for {site} only"
     site_headers = {}
     matchers: dict[str, list[list[str]]] = {}
     handles: list[tuple[str | None, list[list[str]]]] = []
@@ -1872,7 +1908,7 @@ def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict
             site_headers[field[1:]] = value
         else:
             raise AssertionError(f"unknown site directive: {line}")
-    if host != RELAY_HOST:
+    if site == "{$RELAY_HOST}" and host != RELAY_HOST:
         return None
 
     def match(conditions: list[list[str]]) -> bool:
@@ -1897,7 +1933,7 @@ def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict
                 return False
         return True
 
-    order = ("rewrite", "uri", "header", "reverse_proxy", "respond")
+    order = ("rewrite", "uri", "request_header", "header", "reverse_proxy", "respond")
     for name, directives in handles:
         if name is not None and not match(matchers[name]):
             continue
@@ -1912,11 +1948,14 @@ def caddy_route(caddyfile: str, host: str, method: str, path: str, headers: dict
             elif kind == "uri":
                 assert args[0] == "strip_prefix" and len(args) == 2, directive
                 upstream = _stripped(upstream, args[1], "Caddy")
+            elif kind == "request_header":
+                # The one request header an edge sets: a health check arrives as a NIP-11 request.
+                assert args == ["Accept", hydrate.NIP11_TYPE] and upstream == "/", directive
             elif kind == "header":
                 assert len(args) == 2 and args[0].startswith(">"), f"only a deferred set (>Field value): {directive}"
                 overrides[args[0][1:]] = args[1]
             elif kind == "reverse_proxy":
-                assert args == ["relay:5500"], directive
+                assert args == [backend], directive
                 return Routed(BACKENDS[args[0]], upstream, overrides)
             else:
                 assert args == ["404"], directive
@@ -2099,6 +2138,62 @@ def test_caddy_and_traefik_admit_the_same_routes(build, name, method, path, head
     traefik = traefik_route(ingressroute, host, method, path, headers)
     assert caddy == traefik == expected_route(method, path, headers, admitted, console=False)
     _assert_routed(caddy)
+
+
+def single_files(**changes) -> dict[str, str]:
+    """The single container's two files (render/), rendered as its start renders them: the
+    example's relay settings with member claims off, and `changes` over them."""
+    example = hydrate.load_config(hydrate.EXAMPLE_CONFIG, targets=[])["relay"]
+    cfg = hydrate.parse_config({**example, "member_claims": False, **changes, "hygiene": {"forbidden_tokens": []}},
+                               Path("the environment"), targets=[])
+    return hydrate.single_container_files(cfg)
+
+
+def single_route(method: str, path: str, headers: dict[str, str]) -> Routed | None:
+    return caddy_route(single_files()["Caddyfile"], RELAY_HOST, method, path, headers, site=hydrate.SINGLE_LISTENER,
+                       backend=hydrate.SINGLE_UPSTREAM)
+
+
+# The single container is its platform's one port, not a host of its own: the platform's edge
+# sends it its own host names only, so the probes that name another host have nothing to ask it.
+SINGLE_PROBES = [probe for probe in PROBES if probe[4] is None]
+
+
+@pytest.mark.parametrize("name, method, path, headers, host, admitted", SINGLE_PROBES,
+                         ids=[p[0] for p in SINGLE_PROBES])
+def test_the_single_container_admits_the_same_routes_on_its_own_port(name, method, path, headers, host, admitted):
+    """A third edge on the one table: the single container's Caddyfile is the compose target's,
+    filled for a plain-HTTP listener on the platform's port and a relay on loopback."""
+    routed = single_route(method, path, headers)
+    assert routed == expected_route(method, path, headers, admitted, console=False)
+    _assert_routed(routed)
+
+
+def test_the_single_container_adds_one_route_its_platforms_health_check():
+    """/healthz reaches the relay as a request for its NIP-11 document (a bare `GET /` gets 400
+    from ncli, witnessed against the image below), and is the only route beyond the table."""
+    caddyfile = single_files()["Caddyfile"]
+    for method in ("GET", "HEAD"):
+        assert single_route(method, hydrate.SINGLE_HEALTH_PATH, {}) == Routed("relay", "/", HSTS)
+    for method, path in (("POST", "/healthz"), ("GET", "/healthz/"), ("GET", "/healthz/x"), ("GET", "/health")):
+        assert single_route(method, path, {}) is None, (method, path)
+    assert f"request_header Accept {hydrate.NIP11_TYPE}" in caddyfile
+    assert caddyfile.count("handle") == 5, "the health check, the root, uploads, blobs, and the 404"
+    assert "healthz" not in hydrate.compose_files(hydrate.load_config(hydrate.EXAMPLE_CONFIG))["Caddyfile"].split(
+        "{$RELAY_HOST} {")[1], "the compose target has no such route"
+
+
+def test_the_single_container_keeps_invites_to_its_owner_and_is_its_hosts_root():
+    relay = single_files()["relay.yaml"]
+    settings = relay_settings(relay)
+    assert settings["membership.memberClaims"] is False
+    assert f"  roles:\n    {hydrate.OWNER_ROLE}: {{can: [createclaim]}}\n" in relay
+    assert settings["nip11.limitation.auth_required"] is True and settings["nip11.limitation.membership_required"] is True
+    assert settings["blossom.publicURL"] == "" and settings["homepage"] is True
+    with pytest.raises(hydrate.ConfigError, match="single container is its host's root"):
+        single_files(relay_path="/wire")
+    with pytest.raises(hydrate.ConfigError, match="member_claims must be false"):
+        single_files(member_claims=True)
 
 
 @pytest.mark.parametrize("name, method, path, headers, host, admitted", PROBES, ids=[p[0] for p in PROBES])
@@ -3157,6 +3252,198 @@ def test_caddy_takes_the_path_off_and_keeps_every_blob_out_of_shared_caches(buil
                 assert (status, answer.get("Server")) == (404, "Caddy"), (method, at, status)
 
 
+# ============================================================ the single container's image
+# `NAME=value …`, each passed to the build as --build-arg. A Docker daemon that cannot reach the
+# registries names the same pinned digests under tags it already holds; the Dockerfile itself, and
+# what it copies in, are always this repository's.
+RENDER_BUILD_ARGS = "RENDER_BUILD_ARGS"
+SINGLE_PORT = 10000
+
+
+@pytest.fixture(scope="session")
+def relay_image():
+    """render/Dockerfile built from this repository, as render.yaml asks Render to build it."""
+    problem = docker_problem()
+    if problem is not None:
+        pytest.skip(problem)
+    tag = f"nostr-relay-deploy-single-{os.urandom(4).hex()}"
+    args = [part for item in shlex.split(os.environ.get(RENDER_BUILD_ARGS, "")) for part in ("--build-arg", item)]
+    built = subprocess.run(["docker", "build", "-f", str(REPO / "render" / "Dockerfile"), "-t", tag, *args, str(REPO)],
+                           capture_output=True, text=True, check=False)
+    if built.returncode != 0:
+        pytest.fail(f"docker build of render/Dockerfile failed:\n{built.stdout[-3000:]}{built.stderr[-3000:]}")
+    yield tag
+    subprocess.run(["docker", "rmi", "-f", tag], capture_output=True, check=False)
+
+
+class SingleContainer:
+    """One run of the image on a volume: its environment, its loopback port, its logs."""
+
+    def __init__(self, image: str, volume: str):
+        self.image, self.volume = image, volume
+        self.name = f"nostr-relay-deploy-single-{os.urandom(4).hex()}"
+        self.port = 0
+
+    def argv(self, env: dict[str, str], *flags: str) -> list[str]:
+        return ["docker", "run", *flags, "-v", f"{self.volume}:/app/ncli/data",
+                *(part for name, value in env.items() for part in ("-e", f"{name}={value}")), self.image]
+
+    def refused(self, env: dict[str, str]) -> tuple[int, str]:
+        """A start that must not serve: (its exit status, what it said)."""
+        done = subprocess.run(self.argv(env, "--rm"), capture_output=True, text=True, check=False)
+        return done.returncode, done.stderr
+
+    def start(self, env: dict[str, str]) -> None:
+        started = subprocess.run(self.argv(env, "-d", "--name", self.name, "-p", f"127.0.0.1::{SINGLE_PORT}"),
+                                 capture_output=True, text=True, check=False)
+        if started.returncode != 0:
+            pytest.fail(f"docker run of the single container failed:\n{started.stderr}")
+        mapped = subprocess.run(["docker", "port", self.name, f"{SINGLE_PORT}/tcp"], capture_output=True, text=True,
+                                check=True).stdout.splitlines()[0]
+        self.port = int(mapped.rsplit(":", 1)[1])
+        while True:
+            state = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", self.name], capture_output=True,
+                                   text=True, check=False).stdout.strip()
+            if state != "true":
+                pytest.fail(f"the single container stopped before it served:\n{self.logs()[-3000:]}")
+            try:
+                # As a platform's health check asks: no Accept of its own, no host it knows.
+                if blossom_request(self.port, "GET", hydrate.SINGLE_HEALTH_PATH)[0] == 200:
+                    return
+            except (ConnectionError, urllib.error.URLError):
+                pass
+            time.sleep(0.1)
+
+    def exec(self, *argv: str) -> str:
+        done = subprocess.run(["docker", "exec", self.name, *argv], capture_output=True, text=True, check=False)
+        if done.returncode != 0:
+            pytest.fail(f"docker exec {shlex.join(argv)} exited {done.returncode}\n{done.stdout}\n{done.stderr}")
+        return done.stdout
+
+    def logs(self) -> str:
+        done = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True, check=False)
+        return done.stdout + done.stderr
+
+    def stop(self) -> int:
+        subprocess.run(["docker", "stop", self.name], capture_output=True, check=True)
+        status = subprocess.run(["docker", "inspect", "-f", "{{.State.ExitCode}}", self.name], capture_output=True,
+                                text=True, check=True).stdout.strip()
+        subprocess.run(["docker", "rm", "-f", self.name], capture_output=True, check=False)
+        return int(status)
+
+
+_WHO_RUNS = """
+import os
+for pid in sorted(int(name) for name in os.listdir("/proc") if name.isdigit() and int(name) != os.getpid()):
+    try:
+        status = dict(line.split(":\\t", 1) for line in open(f"/proc/{pid}/status").read().splitlines() if ":\\t" in line)
+    except OSError:
+        continue
+    print(status["Name"], status["Uid"].split()[0], status["Gid"].split()[0])
+"""
+
+
+def test_the_single_container_serves_one_owners_relay_and_refuses_another_identity(relay_image):
+    """The image itself, as a platform runs it: built from render/Dockerfile, on a volume, with the
+    environment render.yaml gives it. The pinned ncli and Caddy run in it unprivileged; the edge
+    serves the one route table and the health check on PORT; the owner named by OWNER_NPUB is the
+    one key enrolled and the only one that mints invites; a blob leaves private and unstored. On
+    the same disk, a start with no owner, another owner or another signing secret serves nothing,
+    and the first owner's start serves the same relay with the members it had."""
+    owner, member, stranger, usurper = (fresh_key() for _ in range(4))
+    volume = f"nostr-relay-deploy-single-{os.urandom(4).hex()}"
+    subprocess.run(["docker", "volume", "create", volume], capture_output=True, check=True)
+    env = {"PORT": str(SINGLE_PORT), "RELAY_HOST": RELAY_HOST, "OWNER_NPUB": single_entrypoint().npub(owner.pubkey),
+           "RELAY_SIGNING_SECRET": base64.b64encode(os.urandom(32)).decode()}     # as Render generates one
+    url = f"wss://{RELAY_HOST}"
+    running = SingleContainer(relay_image, volume)
+
+    def signed_in(key: Key) -> Wire:
+        wire = Wire(HostWsClient(running.port, "/", RELAY_HOST), closes_claims=True)
+        wire.auth(key, url)
+        return wire
+
+    try:
+        # Before any disk holds a relay: nothing starts without an owner, or with a secret key as one.
+        status, said = running.refused({name: value for name, value in env.items() if name != "OWNER_NPUB"})
+        assert status == 2 and "OWNER_NPUB is not set" in said, said
+        status, said = running.refused({**env, "OWNER_NPUB": "nsec1" + "q" * 58})
+        assert status == 2 and "holds an nsec, a SECRET key" in said, said
+
+        running.start(env)
+        # Every process of the container but this listing itself: the start, the relay and the edge.
+        assert sorted(running.exec("python3", "-c", _WHO_RUNS).splitlines()) == [
+            "caddy 65532 65532", "ncli 65532 65532", "python3 65532 65532"], "nothing in it runs as root"
+        status, headers, body = blossom_request(running.port, "GET", "/", host=RELAY_HOST, headers=NIP11)
+        document = json.loads(body)
+        assert status == 200 and headers.get_all("Strict-Transport-Security") == ["max-age=31536000"]
+        assert document["limitation"]["auth_required"] is True and document["limitation"]["membership_required"] is True
+        # A platform's bare check of `/` is no browser and no NIP-11 client: ncli answers 400, so
+        # the health check has a route of its own, which answers only while the relay does.
+        assert blossom_request(running.port, "GET", "/")[0] == 400
+        status, headers, body = blossom_request(running.port, "HEAD", hydrate.SINGLE_HEALTH_PATH)
+        assert status == 200 and headers["Content-Type"] == hydrate.NIP11_TYPE
+        for method, path in (("GET", "/metrics"), ("GET", "/admin/membership/members"), ("POST", "/"),
+                             ("GET", "/_admin/members"), ("DELETE", f"/{SHA}"), ("POST", hydrate.SINGLE_HEALTH_PATH)):
+            status, headers, _ = blossom_request(running.port, method, path, host=RELAY_HOST)
+            assert (status, headers.get("Server")) == (404, "Caddy"), (method, path, status)
+
+        # The owner is enrolled, in the owner's role, and nobody else is.
+        record = json.loads(running.exec("cat", f"/app/ncli/data/{single_entrypoint().IDENTITY_FILE}"))
+        assert (record["owner"], record["relay"]) == (owner.pubkey, document["self"])
+        listed = json.loads(running.exec("relay-admin", "members", "list", "--json"))["members"]
+        assert [(row["pubkey"], row.get("roles")) for row in listed] == [(owner.pubkey, [hydrate.OWNER_ROLE])]
+        outside = signed_in(stranger)
+        assert outside.refusal({"ids": ["0" * 64]}).startswith("restricted:"), "a key nobody invited reads nothing"
+        assert outside.refusal({"kinds": [28935], "limit": 1}).startswith("restricted:"), "and mints nothing"
+        outside.ws.close()
+
+        # The owner mints; whoever redeems is a member; a member mints nothing.
+        inviting = signed_in(owner)
+        [code] = [tag[1] for tag in inviting.invite()["tags"] if tag[0] == "claim"]
+        inviting.ws.close()
+        joining = Wire(HostWsClient(running.port, "/", RELAY_HOST), closes_claims=True)
+        joining.auth(member, url)
+        accepted, said = joining.publish(member.event(28934, [["-"], ["claim", code]]))
+        assert accepted, said
+        joining.quiet()
+        assert joining.refusal({"kinds": [28935], "limit": 1}).startswith("restricted:"), "invites are the owner's"
+        joining.ws.close()
+
+        # A member's blob leaves the edge private and unstored, where ncli itself calls it public.
+        sha, descriptor = upload_blob(running.port, member, "/upload", host=RELAY_HOST)
+        assert descriptor == f"https://{RELAY_HOST}/media/{sha}.txt"
+        for method, extra, wanted in (("GET", {}, 200), ("HEAD", {}, 200), ("GET", {"Range": "bytes=0-3"}, 206)):
+            status, headers, _ = blossom_request(running.port, method, f"/media/{sha}.txt", host=RELAY_HOST, headers={
+                "Authorization": member.blossom_auth("get", sha, RELAY_HOST), **extra})
+            assert status == wanted, (method, extra, status)
+            assert headers.get_all("Cache-Control") == [hydrate.BLOB_CACHE_CONTROL], (method, extra)
+        assert blossom_request(running.port, "GET", f"/media/{sha}.txt", host=RELAY_HOST)[0] == 401
+        assert "ncli" in running.logs() and env["RELAY_SIGNING_SECRET"] not in running.logs()
+        assert running.stop() == 0, "SIGTERM stops the edge and the relay, and the start reports a clean stop"
+
+        # The same disk, another identity: nothing serves, and each refusal says what to put back.
+        for change, says in (({"OWNER_NPUB": ""}, "OWNER_NPUB is not set"),
+                             ({"OWNER_NPUB": usurper.pubkey}, "Changing the variable replaces nobody"),
+                             ({"RELAY_SIGNING_SECRET": base64.b64encode(os.urandom(32)).decode()},
+                              "the secret was changed or generated again")):
+            status, said = running.refused({**env, **change})
+            assert status == 2 and says in said, (change, said[-1500:])
+        running.start(env)
+        listed = json.loads(running.exec("relay-admin", "members", "list", "--json"))["members"]
+        assert {row["pubkey"]: row.get("roles") for row in listed} == {owner.pubkey: [hydrate.OWNER_ROLE],
+                                                                      member.pubkey: None}, "no usurper was enrolled"
+        again = signed_in(member)
+        again.quiet()
+        again.ws.close()
+        status, _, body = blossom_request(running.port, "GET", "/", host=RELAY_HOST, headers=NIP11)
+        assert json.loads(body)["self"] == record["relay"], "the same relay, by its own key"
+        assert running.stop() == 0
+    finally:
+        subprocess.run(["docker", "rm", "-f", running.name], capture_output=True, check=False)
+        subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True, check=False)
+
+
 def nostr_mailbox_cli(home: Path, *args: str) -> dict:
     """nostr-mailbox's own CLI, in a home of its own. `--home` also keeps `join` from
     installing plugins and tools on this machine, which it does for a default home, and
@@ -3718,8 +4005,24 @@ def test_the_relay_tab_shows_the_hosted_account_only_where_a_gateway_answers(pag
     relay_tab = _tab(page, "relay")
     assert 'id="account" aria-labelledby="account-title" hidden' in relay_tab
     assert '<div class="invite-slot" id="account-card" hidden>' in relay_tab
-    assert '<a class="account-go" id="account-login" href="#relay">Sign in</a>' in relay_tab, \
+    assert '<a class="account-go" id="account-login" href="#relay">Start free or sign in</a>' in relay_tab, \
         "the sign-in address comes from /api/me; the markup links nowhere else"
+    # The front door is the email sign-in, ahead of the invite card; a key of one's own and the CLI
+    # are the advanced ways in, and say so. The card says plainly who holds a hosted account's keys.
+    assert relay_tab.index('id="account-card"') < relay_tab.index('id="invited-card"')
+    assert '<h3 id="account-card-title">Start free with your email</h3>' in relay_tab
+    custody = relay_tab[relay_tab.index('id="account-card-custody"'):relay_tab.index('id="invited-card"')]
+    for said in ("<strong>Hosted keys.</strong>", "makes your signing key and keeps it", "encrypted on its server",
+                 "whoever runs this relay could read those rooms", "keys that never leave your device",
+                 '<a href="#architecture">host your own relay</a>'):
+        assert said in custody, said
+    for summary in ("<summary>Advanced: sign in with your own key or a browser extension</summary>",
+                    "<summary>Advanced: join with the CLI instead</summary>"):
+        assert summary in relay_tab, summary
+    # The hosted page signs in with its Console and holds no raw key: it carries none of that copy.
+    hosted_body = hydrate.console_parts(hosted=True)["body"]
+    assert 'id="account-card"' in hosted_body and "account-card-custody" not in hosted_body
+    assert "Advanced:" not in hosted_body and 'id="account-card-closed" hidden' in hosted_body
     # The request link where [console] names one: shown without a gateway, put away by one.
     linked = hydrate.console_html(hydrate.console_parts(), {
         **hydrate.load_config(REPO / "relay.toml.example")["console"],
@@ -3738,6 +4041,12 @@ def test_the_relay_tab_shows_the_hosted_account_only_where_a_gateway_answers(pag
     signed_out = run_page(tmp_path, page, path="/", replies={"/api/me": [{"status": 200, "body": json.dumps(SIGNED_OUT)}]})
     els = signed_out["elements"]
     assert shown(els) == (True, False, False) and els["account-login"]["attrs"]["href"] == "/auth/login"
+    assert els["account-card-closed"]["hidden"], "new accounts are open unless the gateway says otherwise"
+    for signups, hidden in (("open", True), ("closed", False)):
+        told = run_page(tmp_path, page, path="/", replies={"/api/me": [
+            {"status": 200, "body": json.dumps({**SIGNED_OUT, "signups": signups})}]})["elements"]
+        assert told["account-card-closed"]["hidden"] is hidden, signups
+        assert shown(told) == (True, False, False), "an account that exists still signs in"
     elsewhere = {**SIGNED_OUT, "login_url": "//attacker.example/auth/login"}
     hostile = run_page(tmp_path, page, path="/", replies={"/api/me": [{"status": 200, "body": json.dumps(elsewhere)}]})
     assert hostile["elements"]["account-login"]["attrs"]["href"] == "/auth/login", "only a path on this origin"

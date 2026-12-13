@@ -43,6 +43,9 @@ in-process LoopbackRelay. The gateway's tests (`gateway/tests`) run the gateway 
 LoopbackRelay with a stand-in OpenID provider. The reconciler's tests (`reconciler/tests`) run it
 against LoopbackRelay and the pinned ncli, with stand-ins for the control plane and Azure's
 identity endpoints; one of them waits half a minute for ncli's own rate limiter to refill.
+The single container's test builds `render/Dockerfile` and runs the image on a volume. Where the
+Docker daemon cannot reach the registries, `RENDER_BUILD_ARGS="NAME=value …"` passes build
+arguments that name the same pinned digests under tags the daemon already holds.
 Live Kubernetes changes, the Caddy/Traefik
 binaries, a real OpenID provider, real ChatGPT or Claude.ai clients and browser
 rendering are outside this suite.

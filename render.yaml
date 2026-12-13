@@ -1,0 +1,35 @@
+# Render Blueprint: one private relay for one owner, as one web service with one disk
+# (docs/deploy-to-render.md). Render reads this file from the root of the repository it deploys,
+# asks for OWNER_NPUB, generates the relay's signing secret and builds render/Dockerfile.
+services:
+  - type: web
+    name: crosswire-relay
+    runtime: docker
+    dockerfilePath: ./render/Dockerfile
+    dockerContext: .
+    # Render's own default for a new service, written down: its smallest plan that takes a disk
+    # (a free instance takes none). Not benchmarked for this relay: watch memory, and move up if
+    # it is short.
+    plan: 0.5c-512mb
+    # A new commit to the branch deploys nothing by itself: the relay's release is pinned by
+    # digest in render/Dockerfile, and you deploy a change when you have read it.
+    autoDeployTrigger: "off"
+    # Through the edge to the relay, as a request for its NIP-11 document: both answer, or the
+    # deploy is not healthy.
+    healthCheckPath: /healthz
+    disk:
+      # The relay's store, its blobs and its owner record. Encrypted at rest and snapshotted
+      # daily by Render. No sizeGB: it takes Render's default, and a disk can grow later but
+      # never shrink. One disk means one instance, and a few seconds offline at each deploy.
+      name: relay-data
+      mountPath: /app/ncli/data
+    envVars:
+      - key: PORT
+        value: "10000"
+      # The owner's PUBLIC key (npub1…). Asked for once, when the Blueprint is created: the one
+      # key this relay enrolls, and the only one that mints invites. Never an nsec.
+      - key: OWNER_NPUB
+        sync: false
+      # 256 random bits, generated once: the relay's own key is derived from it. Never change it.
+      - key: RELAY_SIGNING_SECRET
+        generateValue: true

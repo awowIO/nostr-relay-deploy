@@ -28,13 +28,17 @@ membership:
   # it is asked for. `nostr-mailbox relay invite` always asks for exactly one use and
   # refuses to hand out an invite the relay reports otherwise.
   inviteMaxUses: 1
-  # Self-service invites: an enrolled member (not only the operator) mints a code over
-  # the WebSocket with REQ {"kinds": [28935], "limit": 1}, or NIP-86 `createclaim`, with
-  # no kubectl. A member's code takes the two defaults above (one use, seven days) and
-  # no roles. ncli keeps no count of codes per member; the cap is that every code is
-  # single-use, and revoking the member who handed one out does not revoke the code
-  # (`ncli relay invites list` / `revoke` do).
-  memberClaims: true
+  # Self-service invites (`member_claims`). true: an enrolled member (not only the operator)
+  # mints a code over the WebSocket with REQ {"kinds": [28935], "limit": 1}, or NIP-86
+  # `createclaim`, with no kubectl. A member's code takes the two defaults above (one use,
+  # seven days) and no roles. ncli keeps no count of codes per member: the cap is that every
+  # code is single-use, a member mints as many as its read budget allows, and revoking the
+  # member who handed one out does not revoke the code (`ncli relay invites list` / `revoke`
+  # do). false: only the operator's admin CLI mints, and a key that holds a role listing
+  # `createclaim` (below, where one is rendered); a plain member's request is closed
+  # `restricted:`.
+  memberClaims: {{ member_claims }}
+  {{ membership_roles_block }}
   publishAddRemoveEvents: false
 
 # NIP-29 topic groups that members run themselves. A new group (kind 9007) is private

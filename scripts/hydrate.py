@@ -122,6 +122,16 @@ BLOB_CACHE_CONTROL = "private, no-store"
 HSTS_MIDDLEWARE = "nostr-relay-hsts"
 HSTS = "max-age=31536000"
 
+# The single container (render/): the relay and its edge in one image, behind a platform that
+# terminates TLS and forwards plain HTTP to one port. Its Caddyfile is the compose target's, with
+# another listener and upstream (`single_container_files`); its relay.yaml is the shared one, with
+# member claims off and one role, the owner's, that may mint invite codes.
+OWNER_ROLE = "owner"
+SINGLE_UPSTREAM = f"127.0.0.1:{RELAY_PORT}"
+SINGLE_LISTENER = ":{$PORT}"
+SINGLE_HEALTH_PATH = "/healthz"         # render.yaml's healthCheckPath
+NIP11_TYPE = "application/nostr+json"
+
 
 class HydrateError(Exception):
     """Something the operator has to fix; the message says what."""
@@ -560,6 +570,7 @@ SCHEMA: dict[str, dict[str, Field]] = {
         "events_per_minute": Field(positive_int),
         "max_blob_bytes": Field(positive_int),
         "max_uploads_per_signer": Field(positive_int),
+        "member_claims": Field(boolean),
     },
     "kubernetes": {
         "namespace": Field(dns_label, identifying=True),
@@ -642,8 +653,8 @@ class Config:
 def load_config(path: Path, targets: Iterable[str] | None = None) -> Config:
     """Parse and validate one configuration file for the given targets (None: every one).
     The top level, [hygiene] and each target's section are required. Any other section may
-    be left out and is checked in full when present. Only ingress_middlewares can be
-    omitted within a section. An unknown key is always an error."""
+    be left out and is checked in full when present. Only ingress_middlewares (default [])
+    and member_claims (default true) can be omitted. An unknown key is always an error."""
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -673,7 +684,8 @@ def parse_config(raw: dict[str, Any], path: Path, targets: Iterable[str] | None 
     unknown = [t for t in targets or () if t not in TARGET_SECTIONS]
     if unknown:
         raise HydrateError(f"unknown target(s) {', '.join(unknown)} (known: {', '.join(TARGETS)})")
-    sections = {"relay": {k: v for k, v in raw.items() if not isinstance(v, dict)}}
+    # A configuration from before member_claims was a setting keeps what the relay then did.
+    sections = {"relay": {"member_claims": True, **{k: v for k, v in raw.items() if not isinstance(v, dict)}}}
     for name, value in raw.items():
         if isinstance(value, dict):
             if name not in SCHEMA or name == "relay":
@@ -814,6 +826,9 @@ def common_values(cfg: Config) -> dict[str, str]:
         "reads_burst": str(reads_burst),
         "max_blob_bytes": str(relay["max_blob_bytes"]),
         "max_uploads_per_signer": str(relay["max_uploads_per_signer"]),
+        "member_claims": "true" if relay["member_claims"] else "false",
+        # No role of the relay's own on a Kubernetes or Compose relay: `single_container_files` names one.
+        "membership_roles_block": "",
     }
 
 
@@ -1304,13 +1319,13 @@ def kubernetes_files(cfg: Config) -> dict[str, str]:
 # only for a WebSocket upgrade or a NIP-11 request, as on the IngressRoute (_PATH_ROOT_ROUTE).
 # path_regexp, not path: Caddy's path matcher ignores case, Traefik's Path does not.
 _CADDY_ROOT = """\
-@root {
+@root {{
 	path /
 	method GET HEAD
-}
-handle @root {
-	reverse_proxy relay:5500
-}"""
+}}
+handle @root {{
+	reverse_proxy {upstream}
+}}"""
 _CADDY_PATH_ROOT = """\
 @wire {{
 	path_regexp ^{regexp}$
@@ -1319,7 +1334,7 @@ _CADDY_PATH_ROOT = """\
 }}
 handle @wire {{
 	rewrite /
-	reverse_proxy relay:5500
+	reverse_proxy {upstream}
 }}
 
 @nip11 {{
@@ -1329,8 +1344,37 @@ handle @wire {{
 }}
 handle @nip11 {{
 	rewrite /
-	reverse_proxy relay:5500
+	reverse_proxy {upstream}
 }}"""
+_CADDY_COMPOSE_INTRO = """\
+# TLS edge for the relay. Caddy obtains and renews the certificate for RELAY_HOST by
+# itself, which is why ports 80 and 443 must reach this host."""
+_CADDY_SINGLE_INTRO = """\
+# The relay's edge inside the single container (render/): plain HTTP on PORT, behind a platform
+# that terminates TLS, to the relay on loopback. It obtains no certificate and has no admin API."""
+_CADDY_SINGLE_GLOBAL = """\
+{
+	admin off
+	auto_https off
+}"""
+# The platform's health check: the relay's NIP-11 document, asked for as a NIP-11 client asks.
+_CADDY_SINGLE_HEALTH = f"""\
+@health {{{{
+	path {SINGLE_HEALTH_PATH}
+	method GET HEAD
+}}}}
+handle @health {{{{
+	rewrite /
+	request_header Accept {NIP11_TYPE}
+	reverse_proxy {{upstream}}
+}}}}
+"""
+_OWNER_ROLE = f"""\
+# The one role of this relay: its owner's (OWNER_NPUB, enrolled with it at first start). With
+# member claims off, a key holding it is the only one that mints invite codes over the
+# WebSocket, so whoever is let in was let in by the owner.
+roles:
+  {OWNER_ROLE}: {{can: [createclaim]}}"""
 
 
 _RECONCILER_SERVICE = """\
@@ -1367,26 +1411,57 @@ KEEPER_KEY="""
 
 def compose_files(cfg: Config) -> dict[str, str]:
     path = cfg["relay"]["relay_path"]
-    regexp = _path_regexp(path)
     reconciler = reconciler_of(cfg)
     service = ""
     if reconciler:
         env = "\n".join(f"    {name}: {json.dumps(value)}" for name, value in reconciler_environment(cfg, "imds").items())
         service = _RECONCILER_SERVICE.format(image=reconciler["image"], env=env, data=RECONCILER_DATA,
                                              keeper_home=KEEPER_HOME)
-    values = {**common_values(cfg), "compose_cpus": cfg["compose"]["cpus"],
+    values = {**common_values(cfg), **_caddy_values(path, site="{$RELAY_HOST}", upstream=f"relay:{RELAY_PORT}"),
+              "compose_cpus": cfg["compose"]["cpus"],
               "reconciler_service_block": service, "reconciler_env_block": _RECONCILER_ENV if reconciler else "",
               "compose_memory_limit": cfg["compose"]["memory_limit"],
-              "caddy_hsts_block": "" if path else f'header >Strict-Transport-Security "{HSTS}"',
-              "caddy_root_block": _CADDY_PATH_ROOT.format(regexp=regexp) if path else _CADDY_ROOT,
-              "caddy_upload_match": f"path_regexp ^{regexp}/(media/)?upload$" if path else "path /upload /media/upload",
-              "caddy_strip_block": f"uri strip_prefix {path}" if path else "",
-              "blob_cache_control_caddy": json.dumps(BLOB_CACHE_CONTROL)}
+              "caddy_intro_block": _CADDY_COMPOSE_INTRO, "caddy_global_block": "", "caddy_health_block": ""}
     return {
         "compose.yaml": render(_template("compose", "compose.yaml"), values, source="compose/compose.yaml"),
         "Caddyfile": render(_template("compose", "Caddyfile"), values, source="compose/Caddyfile"),
         ".env.example": render(_template("compose", "env.example"), values, source="compose/env.example"),
         "relay.yaml": render(_template("shared", "relay.yaml"), values, source="shared/relay.yaml"),
+    }
+
+
+def _caddy_values(path: str, *, site: str, upstream: str) -> dict[str, str]:
+    """What the Caddyfile's route table is filled with: the site it answers as, the relay it
+    proxies to, and the routes under `path` (the relay's root, or `relay_path`)."""
+    regexp = _path_regexp(path)
+    return {"caddy_site": site, "caddy_upstream": upstream,
+            "caddy_hsts_block": "" if path else f'header >Strict-Transport-Security "{HSTS}"',
+            "caddy_root_block": (_CADDY_PATH_ROOT if path else _CADDY_ROOT).format(regexp=regexp, upstream=upstream),
+            "caddy_upload_match": f"path_regexp ^{regexp}/(media/)?upload$" if path else "path /upload /media/upload",
+            "caddy_strip_block": f"uri strip_prefix {path}" if path else "",
+            "blob_cache_control_caddy": json.dumps(BLOB_CACHE_CONTROL)}
+
+
+def single_container_files(cfg: Config) -> dict[str, str]:
+    """The two files the single container (render/) runs on, from the top-level relay settings
+    alone: relay.yaml, with member claims off and the owner's role, and the Caddyfile, the
+    compose target's route table on the container's own port. No target of `--target`: the
+    container renders them at start from its environment (render/entrypoint.py), since its host
+    name is not known before then. It owns its host, so `relay_path` must be empty."""
+    relay = cfg["relay"]
+    if relay["relay_path"]:
+        raise ConfigError(f"relay_path is {relay['relay_path']!r}: the single container is its host's root, so "
+                          "relay_path must be empty")
+    if relay["member_claims"]:
+        raise ConfigError("member_claims is true: the single container's invites are its owner's alone (the "
+                          f"{OWNER_ROLE} role), so member_claims must be false")
+    values = {**common_values(cfg), **_caddy_values("", site=SINGLE_LISTENER, upstream=SINGLE_UPSTREAM),
+              "membership_roles_block": _OWNER_ROLE, "caddy_intro_block": _CADDY_SINGLE_INTRO,
+              "caddy_global_block": _CADDY_SINGLE_GLOBAL,
+              "caddy_health_block": _CADDY_SINGLE_HEALTH.format(upstream=SINGLE_UPSTREAM)}
+    return {
+        "relay.yaml": render(_template("shared", "relay.yaml"), values, source="shared/relay.yaml"),
+        "Caddyfile": render(_template("compose", "Caddyfile"), values, source="compose/Caddyfile"),
     }
 
 

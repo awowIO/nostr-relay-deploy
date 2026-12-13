@@ -1,9 +1,9 @@
-# TLS edge for the relay. Caddy obtains and renews the certificate for RELAY_HOST by
-# itself, which is why ports 80 and 443 must reach this host.
+{{ caddy_intro_block }}
 #
 # This table is the whole public surface. The Traefik IngressRoute of the kubernetes
-# target carries the same one, and a test holds the two together. <root> is `/`, or
-# `relay_path` when relay.local.toml sets one (below).
+# target carries the same one, and so does the single container (render/), which fills this
+# file for its own listener; a test holds them together. <root> is `/`, or `relay_path` when
+# relay.local.toml sets one (below).
 #
 #   GET  <root>                             WebSocket upgrade      the relay (NIP-42 first)
 #   GET  <root>                             NIP-11 document        Accept: application/nostr+json
@@ -15,6 +15,11 @@
 # Everything else answers 404 here and never reaches the relay: its admin listener, its
 # query and metrics surfaces, DELETE on a blob, any other method or path. `/` itself is
 # one route: the relay tells a WebSocket, a NIP-11 client and a browser apart.
+#
+# The single container adds one route for its platform's health check, GET or HEAD /healthz,
+# which reaches the relay as a request for its NIP-11 document: the relay answers a bare
+# `GET /` (no browser's Accept, no upgrade) with 400, and a check must hear from the relay
+# itself, not from this edge alone.
 #
 # Every blob download leaves with `Cache-Control: private, no-store` in place of the relay's
 # own `public, max-age=31536000, immutable`: a blob is for members only, and that header
@@ -31,8 +36,10 @@
 # segments: `/wire/` and `/wirex` are not the root, and at `/wire` only a WebSocket upgrade
 # and a NIP-11 request reach the relay, never a browser's page load. The rest of the host,
 # `/` included, answers 404 here.
-{$RELAY_HOST} {
+{{ caddy_global_block }}
+{{ caddy_site }} {
 	{{ caddy_hsts_block }}
+	{{ caddy_health_block }}
 	{{ caddy_root_block }}
 
 	@upload {
@@ -41,7 +48,7 @@
 	}
 	handle @upload {
 		{{ caddy_strip_block }}
-		reverse_proxy relay:5500
+		reverse_proxy {{ caddy_upstream }}
 	}
 
 	@blob {
@@ -51,7 +58,7 @@
 	handle @blob {
 		{{ caddy_strip_block }}
 		header >Cache-Control {{ blob_cache_control_caddy }}
-		reverse_proxy relay:5500
+		reverse_proxy {{ caddy_upstream }}
 	}
 
 	handle {
