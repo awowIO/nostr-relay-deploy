@@ -1,11 +1,15 @@
 """Who may hold an account on this gateway: ALLOWED_EMAIL_DOMAINS and ALLOWED_EMAILS.
 
-Neither set: the gateway is public, as it always was. Anyone the provider signs in gets an
-account, and nothing here is consulted. Either one set: the gateway is private. It admits a
-person only when one token carries both an email address and `email_verified: true`, and the
-address is listed in ALLOWED_EMAILS or its domain is listed in ALLOWED_EMAIL_DOMAINS. Every
-other case is refused: no address, an unverified one, one this module cannot read strictly,
-a subdomain of a listed domain, and a lookalike.
+Every gateway admits a person only when one token carries both an email address and
+`email_verified: true`, and the address reads strictly (below). An account is a person the
+provider vouches for by a mailbox they answer at, public gateway or private: a provider that
+signs in an address it never verified gives no account here, and none that releases no address.
+
+Neither variable set: the gateway is public. Any verified address is admitted, and no list is
+consulted. Either one set: the gateway is private, and the verified address must also be listed
+in ALLOWED_EMAILS, or its domain in ALLOWED_EMAIL_DOMAINS. Every other case is refused: no
+address, an unverified one, one this module cannot read strictly, and on a private gateway a
+subdomain of a listed domain, and a lookalike.
 
 The parsing is strict, because a lenient parser can widen an allowlist without anyone noticing:
 - ASCII only, checked before anything is lowercased. `str.lower` folds some non-ASCII letters
@@ -105,11 +109,16 @@ def parse_addresses(raw: str) -> frozenset[str]:
 
 
 class NotAdmitted(ApiError):
-    """A person this private gateway does not admit. `code` says why: email_missing,
-    email_unverified, email_malformed, not_admitted or sign_in_required."""
+    """A person this gateway does not admit. `code` says why: email_missing, email_unverified,
+    email_malformed, not_admitted, sign_in_required, not_a_member or account_suspended."""
 
     def __init__(self, code: str, message: str):
         super().__init__(code, message, status=403)
+
+
+def suspended() -> NotAdmitted:
+    """What every door answers for an account its operator suspended (`gateway.migrate suspend`)."""
+    return NotAdmitted("account_suspended", "This account is suspended on this relay. Its operator can lift that.")
 
 
 @dataclass(frozen=True)
@@ -123,27 +132,29 @@ class Admission:
     @property
     def restricted(self) -> bool:
         """Private: only listed addresses and domains are admitted. Otherwise the gateway is
-        public, and its callers do not ask `admit` at all."""
+        public, and admits any verified address."""
         return bool(self.domains or self.addresses)
 
     def admit(self, email: str | None, *, verified: bool) -> str:
         """The address `email`, lowercased, if this gateway admits it. Otherwise NotAdmitted,
         whose message can be shown to the person. `verified` is the provider's
-        `email_verified` from the same token as `email`. Ask this only of a restricted
-        gateway: an unrestricted one lists nothing, so this would refuse everyone."""
+        `email_verified` from the same token as `email`. A public gateway admits any verified
+        address it can read strictly; a private one, a listed one."""
+        private = self.restricted
+        said = "This relay is private" if private else "This relay gives accounts to verified email addresses"
         if not email:
-            raise NotAdmitted("email_missing", "This relay is private. Your sign-in carried no email address, "
+            raise NotAdmitted("email_missing", f"{said}. Your sign-in carried no email address, "
                               "so it cannot be admitted. The provider must release the email scope.")
         if verified is not True:
-            raise NotAdmitted("email_unverified", "This relay is private and admits verified email addresses "
-                              "only. Your sign-in provider has not verified yours. Verify it there, then sign "
-                              "in again.")
+            only = "This relay is private and admits verified email addresses only" if private else said
+            raise NotAdmitted("email_unverified", f"{only}. Your sign-in provider has not verified yours. "
+                              "Verify it there, then sign in again.")
         try:
             address, domain = parse_address(email)
         except ValueError as exc:
-            raise NotAdmitted("email_malformed", f"This relay is private. The email address of your sign-in {exc}, "
+            raise NotAdmitted("email_malformed", f"{said}. The email address of your sign-in {exc}, "
                               "so it is not admitted.") from exc
-        if address in self.addresses or domain in self.domains:
+        if not self.restricted or address in self.addresses or domain in self.domains:
             return address
         raise NotAdmitted("not_admitted", f"This relay is private, and it does not admit addresses at {domain}.")
 
@@ -157,5 +168,5 @@ class Admission:
             return False
 
 
-# Neither list set: anyone the provider signs in gets an account.
+# Neither list set: anyone the provider signs in with a verified address gets an account.
 PUBLIC = Admission()

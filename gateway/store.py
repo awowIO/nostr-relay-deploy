@@ -1,12 +1,15 @@
 """What the gateway keeps: one SQLite database in WAL mode, secrets sealed with AES-256-GCM.
 
-Tables: `users` (one per account, with the relay key it was given), `rooms` (the
-NIP-29 rooms a user keeps, with their keyrings and, for a room the user joined, the room's own
-declaration and the role its invite gave), `invites` (each CLI invite the console minted: when,
-for the daily quota, the role and history it gives, the one email address it is for when the
-keeper named one, and when it was redeemed here or cancelled; its id is the digest the keeper's
-ring files it under, never the token), `oauth_states` (one browser sign-in in flight) and
-`oidc_links` (which provider subject reaches which account made by a Console principal).
+Tables: `users` (one per account, with the relay key it was given, and when its operator
+suspended it), `rooms` (the NIP-29 rooms a user keeps, with their keyrings and, for a room the
+user joined, the room's own declaration and the role its invite gave), `invites` (each invite an
+account minted, through the console or an MCP client alike: when, for the one daily quota both
+count against, the role and history it gives, the one email address it is for when the keeper
+named one, and when it was redeemed here or cancelled; its id is the digest the keeper's ring
+files it under, never the token), `signup_sources` (how many accounts each network address made
+today, by a keyed digest of the address, never the address), `oauth_states` (one browser sign-in
+in flight) and `oidc_links` (which provider subject reaches which account made by a Console
+principal).
 
 Accounts are keyed on the Console's `account_id` (gateway/principal.py). A row's `sub` is the
 subject it was created under and never changes, because every sealed value, its home, its lock
@@ -91,7 +94,9 @@ ROOMS_COPIED = ("id", "owner_sub", "slug", "group_id", "encrypted_keyring", "cre
 # kept, when every console invite gave read-write and all history); `target_email`, the one
 # address that may redeem it here; `redeemed_at` and `cancelled_at`, epoch seconds.
 ADDED_COLUMNS = {
-    "users": {"account_id": "TEXT"},
+    # `suspended_at`: when its operator suspended the account (`gateway.migrate suspend`), epoch
+    # seconds; NULL for an account in good standing.
+    "users": {"account_id": "TEXT", "suspended_at": "INTEGER"},
     # When the Console said this account is no longer a member (NULL for any other withdrawal): a
     # principal it signed before then does not admit the account again.
     "private_admissions": {"withdrawn_at": "REAL"},
@@ -114,7 +119,8 @@ CREATE TABLE IF NOT EXISTS users (
     joined_relay_at        INTEGER,
     created_at             INTEGER NOT NULL,
     last_login_at          INTEGER NOT NULL,
-    account_id             TEXT
+    account_id             TEXT,
+    suspended_at           INTEGER
 );
 CREATE TABLE IF NOT EXISTS oidc_links (
     issuer    TEXT NOT NULL,
@@ -141,6 +147,12 @@ CREATE TABLE IF NOT EXISTS invites (
 );
 CREATE INDEX IF NOT EXISTS invites_by_owner ON invites (owner_sub, created_at);
 CREATE INDEX IF NOT EXISTS users_by_created ON users (created_at);
+CREATE TABLE IF NOT EXISTS signup_sources (
+    day     INTEGER NOT NULL,
+    source  TEXT NOT NULL,
+    signups INTEGER NOT NULL,
+    PRIMARY KEY (day, source)
+);
 CREATE TABLE IF NOT EXISTS oauth_states (
     state      TEXT PRIMARY KEY,
     verifier   TEXT NOT NULL,
@@ -234,6 +246,8 @@ class User:
     admission_cutoff: float = 0.0
     # The Console account this row is (gateway/principal.py), once a principal has named it.
     account_id: str | None = None
+    # When its operator suspended the account (epoch seconds); None in good standing.
+    suspended_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -356,6 +370,7 @@ class Store:
         return User(sub=row["sub"], email=row["email"], name=row["name"], pubkey=row["pubkey"],
                     joined_relay_at=row["joined_relay_at"], created_at=row["created_at"],
                     last_login_at=row["last_login_at"], account_id=row["account_id"],
+                    suspended_at=row["suspended_at"],
                     admission_revision=row["revision"] if "revision" in keys else None,
                     admission_cutoff=float(row["valid_after"]) if "valid_after" in keys else 0.0)
 
@@ -364,17 +379,38 @@ class Store:
             return self._user(db.execute("SELECT * FROM users WHERE sub = ?", (sub,)).fetchone())
 
     def insert_user(self, sub: str, email: str | None, name: str | None, *, secret: bytes, pubkey: str,
-                    campaign_key: str, now: float, daily_limit: int) -> User:
-        """Create the user, unless today's signups already reached `daily_limit`. The count
-        and the insert run in one write transaction, so two signups at once cannot both
-        take the last place."""
+                    campaign_key: str, now: float, daily_limit: int, signups_open: bool = True,
+                    source: str | None = None, source_limit: int | None = None) -> User:
+        """Create the user, unless new accounts are closed (`signups_open` False: SIGNUPS=closed),
+        today's signups already reached `daily_limit`, or the network address `source` (a keyed
+        digest of it, never the address) already made `source_limit` accounts today. The counts
+        and the insert run in one write transaction, so two signups at once cannot both take the
+        last place. With no `source_limit` no address is counted or kept."""
         stamp, since = int(now), day_start(now)
+        if source_limit is not None and source is None:
+            raise ValueError("a per-address signup limit needs the address the signup came from")
         with self._db(write=True) as db:
+            if not signups_open:
+                raise ApiError("signups_closed", "New accounts are closed on this relay for now (SIGNUPS=closed). "
+                               "People who already have an account sign in as before.", status=403)
             used = db.execute("SELECT count(*) FROM users WHERE created_at >= ?", (since,)).fetchone()[0]
             if used >= daily_limit:
                 raise QuotaExceeded(
                     "daily_signups", f"Today's {daily_limit} new accounts are taken; signups open again "
                     "at 00:00 UTC.", limit=daily_limit, used=used, status=429, resets_at=since + DAY_S)
+            if source_limit is not None:
+                db.execute("DELETE FROM signup_sources WHERE day < ?", (since,))
+                row = db.execute("SELECT signups FROM signup_sources WHERE day = ? AND source = ?",
+                                 (since, source)).fetchone()
+                made = row[0] if row is not None else 0
+                if made >= source_limit:
+                    raise QuotaExceeded(
+                        "signup_source_limit", f"Your network address made {made} of the {source_limit} new "
+                        f"accounts one address may make here in a day ({100 * made / max(1, source_limit):.0f}%, "
+                        "MAX_SIGNUPS_PER_IP_DAY); more open at 00:00 UTC. An account you already have signs in "
+                        "as before.", limit=source_limit, used=made, status=429, resets_at=since + DAY_S)
+                db.execute("INSERT INTO signup_sources (day, source, signups) VALUES (?, ?, 1) "
+                           "ON CONFLICT (day, source) DO UPDATE SET signups = signups + 1", (since, source))
             db.execute(
                 "INSERT INTO users (sub, email, name, pubkey, encrypted_nsec, encrypted_campaign_key, "
                 "joined_relay_at, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
@@ -382,6 +418,66 @@ class Store:
                  self.sealer.seal(campaign_key.encode("ascii"), Sealer.aad("campaign_key", sub)),
                  stamp, stamp))
             return self._user(db.execute("SELECT * FROM users WHERE sub = ?", (sub,)).fetchone())
+
+    def signups_from(self, source: str, now: float) -> int:
+        """How many accounts the network address `source` (its digest) made today."""
+        with self._db() as db:
+            row = db.execute("SELECT signups FROM signup_sources WHERE day = ? AND source = ?",
+                             (day_start(now), source)).fetchone()
+        return row[0] if row is not None else 0
+
+    # ---------------------------------------------------------------- suspension
+    def suspend(self, sub: str, now: float) -> int:
+        """The operator suspends the account `sub`: every door refuses it from its next request on
+        (403 account_suspended), its browser sessions end, and its key leaves the hosted roster.
+        Its rooms, keys and invites stay as they are. Returns when it was suspended: now, or the
+        first time for one already suspended. KeyError for no such account."""
+        with self._db(write=True) as db:
+            row = db.execute("SELECT suspended_at FROM users WHERE sub = ?", (sub,)).fetchone()
+            if row is None:
+                raise KeyError(f"no account row {sub!r}")
+            if row["suspended_at"] is not None:
+                return row["suspended_at"]
+            db.execute("UPDATE users SET suspended_at = ? WHERE sub = ?", (int(now), sub))
+            db.execute("DELETE FROM private_sessions WHERE sub = ?", (sub,))
+            return int(now)
+
+    def unsuspend(self, sub: str) -> bool:
+        """Lift the suspension of `sub`: whether it was suspended. Its credentials are admitted
+        again as they stand; a browser session it held is gone. KeyError for no such account."""
+        with self._db(write=True) as db:
+            row = db.execute("SELECT suspended_at FROM users WHERE sub = ?", (sub,)).fetchone()
+            if row is None:
+                raise KeyError(f"no account row {sub!r}")
+            db.execute("UPDATE users SET suspended_at = NULL WHERE sub = ?", (sub,))
+            return row["suspended_at"] is not None
+
+    def subs_by_email(self, address: str) -> list[str]:
+        """The subjects of the accounts recorded with the email `address` (lowercased)."""
+        with self._db() as db:
+            return [row["sub"] for row in db.execute("SELECT sub FROM users WHERE lower(email) = ? ORDER BY created_at",
+                                                     (address,))]
+
+    # ---------------------------------------------------------------- the hosted roster
+    def hosted_keys(self) -> list[str]:
+        """The relay keys of this gateway's accounts in good standing, sorted: every account but
+        one its operator suspended and one whose admission was withdrawn (a refused sign-in, an
+        address the allowlists no longer admit, the Console's word that its person left). An
+        account whose first sign-in is still under way counts: its key is listed before the relay
+        enrolls it. What gateway/roster.py publishes for a reconciler."""
+        with self._db() as db:
+            rows = db.execute("SELECT u.pubkey FROM users u LEFT JOIN private_admissions a ON a.sub = u.sub "
+                              "WHERE u.suspended_at IS NULL AND (a.sub IS NULL OR a.address IS NOT NULL) "
+                              "ORDER BY u.pubkey").fetchall()
+        return [row[0] for row in rows]
+
+    def forget_membership(self, sub: str) -> None:
+        """The account `sub` lost its admission on a relay whose reconciler evicts the keys this
+        gateway no longer vouches for: its relay membership is unknown from now on, so its next
+        admission enrolls its key again (Provisioner.ensure_user_provisioned), spending an invite
+        only if the relay no longer lets it read."""
+        with self._db(write=True) as db:
+            db.execute("UPDATE users SET joined_relay_at = NULL WHERE sub = ?", (sub,))
 
     def user_secret(self, sub: str) -> bytes:
         with self._db() as db:
@@ -471,6 +567,7 @@ class Store:
             return self._user(db.execute(
                 "SELECT u.*, a.revision, a.valid_after FROM users u JOIN private_admissions a USING (sub) "
                 "WHERE u.sub = ? AND a.active = 1 AND a.address = lower(u.email) AND u.joined_relay_at IS NOT NULL "
+                "AND u.suspended_at IS NULL "
                 "AND (? IS NULL OR EXISTS (SELECT 1 FROM private_sessions WHERE id = ? AND sub = u.sub))",
                 (sub, session_id, session_id)).fetchone())
 
@@ -603,7 +700,8 @@ class Store:
         """Every account row's subject, recorded email, Console account and links: the operator's view."""
         with self._db() as db:
             return db.execute(
-                "SELECT u.sub, u.email, u.account_id, u.created_at, group_concat(l.issuer || ' ' || l.subject, '; ') "
+                "SELECT u.sub, u.email, u.account_id, u.created_at, u.suspended_at, u.pubkey, "
+                "group_concat(l.issuer || ' ' || l.subject, '; ') "
                 "AS links FROM users u LEFT JOIN oidc_links l ON l.sub = u.sub GROUP BY u.sub ORDER BY u.created_at"
             ).fetchall()
 

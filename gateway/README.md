@@ -2,7 +2,7 @@
 
 A small service that runs beside the relay and lets a person join it without an invite. They
 sign in with your OpenID Connect provider (Ory Hydra, or any OIDC server with JWT access tokens),
-and the gateway:
+which must vouch for their email address (`email_verified: true`), and the gateway:
 
 1. gives the account a relay key of its own, and enrolls that key with a single-use NIP-43
    invite that the gateway's own member key mints;
@@ -41,9 +41,12 @@ environment.
 | `GATEWAY_NSEC` | yes | An `nsec1…` (or 64-hex) key that is an enrolled relay member. It is used only to mint one invite per new account. The relay limits how fast one key can mint (`events_per_minute`), and that limit also caps signups per minute. |
 | `DATA_DIR` | no | Default `/data`. Holds `gateway.db` (SQLite, WAL), the per-account lock files and, unless `HOMES_DIR` is set, `homes/<digest>/`, one nostr-mailbox home per account. |
 | `HOMES_DIR` | no | An absolute path for the account homes instead of `DATA_DIR/homes`. Point it at a memory-backed tmpfs (a Kubernetes `emptyDir` with `medium: Memory`) so the homes' key files never reach the persistent volume or its backups. See [Storage and keys](#storage-and-keys). |
+| `SIGNUPS` | no | `open` (the default) or `closed`. Closed, no new account is made, whoever signs in: 403 `signups_closed` at the browser's door and a bearer's, and `/api/me` says `signups: "closed"` so the console says so. Accounts that exist carry on. See [Who gets an account](#who-gets-an-account). |
 | `MAX_DAILY_SIGNUPS` | no | New accounts per UTC day, default 200. When it is reached, a new account gets 429 and existing accounts still sign in. |
+| `MAX_SIGNUPS_PER_IP_DAY` | no | New accounts one network address may make per UTC day: an IPv4 address, or an IPv6 /64. Unset, no address is counted or kept, and a public gateway says so in its log at start. See [Who gets an account](#who-gets-an-account) for which address is counted. |
 | `MAX_ROOMS_PER_USER` | no | Rooms an account keeps, default 5. The first room counts. |
-| `MAX_INVITES_PER_USER_DAY` | no | CLI invites an account mints per UTC day, default 20. |
+| `MAX_INVITES_PER_USER_DAY` | no | Invites an account mints per UTC day, default 20: one quota for the console's invites and an MCP client's `mailbox_invite` together. |
+| `HOSTED_KEY_ROSTER` | no | `true` publishes which relay keys are this gateway's accounts in good standing, for the relay's reconciler to keep. Only on a private gateway. See [The hosted roster](#the-hosted-roster). |
 | `MAX_ROOM_STREAMS_PER_USER` | no | Live room streams one account may hold open at once. Default: `MAX_ROOMS_PER_USER`, at least 1, so an account can watch every room it may keep at the same time. One more ends the account's oldest stream. |
 | `MAX_MCP_SESSIONS_PER_USER` | no | MCP sessions one account may hold open at once, and as many `GET /mcp` streams. Default: the size of the gateway's MCP thread pool (anyio's default limiter, 40 threads), the most MCP calls it can run at once. One more closes the account's least recently used session or oldest stream. The startup log states both caps. |
 | `CAMPAIGN` | no | The campaign each hosted home declares. Default `crosswire`, the same default as `crosswire setup`. |
@@ -125,6 +128,66 @@ scope. The browser's session and principal are the person's own and are not held
 A token from before the scopes carries none, and runs no tool until its client is authorized again.
 To move clients one at a time, list their ids in `LEGACY_UNSCOPED_CLIENTS`; the gateway warns at
 each start while any is listed. A listed client whose token does carry a tool scope is held to it.
+
+### Who gets an account
+
+**A verified email address, on every gateway.** A sign-in makes or reaches an account only when one
+token carries `email` and `email_verified: true` (the JSON value, never `"true"` or `1`), and the
+address reads strictly (see [Private relays](#private-relays) for the parsing). A public gateway
+lists nobody and admits any such address; a private one also holds it to its lists. A sign-in
+without one is refused before anything is made: no key, no daily signup, no session, and the page
+says why (403 `email_missing`, `email_unverified` or `email_malformed`). So the provider must
+release the `email` scope and verify addresses; one that does neither gives nobody an account here.
+
+A bearer's first use (`/mcp`, `/tools/*`) makes an account on a public gateway under the same rule:
+the access token must carry the verified pair (at the top level, or under Hydra's `ext`), or the
+call is 403 and names the browser sign-in. An account that exists is reached by its bearer whatever
+address the token carries, as before.
+
+**The operator's switches.**
+
+- `SIGNUPS=closed` stops new accounts at once, at every door.
+- `MAX_DAILY_SIGNUPS` caps new accounts a day for everyone together.
+- `MAX_SIGNUPS_PER_IP_DAY` caps them per network address. The address is the one uvicorn reports as
+  the client, and uvicorn takes a proxy's `X-Forwarded-For` only from the addresses in its own
+  `FORWARDED_ALLOW_IPS` (loopback, unless set). **Behind an ingress, set `FORWARDED_ALLOW_IPS` to the
+  ingress's addresses**, or every sign-in counts as the ingress's one address and the limit becomes
+  one for everyone. The gateway logs what it counts by at start. It keeps a keyed digest of the
+  address (HMAC under `SESSION_SECRET`) with today's count, never the address, and drops yesterday's.
+  A refusal is 429 `signup_source_limit` with `limit`, `used` and `resets_at`. A request whose client
+  address cannot be told makes no account (500 `client_address_unknown`).
+- `python -m gateway.migrate suspend` refuses one account at every door until `unsuspend`
+  ([Operator tools](#operator-tools)).
+
+Each limit counts account creation only: a person who already has an account signs in whatever the
+counts say.
+
+### The hosted roster
+
+A relay under a directory's reconciler (`reconciler/README.md`) evicts every key the directory does
+not list, and the gateway's accounts each have a relay key no directory lists. With
+`HOSTED_KEY_ROSTER=true` the gateway says which keys those are: one addressable event on the relay,
+kind `30078` with `d` `crosswire/hosted-keys`, signed by `GATEWAY_NSEC`, whose content is
+`{"v": 1, "keys": [...]}`. The reconciler pins the gateway's key already (`GATEWAY_PUBKEY`) and keeps
+exactly the keys on the roster.
+
+- **Who is listed.** Every account but a suspended one and one whose admission ended (a refused
+  sign-in, an address the allowlists no longer admit, the Console's withdrawal). It lists keys,
+  never whose they are; any member of the relay can read it.
+- **When it is written.** A new account's key is listed before the relay enrolls it, under the
+  account's lock: a roster that cannot be published enrolls nothing, and the sign-in says so (502).
+  The gateway also publishes at start and after an admission ends, from a task of its own that
+  tries again every 30 seconds until the relay takes it, so a relay that is down fails no
+  withdrawal. `gateway.migrate suspend` and `unsuspend` publish it themselves.
+- **Coming back.** An account whose admission ended loses its relay membership at the reconciler's
+  next pass. The gateway forgets that membership when the admission ends, so the account's next
+  admission lists its key and enrolls it again.
+- **How many.** The roster is one event, at most what nostr-mailbox's relay client reads back in one
+  message (131,072 bytes, about 1,900 keys), or the relay's `max_message_length` if that is smaller.
+  Each publication logs how full it is. Past it the publication is refused (503
+  `hosted_roster_full`) and the account that would not fit is not made.
+- **Only a private gateway.** A public one would vouch for anyone its provider signs in, so the
+  gateway refuses to start with `HOSTED_KEY_ROSTER=true` and no allowlist.
 
 ### Room invites on a public gateway
 
@@ -467,7 +530,7 @@ enforcement starts. With none of the three set, the header is ignored.
 | `GET /auth/callback` | Exchanges the code, checks the ID token (signature, `iss`, `aud`, `exp`, `nonce`), on a private relay checks the address, provisions the account, sets `cw_session` (HttpOnly, SameSite=Lax, Secure on HTTPS), and redirects to `/#relay`. A sign-in that cannot finish ends on a page that says why, with Try again and a link back to the console. The page runs no script and loads nothing. |
 | `POST /auth/logout` | Clears the session, then redirects to `/#relay`. |
 | `GET /auth/logout` | A page whose one button posts the sign-out; visiting it signs nobody out, so a cross-site link cannot end a session. It runs no script and loads nothing. It is the one answer sent with `Referrer-Policy: same-origin` (every other is `no-referrer`): under `no-referrer` a browser posts its form with `Origin: null`, which the same-origin check refuses. |
-| `GET /api/me` | The console's account panel: `{enabled, authenticated, relay_url, mcp_url}`, with `login_url` when signed out, and `logout_url`, `user`, `rooms` and `quotas` when signed in. On the origin with a base path it says `principal: true` instead of the two URLs: without a principal it answers `{authenticated: false}`; a principal that does not hold is `401` `principal_invalid`; and the first principal for a Console account makes or takes over its account. Each room is `{slug, group_id, created_at, keeper, role, epoch, held_epochs}`: `keeper` says the account holds the room's keeper registry, `role` is `read-write`, `read-only` or `write-only`, `epoch` the newest epoch its ring holds (0 for none) and `held_epochs` all of them. |
+| `GET /api/me` | The console's account panel: `{enabled, authenticated, relay_url, mcp_url}`, with `login_url` and `signups` (`open` or `closed`) when signed out, and `logout_url`, `user`, `rooms` and `quotas` when signed in. On the origin with a base path it says `principal: true` instead of the two URLs: without a principal it answers `{authenticated: false}`; a principal that does not hold is `401` `principal_invalid`; and the first principal for a Console account makes or takes over its account. Each room is `{slug, group_id, created_at, keeper, role, epoch, held_epochs}`: `keeper` says the account holds the room's keeper registry, `role` is `read-write`, `read-only` or `write-only`, `epoch` the newest epoch its ring holds (0 for none) and `held_epochs` all of them. |
 | `GET /api/thisbit-identity` | `{identity}`: a short-lived Thisbit host assertion for the signed-in account, when `THISBIT_IDENTITY_SECRET` and `THISBIT_SITE_KEY` are set. See [Thisbit review](#thisbit-review). |
 | `POST /api/rooms` `{slug}` | Creates a room. |
 | `POST /api/rooms/join` `{token}` | Joins a room from another keeper's invite: an `nm1_` token or a join link that carries one. The invite must be for this relay, with no blob server of its own, and for this gateway's `CAMPAIGN`; it must give the room's keys (`read-write` or `read-only`); its NIP-29 `group`, `keyring` and `topic` must be one topic id; and its grant must be well formed. Anything else is refused with 400 before anything is sent. A room whose group is `bus` is refused with 400 `reserved_room` (MCP's `channel=bus` is the account's own campaign bus). The room quota, and a room the account already keeps (409 `room_exists`), are checked before the invite is spent. The token reaches nostr-mailbox's `join` after `--`, so no text a person sends reaches a command line. An invite this gateway minted is held to its terms first: one its keeper cancelled is 410 `invite_cancelled`, and one minted for another email address is 403 `invite_email_mismatch` (the address is not said). When the room's keeper is an account of this gateway, the keeper's home admits the new member at once, in the invite's role and history (`topic approve`): the ncli relay keeps no record of a join that spent an invite's code, so nostr-mailbox's keeper would not learn of it by itself. If that admission fails, the join answers 502 `keeper_admission_failed`, the member keeps the room, and the keeper's next access read with `?sync=1` admits it. |
@@ -591,12 +654,16 @@ gateway cookies, including the `__Host-` names on private HTTPS gateways.
 ## Operator tools
 
 `python -m gateway.migrate`, run in the gateway's image with the gateway's own environment while
-the gateway is stopped (it runs one replica, and these write what it reads). Each prints one JSON
-document and exits 0, or says what is wrong on stderr and exits 2, having written nothing.
+the gateway is stopped (it runs one replica, and these write what it reads). `accounts`, `suspend`
+and `unsuspend` are the exception: each is one read or one row's change, and may run beside a
+serving gateway. Each prints one JSON document and exits 0, or says what is wrong on stderr and
+exits 2.
 
 | Tool | Does |
 |---|---|
-| `accounts` | Lists every account row: its subject, recorded email, Console `account_id` and provider links. |
+| `accounts` | Lists every account row: its subject, recorded email, relay key (`npub`), Console `account_id`, provider links and when it was suspended. |
+| `suspend (--sub <sub> \| --email <address>)` | Suspends an account, or every account recorded with the address. From its next request on it is refused at every door with 403 `account_suspended`: a browser session, a new sign-in, a Console principal, a bearer, each tool call of an MCP session it holds and each frame of an open stream. Nothing of it is deleted. The gateway is one member of the relay and removes no key from it: the account's own key and any CLI seat it invited stay enrolled until the relay's operator removes them (`ncli relay members remove <npub>`), or, with `HOSTED_KEY_ROSTER=true`, until the reconciler evicts the account's key, which leaves the roster this tool then publishes again. |
+| `unsuspend (--sub <sub> \| --email <address>)` | Lifts it: the account's rooms, keys and invites are as they were, and its credentials are admitted again. |
 | `link-account --sub <sub> --account-id <id>` | Records that the row `<sub>` is the Console account `<id>`, for what a first principal cannot settle itself (two provider-made accounts with one address). Refused when another row already is that account, or `<sub>` is another. |
 | `move-relay --from <old URL> [--dry-run] [--keep-invites]` | Moves the database onto the relay URL `RELAY_PUBLIC_URL` names: every room's sealed keyring (its `relay`) and every joined room's sealed declaration, resealed for the row they belong to, in one transaction. A value already on the new URL is left alone, so it can run twice; one on a third relay stops it with nothing written. Open invites (they name the old URL in their token) are listed and, unless `--keep-invites`, cancelled. `--dry-run` prints the plan and writes nothing. |
 

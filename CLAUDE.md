@@ -27,5 +27,8 @@
   StatefulSet's immutable fields are what a zero-downtime apply against the live StatefulSet depends
   on. Do not rename them.
 - The two edge filters (`templates/compose/Caddyfile`, `templates/kubernetes/ingressroute.yaml`)
-  change together; the tests hold them to one table.
+  change together; the tests hold them to one table. The single container (`render/`,
+  `render.yaml`, docs/deploy-to-render.md) fills the same Caddyfile for its own port
+  (`hydrate.single_container_files`), plus `/healthz`, and is held to that table too. Its start,
+  `render/entrypoint.py`, is standard library only, like `scripts/`.
 - `--apply` and `kubectl apply` change live infrastructure: run them only with the operator's approval.

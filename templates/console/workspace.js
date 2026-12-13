@@ -213,6 +213,8 @@ function renderAccount() {
   $('account').hidden = !inside;
   $('admission').hidden = state.member || inside;
   var offerSignIn = accountGate(me);
+  // SIGNUPS=closed at the gateway: the card still signs an existing account in, and says no new one is made.
+  $('account-card-closed').hidden = !(me && !inside && me.signups === 'closed');
   $('header-signin').hidden = !me || inside || !offerSignIn;
   $('header-signin').setAttribute('href', loginHref);
   $('header-account').hidden = !inside;

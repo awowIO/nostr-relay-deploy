@@ -9,6 +9,7 @@ deployment files for the platform you choose.
 | --- | --- | --- |
 | Kubernetes | Private cluster | ncli StatefulSet behind Traefik ingress, or at a private address only; optionally the Web Console |
 | Docker Compose | Linux host | ncli and Caddy with TLS |
+| Render | One web service with a disk | ncli and Caddy in one container, for one owner: [Deploy to Render](docs/deploy-to-render.md) |
 
 ## Quick start
 
@@ -83,8 +84,21 @@ such as `/api/v1/principal`, and its Content-Security-Policy lets it connect to 
 only.
 
 Blob downloads are members-only, but ncli marks them `public, max-age=31536000,
-immutable`, which lets a shared cache keep one. Both edges replace that header with
-`Cache-Control: private, no-store` on every blob response, with or without a path.
+immutable`, which lets a shared cache keep one. Every edge (Caddy, the IngressRoute and the
+single container's) replaces that header with `Cache-Control: private, no-store` on every blob
+response, with or without a path.
+
+## Who mints invites
+
+`member_claims = true` (the example's value, and what a configuration without the setting
+keeps) lets every enrolled member mint single-use invite codes over the WebSocket: what
+`crosswire invite` and the signup gateway use. The relay keeps no count per member, and a code
+outlives the member who minted it, so one member can admit any number of keys. With
+`member_claims = false` only the relay's admin CLI mints. That fits a relay whose members a
+directory's [reconciler](reconciler/README.md) enrolls; it does not fit a relay with the signup
+gateway, whose own key and whose accounts' keys mint as members. The
+[single container](docs/deploy-to-render.md) runs with it off and one role, the owner's, that
+may mint.
 
 ## A public relay beside a private one
 
@@ -124,6 +138,7 @@ mailbox commands for a workstation in both, see
 ## Deployment guides
 
 - **Docker and Kubernetes** — Start a Compose stack with Caddy, or deploy and verify a single-writer StatefulSet behind Traefik. [Self-hosted deployment](docs/docker-and-kubernetes.md)
+- **Render** — One private relay for one owner as a single web service: the pinned relay and its edge in one container, a disk, and an owner named by public key. [Deploy to Render](docs/deploy-to-render.md)
 - **Relay behavior** — Routes, member-issued invites, private groups and client compatibility. [Relay protocol and onboarding](docs/relay-protocol.md)
 - **Signup and Hosted MCP gateway** — Let people sign in with your OpenID Connect provider and get a relay key, a private room and an MCP endpoint, beside a Kubernetes relay. [Gateway](gateway/README.md)
 - **BYOC reconciler** — Hold a relay in your own Azure subscription to a control plane's signed desired state: directory rooms, offboarding with epoch rotation, and release drift, over outbound connections only. [Reconciler](reconciler/README.md)

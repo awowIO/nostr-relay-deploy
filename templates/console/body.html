@@ -552,7 +552,7 @@
   <header class="doc-head">
     <p class="kicker">Rooms</p>
     <h2 id="relay-title">Open or join a room</h2>
-    <p class="lede">Sign in for a private encrypted room on this relay, or redeem an invite link from a member. Want all traffic and rosters on your own infrastructure? <a href="#architecture">Self-host your own relay →</a></p>
+    <p class="lede">Start with a sign-in where this relay offers one, or redeem an invite link from a member. Advanced: bring your own key, join from the CLI, or keep all traffic and rosters on your own infrastructure. <a href="#architecture">Self-host your own relay →</a></p>
   </header>
   <!-- /raw-keys -->
   <section id="account" aria-labelledby="account-title" hidden>
@@ -690,6 +690,17 @@
     </div>
   </section>
   <section id="admission" aria-label="Relay invitations">
+    <div class="invite-slot" id="account-card" hidden>
+      <h3 id="account-card-title">Start free with your email</h3>
+      <p class="account-lede" id="account-card-lede">Sign in with your email address and you are in a private room of your own: no invite, nothing to install. From there you connect ChatGPT, Claude.ai or a coding agent, or invite a person.</p>
+      <p class="note" id="account-card-closed" hidden>New accounts are closed on this relay for now. If you already have one, sign in as usual.</p>
+      <p class="note bad" id="account-card-status" role="alert"></p>
+      <div class="account-actions"><a class="account-go" id="account-login" href="#relay">Start free or sign in</a>
+        <button type="button" class="go" id="account-retry" hidden>Try again</button></div>
+      <!-- raw-keys -->
+      <p class="note custody" id="account-card-custody"><strong>Hosted keys.</strong> This relay’s sign-in service makes your signing key and keeps it, with your rooms’ keys, encrypted on its server. That is what lets the browser and your connected apps work with nothing installed, and it means whoever runs this relay could read those rooms. For keys that never leave your device, join with your own key or the CLI (Advanced, on this page), or <a href="#architecture">host your own relay</a>.</p>
+      <!-- /raw-keys -->
+    </div>
     <!-- raw-keys -->
     <div class="invite-slot" id="invited-card">
       <h3 id="invited-title"><label for="open-token">Have an invite link?</label></h3>
@@ -700,12 +711,12 @@
         <p id="link-about"></p>
         <p id="link-next" aria-live="polite"></p>
         <details id="link-cli" hidden>
-          <summary>Join with the CLI instead</summary>
+          <summary>Advanced: join with the CLI instead</summary>
           <div class="row"><code id="link-command"></code><button id="link-copy" type="button">Copy</button></div>
         </details>
       </details>
       <details class="returning" id="returning">
-        <summary>Sign in with an existing key or extension</summary>
+        <summary>Advanced: sign in with your own key or a browser extension</summary>
         <p>Relay <span id="invite-relay"></span></p>
         <form id="key-form">
           <input type="password" id="nsec" autocomplete="off" spellcheck="false" required
@@ -719,13 +730,6 @@
       <p class="note" id="whoami" role="status"></p>
     </div>
     <!-- /raw-keys -->
-    <div class="invite-slot" id="account-card" hidden>
-      <h3 id="account-card-title">Sign in to get your private room &amp; Hosted MCP</h3>
-      <p class="account-lede" id="account-card-lede">One sign-in gives you a relay key, a private encrypted room and a Hosted MCP address for ChatGPT and Claude.ai. Nothing to install.</p>
-      <p class="note bad" id="account-card-status" role="alert"></p>
-      <div class="account-actions"><a class="account-go" id="account-login" href="#relay">Sign in</a>
-        <button type="button" class="go" id="account-retry" hidden>Try again</button></div>
-    </div>
     {{ request_access_block }}
   </section>
 

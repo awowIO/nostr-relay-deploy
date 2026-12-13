@@ -26,6 +26,10 @@ relay_name = "Private campaign relay"  # NIP-11 name
 events_per_minute = 60                 # per key, with a burst of the same size
 max_blob_bytes = 104857600             # 100 MiB per Blossom blob, the pinned ncli release's default
 max_uploads_per_signer = 2             # Blossom uploads one key may have in flight (ncli default)
+member_claims = true                   # true: every enrolled member mints single-use invite codes over the WebSocket, as
+                                       # `crosswire invite` and the signup gateway do; the relay keeps no count per member,
+                                       # and a code outlives its minter. false: only `ncli relay invites create` on the
+                                       # relay mints (a reconciler's directory needs no more). Left out, it is true
 
 [kubernetes]
 namespace = "nostr-relay"

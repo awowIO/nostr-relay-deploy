@@ -140,9 +140,10 @@ from nostr_mailbox.identity import DEFAULT_NAME, LocalSigner, load_identity
 from nostr_mailbox.profile import Kind, ProfileError, Trust
 from nostr_mailbox.relay import INVITE_TTL, RelayClient, RelayRejected, fetch_info
 
-from .admission import parse_address
+from .admission import parse_address, suspended
 from .config import Settings
 from .errors import ApiError
+from .roster import HostedRoster
 from .store import DAY_S, OWNER_HEX, QuotaExceeded, Room, Store, User, day_start
 from .tokens import DIAL_KEYS, RESERVED_CHANNELS, RoomInvite, TokenRewriter, relay_name
 
@@ -342,6 +343,10 @@ class Provisioner:
         self.tokens = TokenRewriter(settings)
         self.gateway_signer = LocalSigner(settings.gateway_secret)
         self._relay_key: str | None = None      # the relay's NIP-11 `self`, read once
+        # HOSTED_KEY_ROSTER=true: the keys of the accounts in good standing, published for the
+        # relay's reconciler (gateway/roster.py). None: nothing is published.
+        self.roster = (HostedRoster(store, self.gateway_signer, self._client, clock=clock)
+                       if settings.publish_hosted_roster else None)
 
     # ------------------------------------------------------------------ places
     @staticmethod
@@ -822,25 +827,35 @@ class Provisioner:
 
     # ------------------------------------------------------------------ users
     def ensure_user_provisioned(self, sub: str, email: str | None, name: str | None, *,
-                                record_login: bool = True, authorize: Callable[[], None] | None = None) -> User:
-        """The user `sub`, with everything it is owed: a key (made now, if it is new and
-        today's signups allow one more), relay membership, a home, and its first room.
+                                record_login: bool = True, authorize: Callable[[], None] | None = None,
+                                source: str | None = None) -> User:
+        """The user `sub`, with everything it is owed: a key (made now, if it is new, new
+        accounts are open, and today's signups and those of the network address `source`
+        allow one more), relay membership, a home, and its first room.
         Safe to repeat, and safe to run twice at once: a step that completed is not redone.
         `authorize` runs once the user's lock is held (`locked`): a sign-in or bearer that
-        expired while it waited for the lock provisions nothing."""
+        expired while it waited for the lock provisions nothing. A suspended account is refused
+        (403 account_suspended) before anything is done for it. With a hosted roster
+        (HOSTED_KEY_ROSTER), the key is listed there before the relay enrolls it, and a roster
+        that cannot be published enrolls nothing."""
         if not isinstance(sub, str) or not sub:
             raise ApiError("invalid_subject", "the sign-in carries no subject", status=401)
         with self.locked(sub, authorize):
             now = self.clock()
             user = self.store.user(sub)
+            if user is not None and user.suspended_at is not None:
+                raise suspended()
             if user is None:
                 secret = secp256k1.generate_secret()
                 user = self.store.insert_user(
                     sub, email, name, secret=secret, pubkey=secp256k1.pubkey_gen(secret).hex(),
                     campaign_key=os.urandom(32).hex(), now=now,
-                    daily_limit=self.settings.max_daily_signups)
+                    daily_limit=self.settings.max_daily_signups, signups_open=self.settings.signups_open,
+                    source=source, source_limit=self.settings.max_signups_per_ip_day)
             home = self.materialize(user)
             if user.joined_relay_at is None:
+                if self.roster is not None:
+                    self.roster.publish()
                 self._enroll(load_identity(PERSONA, base=home).signer(timeout_s=self.settings.relay_timeout_s))
                 self.store.mark_joined(sub, now)
             first = self.store.room(sub, DEFAULT_ROOM)
@@ -1316,6 +1331,42 @@ class Provisioner:
         return landed
 
     # ------------------------------------------------------------------ invites
+    def check_invite_quota(self, sub: str, now: float | None = None) -> None:
+        """The one daily invite quota of an account (MAX_INVITES_PER_USER_DAY), which every invite
+        it mints counts against, whichever way it mints it: the console's `POST /api/invites` and
+        an MCP client's `mailbox_invite` (`record_tool_invite`). 429 invite_limit once today's are
+        spent, before anything is minted. Call under the account's lock, as both minters do: the
+        count and the record that follows it are then one step for that account."""
+        now = self.clock() if now is None else now
+        today = day_start(now)
+        used, limit = self.store.invites_since(sub, today), self.settings.max_invites_per_user_day
+        if used >= limit:
+            raise QuotaExceeded("invite_limit", f"You minted {used} of today's {limit} invites "
+                                f"({100 * used / max(1, limit):.0f}%, console and connected apps together); more "
+                                "open at 00:00 UTC.", limit=limit, used=used, status=429, resets_at=today + DAY_S)
+
+    def record_tool_invite(self, user: User, minted: dict) -> str:
+        """Record the invite an MCP client just minted with nostr-mailbox's `mailbox_invite`
+        (`minted`: that tool's result, its `join_url` as nostr-mailbox wrote it) against the
+        account's daily quota, with the terms it was minted under: its id. A room invite is filed
+        under the digest of its group code, as the keeper's ring and the console file it; an org
+        invite, which has none, under the digest of its relay code. Call under the account's
+        lock, after `check_invite_quota`."""
+        link = minted.get("join_url")
+        if not link:
+            raise RuntimeError("nostr-mailbox's mailbox_invite minted an invite and returned no join_url: it is not "
+                               "counted against the account's daily invites")
+        code, _, _, extra = cli._decode_invite_token(cli._token_from_link(link))
+        invite_id = keyrings.code_digest(extra.get("group_code") or code)
+        channel = minted.get("channel")
+        room = self.store.room_by_group(user.sub, channel) if isinstance(channel, str) else None
+        now = self.clock()
+        role = minted.get("role") if minted.get("role") in ROLES else None
+        history = minted.get("history") if minted.get("history") in keyrings.HISTORY else None
+        self.store.insert_invite(invite_id, user.sub, room.slug if room is not None else str(channel), now,
+                                 int(now) + INVITE_TTL_S, role=role, history=history)
+        return invite_id
+
     @staticmethod
     def invite_terms(role, history, target_email) -> tuple[str, str | None, str | None]:
         """(role, history, target_email) of a console invite, checked: `role` one of
@@ -1381,13 +1432,7 @@ class Provisioner:
             self._usable(room)
             self._keeper_room(sub, slug)
             now = self.clock()
-            today = day_start(now)
-            used = self.store.invites_since(sub, today)
-            limit = self.settings.max_invites_per_user_day
-            if used >= limit:
-                raise QuotaExceeded("invite_limit", f"You minted {used} of today's {limit} CLI invites; more "
-                                    "open at 00:00 UTC.", limit=limit, used=used, status=429,
-                                    resets_at=today + DAY_S)
+            self.check_invite_quota(sub, now)
             home = self.materialize(user)
             minted = self._cli(home, "topic", "invite", room.group_id, "--role", role,
                                *(["--history", history] if history is not None else []))

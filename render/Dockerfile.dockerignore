@@ -1,0 +1,8 @@
+# The build takes five files from the repository and nothing else: no .git, no local
+# configuration, no hydrated output, no virtual environment.
+*
+!scripts/hydrate.py
+!templates/shared/relay.yaml
+!templates/compose/Caddyfile
+!relay.toml.example
+!render/entrypoint.py

@@ -122,6 +122,8 @@ code { background: var(--stone); padding: .05em .3em; }
 .account-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .account-actions button { min-height: 40px; padding-inline: 18px; }
 #account-card-status { margin: -6px 0 18px; overflow-wrap: anywhere; }
+#account-card-closed { margin: -6px 0 18px; }
+#account-card-custody { margin: 18px 0 0; padding-top: 14px; border-top: 1px solid var(--rule); }
 .backup { padding: 12px 0; border-block: 1px solid var(--rule-strong); }
 .backup code { user-select: all; }
 #extension-choice { display: block; }
