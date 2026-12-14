@@ -1,0 +1,83 @@
+# A WireGuard-native, invite-gated Nostr + Blossom relay: zero public DNS, zero TLS
+# certificate, and zero public TCP ports. The host exposes one UDP port ({{ wg_listen_port }}/udp)
+# that silently drops every packet not authenticated by a configured Curve25519 peer key.
+# ncli shares the WireGuard network namespace and answers only on {{ wg_relay_ip }}:{{ relay_port }}
+# (inside 100.64.0.0/10, so Crosswire clients with `vpn_only = true` connect directly).
+#
+# On a Linux host (kernel 5.6+ with built-in WireGuard) with Docker Engine, Compose v2
+# and OpenSSL, and ONLY inbound UDP {{ wg_listen_port }} open in the host/cloud firewall:
+#
+#   umask 077
+#   sudo install -d -o 65532 -g 65532 data     # the relay runs as 65532, not as root
+#   ( set -C; printf 'RELAY_SIGNING_KEY=%s\n' "$(openssl rand -hex 32)" > .env )
+#   cp -n wg0.conf.example wg0.conf && chmod 600 wg0.conf
+#   # Generate the server WireGuard keypair (never commit wg0.conf or .env):
+#   docker run --rm --entrypoint sh {{ wireguard_image }} -c \
+#     'k=$(wg genkey); printf "PrivateKey = %s\n# PublicKey = %s\n" "$k" "$(printf %s "$k" | wg pubkey)"'
+#   # Put PrivateKey in wg0.conf, put PublicKey in peers/*.conf, then start:
+#   docker compose config --quiet && docker compose up -d
+#   # Optional QR code for mobile WireGuard apps:
+#   # docker compose exec -T wireguard qrencode -t ansiutf8 < peers/<name>.conf
+#
+# Keep .env and wg0.conf out of Git and in your secret backup. `data/` holds the event
+# store and encrypted blobs: back it up and keep it out of Git too.
+#
+# Once your workstation WireGuard tunnel is up, verify NIP-11 and enrol your key:
+#
+#   curl -fsS -H 'Accept: application/nostr+json' "http://{{ wg_relay_ip }}:{{ relay_port }}/"
+#   crosswire setup --relay ws://{{ wg_relay_ip }}:{{ relay_port }} --campaign <campaign> \
+#     --allow-cleartext --compose compose.yaml
+#   crosswire invite --compose compose.yaml
+services:
+  wireguard:
+    # Pinned by digest (multi-arch linux/amd64 + linux/arm64).
+    image: {{ wireguard_image }}
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      # Uncomment only on Linux kernels older than 5.6 without built-in WireGuard:
+      # - SYS_MODULE
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      # Peers reach the relay in this namespace alone; never route traffic out of it.
+      - net.ipv4.ip_forward=0
+      - net.ipv6.conf.all.forwarding=0
+    ports:
+      - "{{ wg_listen_port }}:{{ wg_listen_port }}/udp"
+    volumes:
+      - ./wg0.conf:/config/wg_confs/wg0.conf:ro
+    networks: [wireguard_only]
+
+  relay:
+    # Pinned by digest: the release nostr-mailbox is tested against.
+    image: {{ ncli_image }}
+    command: ["relay", "--config", "/app/ncli/relay.yaml"]
+    restart: unless-stopped
+    # Shares the WireGuard container's network namespace: reachable only over wg0 (and lo
+    # for `docker compose exec relay ncli ...`), with zero TCP ports published on the host.
+    network_mode: "service:wireguard"
+    depends_on: [wireguard]
+    # Not root: the image declares no user and would run as UID 0. The relay writes its
+    # store, logs and blobs under ./data (created for 65532 above), stages uploads in
+    # /tmp, and nothing else, so the rest of its filesystem is read-only.
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # The exact URL every client signs in its NIP-42 proof and Blossom server tag.
+      NCLI_NIP11_URL: ws://{{ wg_relay_ip }}:{{ relay_port }}
+      NCLI_NIP11_PRIVKEY: ${RELAY_SIGNING_KEY:?Set RELAY_SIGNING_KEY}
+      HOME: /app/ncli/data            # where `ncli relay invites create` keeps its logs
+    volumes:
+      - ./relay.yaml:/app/ncli/relay.yaml:ro
+      - ./data:/app/ncli/data
+    deploy:
+      resources:
+        limits:
+          cpus: "{{ wg_cpus }}"         # [wireguard] cpus in relay.local.toml
+          memory: {{ wg_memory_limit }}            # [wireguard] memory_limit in relay.local.toml
+
+networks:
+  wireguard_only: {}

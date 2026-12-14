@@ -497,7 +497,7 @@ def test_the_cli_writes_nothing_from_an_invalid_configuration(tmp_path):
 
 
 # ======================================================= one target, one configuration
-TARGET_SECTION_NAMES = ("kubernetes", "compose")
+TARGET_SECTION_NAMES = ("kubernetes", "compose", "wireguard")
 INIT_HOST = "relay.init-test.example"
 
 
@@ -5037,6 +5037,8 @@ def test_check_clean_finds_secret_shaped_values(tmp_path):
         "ADMIN_TOKEN = '" + "b2" * 32 + "'",
         "client-key-data: " + base64.b64encode(b"-----BEGIN " + b"RSA PRIVATE KEY-----\n").decode(),
         "token: nm1_" + invite.rstrip(b"=").decode(),
+        "Private" + "Key = " + base64.b64encode(b"\x33" * 32).decode(),
+        "Preshared" + "Key = " + base64.b64encode(b"\x44" * 32).decode(),
     ])
     (ws / "leak.txt").write_text(secrets_file)
     done = run_cli(ws, "--check-clean", expect=1)
@@ -5576,7 +5578,7 @@ def test_the_reading_tabs_name_this_relay_and_the_targets_this_repository_render
     assert re.findall(r'<a href="#([a-z]+)" data-tab="\1" id="tab-\1">([^<]+)</a>', nav) == [
         ("switchboard", "Switchboard"), ("relay", "Rooms"), ("viewer", "Org viewer"),
         ("docs", "How it works"), ("architecture", "Self-hosting"), ("managed", "Managed"), ("about", "About")]
-    assert hydrate.TARGETS == ("kubernetes", "compose")
+    assert hydrate.TARGETS == ("kubernetes", "compose", "wireguard")
     right = re.search(r'<div class="header-right">(.*?)</header>', markup, re.DOTALL).group(1)
     assert right.index('id="header-account"') < right.index(f'href="{SOURCE_LINKS[0]}"')
     assert 'id="theme"' not in right
@@ -5729,3 +5731,126 @@ def test_the_managed_tab_presents_the_azure_byoc_relay_and_points_to_awow(page):
     # A tab like the others, served at a path of its own.
     assert "var PAGES = ['switchboard', 'relay', 'viewer', 'docs', 'architecture', 'managed', 'about'];" in script
     assert "var PATH_TABS = { join: 'relay', docs: 'docs', managed: 'managed', about: 'about' };" in script
+
+
+# =========================================================== --target wireguard
+def test_wireguard_target_renders_udp_only_isolated_relay_and_peer_configs(tmp_path):
+    """--target wireguard renders a zero-DNS, zero-TLS, UDP-only WireGuard + ncli Compose
+    bundle with IP forwarding disabled, iptables protection for TCP 5500, per-peer split-tunnel
+    client configs, and a vpn_only + require_encryption Crosswire nostr.toml template."""
+    data = only_for("wireguard")
+    key_a = base64.b64encode(b"\x11" * 32).decode("ascii")
+    key_b = base64.b64encode(b"\x22" * 32).decode("ascii")
+    data["wireguard"].update({
+        "endpoint": "203.0.113.42:51821",
+        "listen_port": 51821,
+        "subnet": "100.127.99.0/24",
+        "relay_ip": "100.127.99.1",
+        "peers": [
+            {"name": "alice", "ip": "100.127.99.2", "public_key": key_a},
+            {"name": "bob", "ip": "100.127.99.3", "public_key": key_b},
+        ],
+    })
+    path = tmp_path / "relay.local.toml"
+    path.write_text(dump_toml(data))
+    cfg = hydrate.load_config(path, ["wireguard"])
+    assert hydrate.nip11_url(cfg) == "http://100.127.99.1:5500/"
+
+    files = hydrate.wireguard_files(cfg)
+    assert set(files) == {
+        "compose.yaml", ".env.example", "relay.yaml", "wg0.conf.example",
+        "nostr.toml.example", "peers/alice.conf.example", "peers/bob.conf.example",
+    }
+
+    compose = files["compose.yaml"]
+    services_yaml = compose.split("services:\n", 1)[1]
+    assert '"51821:51821/udp"' in services_yaml
+    assert ":80" not in services_yaml and ":443" not in services_yaml
+    assert services_yaml.count("ports:") == 1
+    assert 'network_mode: "service:wireguard"' in services_yaml
+    assert "net.ipv4.ip_forward=0" in compose
+    assert "net.ipv6.conf.all.forwarding=0" in compose
+    assert "NCLI_NIP11_URL: ws://100.127.99.1:5500" in compose
+    assert 'user: "65532:65532"' in compose and "read_only: true" in compose and "cap_drop: [ALL]" in compose
+
+    wg0 = files["wg0.conf.example"]
+    assert "Address = 100.127.99.1/24" in wg0
+    assert "ListenPort = 51821" in wg0
+    assert "PrivateKey = <REPLACE_WITH_SERVER_PRIVATE_KEY>" in wg0
+    assert "iptables -A INPUT -p tcp --dport 5500 ! -i %i ! -i lo -j DROP" in wg0
+    assert f"PublicKey = {key_a}\n# PresharedKey = <OPTIONAL_PRESHARED_KEY>\nAllowedIPs = 100.127.99.2/32" in wg0
+    assert f"PublicKey = {key_b}\n# PresharedKey = <OPTIONAL_PRESHARED_KEY>\nAllowedIPs = 100.127.99.3/32" in wg0
+
+    alice = files["peers/alice.conf.example"]
+    assert "Address = 100.127.99.2/32" in alice
+    assert "Endpoint = 203.0.113.42:51821" in alice
+    assert "AllowedIPs = 100.127.99.1/32" in alice
+    assert "PersistentKeepalive = 25" in alice
+
+    trust = files["nostr.toml.example"]
+    assert 'relay = "ws://100.127.99.1:5500"' in trust
+    assert "allow_cleartext = true" in trust
+    assert "vpn_only = true" in trust
+    assert "require_encryption = true" in trust
+
+    relay_yaml = files["relay.yaml"]
+    assert "auth_required: true" in relay_yaml
+    assert "membership_required: true" in relay_yaml
+    assert "inviteMaxUses: 1" in relay_yaml
+    assert "membersOnly: {upload: true, download: true}" in relay_yaml
+    assert "homepage: false" in relay_yaml
+
+
+@pytest.mark.parametrize("override,expected", [
+    ({"subnet": "10.99.0.0/24"}, "must lie inside 100.64.0.0/10"),
+    ({"subnet": "100.127.42.0/31"}, "must be /30 or wider"),
+    ({"relay_ip": "100.127.43.1"}, "must be a usable host address inside wireguard.subnet"),
+    ({"relay_ip": "100.127.42.0"}, "must be a usable host address inside wireguard.subnet"),
+    ({"relay_ip": "100.127.42.255"}, "must be a usable host address inside wireguard.subnet"),
+    ({"endpoint": "198.51.100.10"}, "must be host:port"),
+    ({"endpoint": "198.51.100.10:0"}, "port must be 1..65535"),
+    ({"listen_port": 70000}, "must be a UDP/TCP port"),
+    ({"peers": []}, "must name at least one WireGuard peer"),
+    ({"peers": [{"name": "op", "ip": "100.127.42.1", "public_key": "A" * 43 + "="}]}, "collides with wireguard.relay_ip"),
+    ({"peers": [{"name": "op", "ip": "100.127.43.2", "public_key": "A" * 43 + "="}]}, "must be a usable host address"),
+    ({"peers": [{"name": "op", "ip": "100.127.42.2", "public_key": "not-a-key"}]}, "44-character base64"),
+    ({"peers": [
+        {"name": "dup", "ip": "100.127.42.2", "public_key": "A" * 43 + "="},
+        {"name": "dup", "ip": "100.127.42.3", "public_key": "B" * 43 + "="},
+    ]}, "duplicates peer 'dup'"),
+    ({"peers": [
+        {"name": "one", "ip": "100.127.42.2", "public_key": "A" * 43 + "="},
+        {"name": "two", "ip": "100.127.42.2", "public_key": "B" * 43 + "="},
+    ]}, "duplicates peer address"),
+])
+def test_wireguard_config_validation_refuses_bad_values(tmp_path, override, expected):
+    data = only_for("wireguard")
+    data["wireguard"].update(override)
+    path = tmp_path / "relay.local.toml"
+    path.write_text(dump_toml(data))
+    with pytest.raises(hydrate.ConfigError, match=expected):
+        hydrate.load_config(path, ["wireguard"])
+
+
+def test_check_clean_catches_wireguard_private_keys_and_identifying_values(tmp_path):
+    """--check-clean flags leaked WireGuard PrivateKey/PresharedKey lines and private
+    wireguard.endpoint values."""
+    ws = git_workspace(tmp_path)
+    fake_b64 = base64.b64encode(b"\x42" * 32).decode("ascii")
+    for label, key_field in (("a WireGuard PrivateKey", "Private" + "Key"),
+                             ("a WireGuard PresharedKey", "Preshared" + "Key")):
+        leak = ws / "leak.conf"
+        leak.write_text(f"[Interface]\n{key_field} = {fake_b64}\n")
+        done = run_cli(ws, "--check-clean", expect=1)
+        assert label in done.stderr
+        leak.unlink()
+
+    cfg = only_for("wireguard")
+    cfg["wireguard"]["endpoint"] = "203.0.113.77:51822"
+    (ws / "relay.local.toml").write_text(dump_toml(cfg))
+    leak = ws / "notes.txt"
+    leak.write_text("dial 203.0.113.77:51822\n")
+    done = run_cli(ws, "--check-clean", expect=1)
+    assert "203.0.113.77:51822" in done.stderr
+    leak.unlink()
+    run_cli(ws, "--check-clean")

@@ -65,6 +65,24 @@ context = ""                           # optional kubeconfig context for `--appl
 cpus = "2"                             # relay container CPU limit
 memory_limit = "4G"                    # relay container memory limit
 
+[wireguard]
+# WireGuard-native private relay: zero public DNS, zero TLS cert, zero public TCP ports.
+# A single UDP port accepts only Curve25519-pinned peers; ncli answers exclusively on
+# `relay_ip:5500` inside `subnet` (a CIDR in 100.64.0.0/10 so Crosswire's `vpn_only = true`
+# connects directly without DNS). See docs/wireguard-relay.md.
+endpoint = "198.51.100.10:51820"       # public host:port or IP:port peers dial for WireGuard UDP
+listen_port = 51820                    # UDP port published on the host (open inbound UDP only)
+subnet = "100.127.42.0/24"             # IPv4 CIDR inside 100.64.0.0/10 (RFC 6598 CGNAT)
+relay_ip = "100.127.42.1"              # relay's WireGuard interface IP inside `subnet`
+cpus = "2"                             # relay container CPU limit
+memory_limit = "4G"                    # relay container memory limit
+peers = [
+  # One entry per peer: `name` (DNS label), `ip` (unique host IP inside `subnet`, distinct
+  # from `relay_ip`), and `public_key` (44-char base64 Curve25519 key). Never put a PrivateKey
+  # or PresharedKey here: keep those only on the host in `wg0.conf` (0600, out of Git).
+  { name = "operator", ip = "100.127.42.2", public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+]
+
 [console]
 # The Web Console (kubernetes.web_console = true): its header, the tab it opens on, and what it
 # offers a visitor without an invite.
