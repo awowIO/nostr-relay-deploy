@@ -13,10 +13,21 @@ var BASE = (PAGE && PAGE.dataset.base) || '';
 var PRINCIPAL_URL = (PAGE && PAGE.dataset.principal) || '';
 var HOSTED = PRINCIPAL_URL !== '';
 var RELAY_URL = canonicalRelay((PAGE && PAGE.dataset.relay) || 'wss://' + location.host) || 'wss://' + location.host;
+var HOST_RELAY_URL = RELAY_URL;
 var KIND_NAMES = { 1059: 'gift wrap', 4410: 'envelope', 4411: 'receipt' };
 var state = { ws: null, me: null, member: false, relayKey: null, signer: null, busy: false, membershipSub: null,
               pending: new Map(), subs: new Map(), seq: 0, group: null, link: null,
               counts: { groups: null, mail: null } };
+
+function isExternalRelay() { return RELAY_URL !== HOST_RELAY_URL; }
+function allowedBrowserRelay(text) {
+  var url = canonicalRelay(String(text || '').trim());
+  if (!url) return null;
+  var u = new URL(url);
+  if (u.protocol === 'wss:') return url;
+  if (u.protocol === 'ws:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]')) return url;
+  return null;
+}
 
 function $(id) { return document.getElementById(id); }
 function now() { return Math.floor(Date.now() / 1000); }

@@ -83,6 +83,20 @@ relay-admin members remove <old npub>
 Then set `OWNER_NPUB` to the new key, edit `owner` in `/app/ncli/data/relay-identity.json` to
 that key's 64 hexadecimal characters (`relay-admin members list` prints them), and deploy.
 
+## Enrolling members through the public Crosswire console (zero frontend to host)
+
+Because this single container runs only `ncli` and Caddy, you do not need to host a Web Console of
+your own. Any Crosswire console page (such as the public console) can act as a **zero-custody
+browser shell** directly against your `wss://<your-relay>` URL:
+
+1. Open the **Rooms** tab → **Advanced: sign in with your own key or a browser extension**, enter
+   `wss://<your-relay>`, and click **Use my own relay**.
+2. Sign in with your owner `nsec` (or NIP-07 browser extension). Your browser opens a WebSocket
+   directly to your relay — the public console never sees your key, invites, or messages.
+3. Click **Create invite** to mint a `https://<console>/join/#nm1_...` link (the `#nm1_` fragment
+   stays in the browser and is never sent over HTTP). When a teammate opens that link, they click
+   **Connect directly to `<your-relay>` & enroll** to join your relay in one step.
+
 ## Test it locally
 
 ```bash

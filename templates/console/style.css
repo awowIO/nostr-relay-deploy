@@ -944,6 +944,10 @@ button.chip:hover { background: var(--hover); color: var(--ink); }
   .wordmark { font-size: 20px; }
   .mark { width: 22px; height: 22px; }
 }
+.byo-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 18px; border-left: 3px solid var(--accent); }
+.byo-banner p { margin: 0; font-size: 13.5px; }
+.byo-form { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
+.byo-form input { flex: 1 1 14rem; }
 @media (prefers-reduced-motion: reduce) {
   #switchboard .float, #switchboard .gem-star, #switchboard .bfly .wings { animation: none !important; }
   #switchboard *, #switchboard *::before, #switchboard *::after { transition-duration: 0s !important; }

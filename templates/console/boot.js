@@ -85,6 +85,15 @@ copyButton($('link-copy'), 'link-command');
 copyButton($('invite-copy'), 'invite-code');
 copyButton($('invite-link-copy'), 'invite-link');
 $('open-form').addEventListener('submit', action(() => enter('claim')));
+$('link-switch').addEventListener('click', () => {
+  if (state.link && state.link.relay) switchRelay(state.link.relay);
+});
+$('byo-form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  switchRelay($('byo-url').value);
+});
+$('byo-clear').addEventListener('click', () => switchRelay(''));
+$('byo-reset').addEventListener('click', () => switchRelay(''));
 $('key-form').addEventListener('submit', action(() => enter('import')));
 $('signin').addEventListener('click', action(() => enter('extension')));
 $('reconnect').addEventListener('click', action(() => enter('resume')));

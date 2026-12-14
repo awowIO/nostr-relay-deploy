@@ -3709,7 +3709,7 @@ async function publishAs(secret, event) {
   const seen = {};
   // What an element holds, as nested [className, text, children…] lists: what a feed shows.
   const tree = (node) => [node.className || '', node.text === undefined ? '' : String(node.text), ...(node.children || []).map(tree)];
-  for (const [id, node] of elements) if (!id.startsWith('#new')) seen[id] = { text: node.textContent, value: node.value, hidden: node.hidden, disabled: node.disabled, className: node.className, attrs: node.attrs, dataset: node.dataset, ...(node.children.length ? { children: node.children.map(tree) } : {}) };
+  for (const [id, node] of elements) if (!id.startsWith('#new')) seen[id] = { text: node.textContent, value: node.value, hidden: node.hidden, disabled: node.disabled, className: node.className, attrs: node.attrs, dataset: node.dataset, ...(node.open ? { open: true } : {}), ...(node.children.length ? { children: node.children.map(tree) } : {}) };
   process.stdout.write(JSON.stringify({ requests: requests, elements: seen }) + "\n", () => process.exit(0));
 })().catch((err) => { console.error(err); process.exit(1); });
 """
@@ -5854,3 +5854,106 @@ def test_check_clean_catches_wireguard_private_keys_and_identifying_values(tmp_p
     assert "203.0.113.77:51822" in done.stderr
     leak.unlink()
     run_cli(ws, "--check-clean")
+
+
+def test_byo_external_wss_invite_enrolls_directly_with_zero_custody(page, tmp_path):
+    """Opening a /join/#nm1_... invite issued for a self-hosted wss:// relay offers one-click
+    zero-custody switching to that relay, hides the hosted gateway panel, makes zero cross-origin
+    HTTP requests (keeping the strict CSP intact), and resets cleanly back to the hosted relay."""
+    code = hashlib.sha256(b"byo-wss-invite").hexdigest()
+    ext_relay = "wss://custom.example.com"
+    token = invite_token(schema="cf.transport/1", relay=ext_relay, campaign="ops",
+                         operator_pubkeys=[NIP19_NPUB], code=code, member="alice")
+    me = {"status": 200, "body": json.dumps(ACCOUNT_ME)}
+
+    # Landing on /join/#nm1_... while signed into the hosted gateway: the external invite stays
+    # visible (not buried behind #account), exposes the 1-click switcher + CLI command, and never
+    # leaks the invite token in any request.
+    landed = run_page(tmp_path, page, path="/join/", hash=f"#{token}", replies={"/api/me": [me]})
+    els = landed["elements"]
+    assert token not in json.dumps(landed["requests"])
+    assert not els["admission"]["hidden"], "external invite must show #admission even when signed into hosted gateway"
+    assert els["account"]["hidden"], "hosted account panel yields to an external invite"
+    assert not els["link-card"]["hidden"] and els["link-card"]["open"] is True
+    assert not els["link-switch-row"]["hidden"]
+    assert els["link-switch"]["text"] == "Connect directly to custom.example.com & enroll"
+    assert els["link-command"]["text"] == f"crosswire join {token}"
+    assert "self-hosted relay wss://custom.example.com" in els["link-about"]["text"]
+    assert els["byo-banner"]["hidden"]
+
+    # Clicking #link-switch targets wss://custom.example.com directly with zero cross-origin HTTP
+    # fetches; #link-switch-row hides because the invite now matches RELAY_URL and can be redeemed.
+    switched = run_page(tmp_path, page, path="/join/", hash=f"#{token}", replies={"/api/me": [me]},
+                        steps=[["click", "link-switch"]])
+    s_els = switched["elements"]
+    assert s_els["relay-url"]["text"] == ext_relay
+    assert s_els["invite-relay"]["text"] == ext_relay
+    assert s_els["viewer-relay"]["value"] == ext_relay
+    assert not s_els["byo-banner"]["hidden"] and s_els["byo-host"]["text"] == "custom.example.com"
+    assert not s_els["byo-clear"]["hidden"]
+    assert s_els["relay-state"]["text"] == "direct"
+    assert s_els["account"]["hidden"] and s_els["account-card"]["hidden"]
+    assert not s_els["admission"]["hidden"]
+    assert s_els["link-switch-row"]["hidden"], "invite now belongs to the active BYO relay"
+    assert s_els["link-about"]["text"] == "An invite to campaign ops on this relay, for alice."
+    assert s_els["open-invite"]["text"] == "Redeem this invite"
+    http_urls = [r["url"] for r in switched["requests"] if "url" in r]
+    assert all(not u.startswith("http") and "custom.example.com" not in u for u in http_urls), (
+        f"BYO switch must make zero cross-origin HTTP fetches, saw {http_urls}"
+    )
+
+    # Clicking #byo-reset restores the hosted relay, clears the external invite, and brings back #account.
+    reset = run_page(tmp_path, page, path="/join/", hash=f"#{token}", replies={"/api/me": [me]},
+                     steps=[["click", "link-switch"], ["click", "byo-reset"]])
+    r_els = reset["elements"]
+    assert r_els["relay-url"]["text"] == f"wss://{RELAY_HOST}"
+    assert r_els["invite-relay"]["text"] == f"wss://{RELAY_HOST}"
+    assert r_els["byo-banner"]["hidden"] and r_els["byo-clear"]["hidden"]
+    assert r_els["link-card"]["hidden"], "external invite is cleared when returning to hosted relay"
+    assert not r_els["account"]["hidden"] and r_els["admission"]["hidden"]
+
+
+def test_byo_manual_switcher_enforces_wss_and_blocks_remote_cleartext(page, tmp_path):
+    """#byo-form accepts canonical wss:// (and loopback ws://) relays, refuses remote cleartext
+    ws:// URLs with an alert, and #byo-clear returns to the hosted relay. A remote WireGuard
+    ws://100.127.42.1:5500 invite never offers a broken browser connect button."""
+    bad = run_page(tmp_path, page, path="/",
+                   steps=[["set", "byo-url", "ws://insecure.example.com"], ["submit", "byo-form"]])
+    b_els = bad["elements"]
+    assert "Enter a valid wss:// relay URL" in b_els["byo-error"]["text"]
+    assert b_els["relay-url"]["text"] == f"wss://{RELAY_HOST}"
+    assert b_els["byo-banner"]["hidden"]
+
+    good = run_page(tmp_path, page, path="/",
+                    steps=[["set", "byo-url", "wss://SelfHosted.Example.com:443/wire/"], ["submit", "byo-form"]])
+    g_els = good["elements"]
+    assert g_els["byo-error"]["text"] == ""
+    assert g_els["relay-url"]["text"] == "wss://selfhosted.example.com/wire"
+    assert g_els["byo-host"]["text"] == "selfhosted.example.com"
+    assert not g_els["byo-banner"]["hidden"] and not g_els["byo-clear"]["hidden"]
+    assert g_els["relay-state"]["text"] == "direct"
+
+    cleared = run_page(tmp_path, page, path="/",
+                       steps=[["set", "byo-url", "wss://selfhosted.example.com/wire"],
+                              ["submit", "byo-form"], ["click", "byo-clear"]])
+    c_els = cleared["elements"]
+    assert c_els["relay-url"]["text"] == f"wss://{RELAY_HOST}"
+    assert c_els["byo-banner"]["hidden"] and c_els["byo-clear"]["hidden"]
+
+    # Remote WireGuard plaintext ws:// invite: never show a browser connect button; open CLI command.
+    wg_code = hashlib.sha256(b"wg-invite").hexdigest()
+    wg_token = invite_token(schema="cf.transport/1", relay="ws://100.127.42.1:5500", campaign="family",
+                            operator_pubkeys=[NIP19_NPUB], code=wg_code, member="bob")
+    wg = run_page(tmp_path, page, path="/join/", hash=f"#{wg_token}")
+    w_els = wg["elements"]
+    assert not w_els["link-card"]["hidden"] and w_els["link-card"]["open"] is True
+    assert w_els["link-switch-row"]["hidden"], "remote plaintext ws:// cannot be connected from an https:// page"
+    assert "Browsers cannot open plaintext ws:// to a remote relay" in w_els["link-about"]["text"]
+    assert w_els["link-command"]["text"] == f"crosswire join {wg_token}"
+    assert not w_els["link-cli"]["hidden"] and w_els["link-cli"]["open"] is True
+
+    # Hosted company-origin console strips raw-keys and carries none of the BYO markup.
+    hosted_body = hydrate.console_parts(hosted=True)["body"]
+    for hidden_id in ('id="byo-banner"', 'id="byo-form"', 'id="link-switch"'):
+        assert hidden_id not in hosted_body, hidden_id
+
