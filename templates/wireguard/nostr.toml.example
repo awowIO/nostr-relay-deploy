@@ -1,0 +1,19 @@
+# Crosswire client trust declaration for this WireGuard-native relay.
+# Copy to `~/.config/crosswire-<name>/nostr.toml` (mode 0600) on each peer machine, fill
+# in `campaign`, `operator_pubkeys` and `relay_pubkey` (from NIP-11 `self`), then join
+# with a single-use signed `nm1_` invite token:
+#
+#   crosswire --home ~/.config/crosswire-<name> join <nm1_token>
+#   crosswire --home ~/.config/crosswire-<name> vault migrate --to keychain
+#
+# Because {{ wg_relay_ip }} is inside 100.64.0.0/10, `vpn_only = true` passes natively
+# without DNS. WireGuard encrypts L3 and `require_encryption = true` enforces NIP-44 v2
+# end-to-end encryption on every message and blob.
+schema = "cf.transport/1"
+relay = "ws://{{ wg_relay_ip }}:{{ relay_port }}"
+campaign = "<campaign>"
+operator_pubkeys = ["<operator-npub>"]
+relay_pubkey = "<relay-nip11-self-hex>"
+allow_cleartext = true
+vpn_only = true
+require_encryption = true

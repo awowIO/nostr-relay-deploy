@@ -1,0 +1,14 @@
+# WireGuard split-tunnel client profile for peer `{{ peer_name }}`.
+# Only traffic to {{ wg_relay_ip }}/32 enters the tunnel; normal internet traffic is untouched.
+# Replace <REPLACE_WITH_PEER_PRIVATE_KEY> with this device's `wg genkey` output (matching
+# the public_key in wg0.conf) and <REPLACE_WITH_SERVER_PUBLIC_KEY> with the relay's public key.
+[Interface]
+PrivateKey = <REPLACE_WITH_PEER_PRIVATE_KEY>
+Address = {{ peer_ip }}/32
+
+[Peer]
+PublicKey = <REPLACE_WITH_SERVER_PUBLIC_KEY>
+# PresharedKey = <OPTIONAL_PRESHARED_KEY>
+Endpoint = {{ wg_endpoint }}
+AllowedIPs = {{ wg_relay_ip }}/32
+PersistentKeepalive = 25

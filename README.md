@@ -9,6 +9,7 @@ deployment files for the platform you choose.
 | --- | --- | --- |
 | Kubernetes | Private cluster | ncli StatefulSet behind Traefik ingress, or at a private address only; optionally the Web Console |
 | Docker Compose | Linux host | ncli and Caddy with TLS |
+| WireGuard | Linux host (no DNS/TLS) | WireGuard (`51820/udp` only) and ncli on a private `100.64.0.0/10` address: [WireGuard relay](docs/wireguard-relay.md) |
 | Render | One web service with a disk | ncli and Caddy in one container, for one owner: [Deploy to Render](docs/deploy-to-render.md) |
 
 ## Quick start

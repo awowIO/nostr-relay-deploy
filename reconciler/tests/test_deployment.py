@@ -216,7 +216,13 @@ def test_the_keepers_quiet_window_is_the_window_relay_yaml_gives_one_key():
 
 def test_apply_makes_the_keepers_secret_once(tmp_path, monkeypatch):
     def toml(value) -> str:
-        return json.dumps(value) if not isinstance(value, bool) else str(value).lower()
+        if isinstance(value, bool):
+            return str(value).lower()
+        if isinstance(value, list):
+            return "[" + ", ".join(toml(item) for item in value) + "]"
+        if isinstance(value, dict):
+            return "{" + ", ".join(f"{json.dumps(k)} = {toml(v)}" for k, v in value.items()) + "}"
+        return json.dumps(value)
 
     raw = example()
     raw["reconciler"] = {**raw["reconciler"], **SETTINGS}

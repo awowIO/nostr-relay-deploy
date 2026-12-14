@@ -13,7 +13,7 @@
                                                               or http://<external IP>:5500/ without ingress,
                                                               and the Web Console, with web_console = true)
 
-Targets: kubernetes, compose (or all). A configuration needs the top-level relay settings,
+Targets: kubernetes, compose, wireguard (or all). A configuration needs the top-level relay settings,
 [hygiene] and the section of each target it renders, and [console] with
 kubernetes.web_console = true; --target all needs every section but [reconciler], which is
 always optional. Output goes to
@@ -52,12 +52,16 @@ TEMPLATES = REPO_ROOT / "templates"
 EXAMPLE_CONFIG = REPO_ROOT / "relay.toml.example"
 LOCAL_CONFIG = REPO_ROOT / "relay.local.toml"
 BUILD_DIR = REPO_ROOT / ".build"
-TARGETS = ("kubernetes", "compose")
+TARGETS = ("kubernetes", "compose", "wireguard")
 MANIFEST = ".hydrated"          # what the last hydration wrote, so stale outputs can go
 
 # The relay release nostr-mailbox is tested against, pinned by digest.
 NCLI_IMAGE = ("ghcr.io/ohstr/ncli:0.8.0-rc.54"
               "@sha256:fc131ffc2de36b54e2e7598f2ee0cddec1e64a113d85491632c51e3dc988516a")
+# WireGuard container for `--target wireguard`, pinned by multi-arch digest (linux/amd64 + arm64).
+WIREGUARD_IMAGE = ("docker.io/linuxserver/wireguard:1.0.20250521"
+                   "@sha256:f33891344345b1f78705e723b633e3a3f94d08ae75ca1a5f48c5a449c35bf460")
+WG_CGNAT = ipaddress.IPv4Network("100.64.0.0/10")
 # Names nostr-mailbox's `--kubectl` reaches by default (namespace aside, which is
 # configurable): pod nostr-relay-0, container relay. They are also the names of the live
 # objects a zero-downtime apply must update in place, so they are not settings.
@@ -551,6 +555,120 @@ def campaign_slug(value: Any, where: str) -> str:
     return value
 
 
+def port_number(value: Any, where: str) -> int:
+    num = positive_int(value, where)
+    if num > 65535:
+        raise ConfigError(f"{where} must be a UDP/TCP port (1..65535), got {value!r}")
+    return num
+
+
+def wg_endpoint(value: Any, where: str) -> str:
+    """`host:port`, `ipv4:port` or `[ipv6]:port` peers dial for WireGuard UDP."""
+    text = _require(str, value, where, "a host:port string")
+    if not text or any(c.isspace() for c in text):
+        raise ConfigError(f"{where} must be host:port (or [ipv6]:port), got {value!r}")
+    if text.startswith("["):
+        host_part, sep, port_part = text[1:].partition("]:")
+        if not sep:
+            raise ConfigError(f"{where} must be [ipv6]:port, got {value!r}")
+        try:
+            ip = ipaddress.ip_address(host_part)
+        except ValueError as exc:
+            raise ConfigError(f"{where} has an invalid IPv6 address: {value!r}") from exc
+        if ip.version != 6:
+            raise ConfigError(f"{where} bracketed host must be IPv6, got {value!r}")
+        norm_host = f"[{ip}]"
+    else:
+        host_part, sep, port_part = text.rpartition(":")
+        if not sep or ":" in host_part:
+            raise ConfigError(f"{where} must be host:port (bracket IPv6 as [ipv6]:port), got {value!r}")
+        try:
+            ip = ipaddress.ip_address(host_part)
+        except ValueError:
+            norm_host = hostname(host_part, f"{where} host")
+        else:
+            if ip.version != 4:
+                raise ConfigError(f"{where} must bracket IPv6 as [ipv6]:port, got {value!r}")
+            norm_host = str(ip)
+    if not port_part.isdigit():
+        raise ConfigError(f"{where} port must be 1..65535, got {value!r}")
+    port = int(port_part)
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"{where} port must be 1..65535, got {value!r}")
+    return f"{norm_host}:{port}"
+
+
+def wg_subnet(value: Any, where: str) -> str:
+    """IPv4 CIDR strictly inside 100.64.0.0/10 (RFC 6598 CGNAT) so Crosswire's vpn_only
+    policy accepts every address in the tunnel natively, with prefix <= /30."""
+    text = _require(str, value, where, "an IPv4 CIDR string")
+    try:
+        net = ipaddress.IPv4Network(text, strict=True)
+    except ValueError as exc:
+        raise ConfigError(f"{where} must be a strict IPv4 CIDR (such as 100.127.42.0/24), got {value!r}") from exc
+    if not net.subnet_of(WG_CGNAT):
+        raise ConfigError(f"{where} ({net}) must lie inside {WG_CGNAT} so Crosswire's vpn_only policy admits it")
+    if net.prefixlen > 30:
+        raise ConfigError(f"{where} ({net}) must be /30 or wider (at least a relay IP and one peer IP)")
+    return str(net)
+
+
+def wg_ipv4(value: Any, where: str) -> str:
+    text = _require(str, value, where, "an IPv4 address string")
+    try:
+        ip = ipaddress.IPv4Address(text)
+    except ValueError as exc:
+        raise ConfigError(f"{where} must be a valid IPv4 address, got {value!r}") from exc
+    return str(ip)
+
+
+def wg_public_key(value: Any, where: str) -> str:
+    """A standard 44-character base64 Curve25519 WireGuard public key (32 raw bytes)."""
+    text = _require(str, value, where, "a 44-character base64 WireGuard public key")
+    if len(text) != 44 or not text.endswith("="):
+        raise ConfigError(f"{where} must be a 44-character base64 WireGuard public key, got {value!r}")
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except binascii.Error as exc:
+        raise ConfigError(f"{where} is not valid base64: {value!r}") from exc
+    if len(raw) != 32:
+        raise ConfigError(f"{where} must decode to 32 bytes (Curve25519 key), got {len(raw)}")
+    return text
+
+
+_WG_PEER_KEYS = frozenset({"name", "ip", "public_key"})
+
+
+def wg_peers(value: Any, where: str) -> list[dict[str, str]]:
+    items = _require(list, value, where, "a list of peer tables")
+    if not items:
+        raise ConfigError(f"{where} must name at least one WireGuard peer")
+    peers: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    seen_ips: set[str] = set()
+    for index, item in enumerate(items):
+        slot = f"{where}[{index}]"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{slot} must be a table with name, ip and public_key")
+        unknown = sorted(set(item) - _WG_PEER_KEYS)
+        if unknown:
+            raise ConfigError(f"{slot} has unknown key(s) {', '.join(unknown)} (allowed: name, ip, public_key)")
+        for req in ("name", "ip", "public_key"):
+            if req not in item:
+                raise ConfigError(f"{slot} is missing key {req!r}")
+        name = dns_label(item["name"], f"{slot}.name")
+        ip = wg_ipv4(item["ip"], f"{slot}.ip")
+        pub = wg_public_key(item["public_key"], f"{slot}.public_key")
+        if name in seen_names:
+            raise ConfigError(f"{slot}.name duplicates peer {name!r}")
+        if ip in seen_ips:
+            raise ConfigError(f"{slot}.ip duplicates peer address {ip!r}")
+        seen_names.add(name)
+        seen_ips.add(ip)
+        peers.append({"name": name, "ip": ip, "public_key": pub})
+    return peers
+
+
 # ============================================================================== schema
 @dataclass(frozen=True)
 class Field:
@@ -607,6 +725,15 @@ SCHEMA: dict[str, dict[str, Field]] = {
         "cpus": Field(compose_cpus),
         "memory_limit": Field(compose_bytes),
     },
+    "wireguard": {
+        "endpoint": Field(wg_endpoint, identifying=True),
+        "listen_port": Field(port_number),
+        "subnet": Field(wg_subnet),
+        "relay_ip": Field(wg_ipv4),
+        "cpus": Field(compose_cpus),
+        "memory_limit": Field(compose_bytes),
+        "peers": Field(wg_peers, identifying=True),
+    },
     "reconciler": {
         "enabled": Field(boolean),
         "image": Field(pinned_image, identifying=True),
@@ -634,7 +761,7 @@ SCHEMA: dict[str, dict[str, Field]] = {
 # may leave out the section of a target it never renders, and [reconciler] always: without it
 # no reconciler is rendered, exactly as with `enabled = false`.
 BASE_SECTIONS = ("relay", "hygiene")
-TARGET_SECTIONS = {"kubernetes": "kubernetes", "compose": "compose"}
+TARGET_SECTIONS = {"kubernetes": "kubernetes", "compose": "compose", "wireguard": "wireguard"}
 OPTIONAL_SECTIONS = ("reconciler",)
 
 
@@ -752,6 +879,20 @@ def parse_config(raw: dict[str, Any], path: Path, targets: Iterable[str] | None 
         if k8s["external_ips"] and not k8s["direct_sources"]:
             problems.append("kubernetes.external_ips is set but kubernetes.direct_sources is empty: the relay's "
                             "NetworkPolicy would admit no client at those addresses")
+    if not problems and "wireguard" in cfg:
+        wg = cfg["wireguard"]
+        net = ipaddress.IPv4Network(wg["subnet"], strict=True)
+        relay_addr = ipaddress.IPv4Address(wg["relay_ip"])
+        if relay_addr not in net or relay_addr in (net.network_address, net.broadcast_address):
+            problems.append(f"wireguard.relay_ip ({relay_addr}) must be a usable host address inside "
+                            f"wireguard.subnet ({net})")
+        for index, peer in enumerate(wg["peers"]):
+            peer_addr = ipaddress.IPv4Address(peer["ip"])
+            if peer_addr not in net or peer_addr in (net.network_address, net.broadcast_address):
+                problems.append(f"wireguard.peers[{index}].ip ({peer_addr}) must be a usable host address "
+                                f"inside wireguard.subnet ({net})")
+            elif peer_addr == relay_addr:
+                problems.append(f"wireguard.peers[{index}].ip ({peer_addr}) collides with wireguard.relay_ip")
     if problems:
         raise ConfigError(f"{path} is not a valid relay configuration:\n  - " + "\n  - ".join(problems))
     return cfg
@@ -1465,9 +1606,59 @@ def single_container_files(cfg: Config) -> dict[str, str]:
     }
 
 
+def wireguard_files(cfg: Config) -> dict[str, str]:
+    """A WireGuard-native Compose deployment: zero public DNS, zero TLS cert, zero public
+    TCP ports. ncli shares the WireGuard container's network namespace and answers strictly
+    at `ws://<relay_ip>:5500` inside `subnet` (100.64.0.0/10), so Crosswire clients with
+    `vpn_only = true` connect directly."""
+    wg = cfg["wireguard"]
+    net = ipaddress.IPv4Network(wg["subnet"], strict=True)
+    peer_blocks = []
+    for peer in wg["peers"]:
+        peer_blocks.append(
+            f"\n[Peer]\n# {peer['name']}\nPublicKey = {peer['public_key']}\n"
+            f"# PresharedKey = <OPTIONAL_PRESHARED_KEY>\nAllowedIPs = {peer['ip']}/32"
+        )
+    common = {
+        **common_values(cfg),
+        "relay_homepage": "false",
+        "blossom_public_url_yaml": '""',
+        "membership_roles_block": "",
+    }
+    values = {
+        **common,
+        "wireguard_image": WIREGUARD_IMAGE,
+        "relay_port": str(RELAY_PORT),
+        "wg_endpoint": wg["endpoint"],
+        "wg_listen_port": str(wg["listen_port"]),
+        "wg_relay_ip": wg["relay_ip"],
+        "wg_prefix_len": str(net.prefixlen),
+        "wg_cpus": wg["cpus"],
+        "wg_memory_limit": wg["memory_limit"],
+        "wg_peers_block": "\n".join(peer_blocks),
+    }
+    files: dict[str, str] = {
+        "compose.yaml": render(_template("wireguard", "compose.yaml"), values, source="wireguard/compose.yaml"),
+        ".env.example": render(_template("wireguard", "env.example"), values, source="wireguard/env.example"),
+        "relay.yaml": render(_template("shared", "relay.yaml"), values, source="shared/relay.yaml"),
+        "wg0.conf.example": render(_template("wireguard", "wg0.conf.example"), values,
+                                   source="wireguard/wg0.conf.example"),
+        "nostr.toml.example": render(_template("wireguard", "nostr.toml.example"), values,
+                                     source="wireguard/nostr.toml.example"),
+    }
+    peer_template = _template("wireguard", "peer.conf.example")
+    for peer in wg["peers"]:
+        peer_values = {**values, "peer_name": peer["name"], "peer_ip": peer["ip"]}
+        files[f"peers/{peer['name']}.conf.example"] = render(
+            peer_template, peer_values, source="wireguard/peer.conf.example"
+        )
+    return files
+
+
 RENDERERS: dict[str, Callable[[Config], dict[str, str]]] = {
     "kubernetes": kubernetes_files,
     "compose": compose_files,
+    "wireguard": wireguard_files,
 }
 
 
@@ -1649,6 +1840,7 @@ def write_target(target: str, files: dict[str, str], build_dir: Path = BUILD_DIR
 NEXT_STEPS = {
     "kubernetes": "python3 scripts/hydrate.py --config {config}{profile_arg} --target kubernetes --apply",
     "compose": "copy {out}/ to the host and follow the steps at the top of compose.yaml",
+    "wireguard": "copy {out}/ to the host, open inbound UDP only, and follow compose.yaml (see docs/wireguard-relay.md)",
 }
 
 
@@ -1686,6 +1878,8 @@ _SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
     "a PEM private key block": re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     "a relay signing key value": re.compile(rb"RELAY_SIGNING_KEY\s*[=:]\s*[\"']?[0-9a-fA-F]{64}"),
     "an ADMIN_TOKEN value": re.compile(rb"ADMIN_TOKEN\s*[=:]\s*[\"']?[0-9a-fA-F]{64}"),
+    "a WireGuard PrivateKey": re.compile(rb"(?im)^\s*PrivateKey\s*=\s*[A-Za-z0-9+/]{43}="),
+    "a WireGuard PresharedKey": re.compile(rb"(?im)^\s*PresharedKey\s*=\s*[A-Za-z0-9+/]{43}="),
 }
 SECRET_KINDS = [*_SECRET_PATTERNS, "a kubeconfig client key", "an nm1_ invite token"]
 _KUBE_CLIENT_KEY = re.compile(rb"client-key-data:\s*([A-Za-z0-9+/=]+)")
@@ -2016,8 +2210,11 @@ def verify_no_ingress(cfg: Config, k: list[str], ns: str) -> None:
 
 def nip11_url(cfg: Config) -> str:
     """Where --verify asks for NIP-11 by default: the relay's root (its hostname, and its
-    relay_path if one is set) through its ingress or, on Kubernetes without one, its first
-    external IP on the relay's own port, where ncli answers at `/`."""
+    relay_path if one is set) through its ingress, on WireGuard its tunnel IP on port 5500,
+    or on Kubernetes without ingress its first external IP on the relay's own port, where
+    ncli answers at `/`."""
+    if "wireguard" in cfg and "kubernetes" not in cfg and "compose" not in cfg:
+        return f"http://{cfg['wireguard']['relay_ip']}:{RELAY_PORT}/"
     public = f"https://{cfg['relay']['relay_host']}{relay_root(cfg['relay'])}"
     if "kubernetes" not in cfg:
         return public

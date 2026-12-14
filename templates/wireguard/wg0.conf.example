@@ -1,0 +1,11 @@
+# Copy to `wg0.conf` on the host with mode 0600 (never commit `wg0.conf`).
+# Replace <REPLACE_WITH_SERVER_PRIVATE_KEY> with the output of `wg genkey` on the host.
+# Optionally add `PresharedKey = <output of wg genpsk>` per peer for post-quantum defense.
+[Interface]
+Address = {{ wg_relay_ip }}/{{ wg_prefix_len }}
+ListenPort = {{ wg_listen_port }}
+PrivateKey = <REPLACE_WITH_SERVER_PRIVATE_KEY>
+# Defense in depth: drop TCP {{ relay_port }} arriving on anything other than wg0 or loopback.
+PostUp = iptables -A INPUT -p tcp --dport {{ relay_port }} ! -i %i ! -i lo -j DROP
+PreDown = iptables -D INPUT -p tcp --dport {{ relay_port }} ! -i %i ! -i lo -j DROP
+{{ wg_peers_block }}
