@@ -205,13 +205,15 @@ function accountRooms(me) {
 }
 function renderAccount() {
   var me = account.me;
+  var external = !HOSTED && isExternalRelay();
+  var externalInvite = !HOSTED && !!(state.link && typeof forThisRelay === 'function' && !forThisRelay(state.link));
   var inside = !!(me && me.authenticated === true && me.user);
   var loginHref = me ? samePath(me.login_url, HOSTED ? '/' : '/auth/login') : HOSTED ? '/' : '/auth/login';
-  $('account-card').hidden = !me || inside;
+  $('account-card').hidden = external || !me || inside;
   var request = $('request-card');
-  if (request) request.hidden = !!me;      // a gateway's sign-in takes its place
-  $('account').hidden = !inside;
-  $('admission').hidden = state.member || inside;
+  if (request) request.hidden = external || !!me;      // a gateway's sign-in takes its place
+  $('account').hidden = external || externalInvite || !inside;
+  $('admission').hidden = state.member || (!external && !externalInvite && inside);
   var offerSignIn = accountGate(me);
   // SIGNUPS=closed at the gateway: the card still signs an existing account in, and says no new one is made.
   $('account-card-closed').hidden = !(me && !inside && me.signups === 'closed');

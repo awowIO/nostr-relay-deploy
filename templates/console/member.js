@@ -172,6 +172,7 @@ function renderLink() {
   var link = state.link;
   $('link-command').textContent = '';
   $('link-card').hidden = !link;
+  $('link-switch-row').hidden = true;
   if (!link) return;
   var about = $('link-about'), next = $('link-next');
   next.className = '';
@@ -187,14 +188,27 @@ function renderLink() {
     next.textContent = '';
     return;
   }
-  if (!forThisRelay(link)) {
-    about.textContent = 'This invite belongs to ' + link.relay + '. To join ' + RELAY_URL + ', ask a member here for an invite.';
-    next.textContent = '';
-    return;
-  }
   if (link.token) {
     $('link-command').textContent = 'crosswire join ' + link.token;
     $('link-cli').hidden = false;
+  }
+  if (!forThisRelay(link)) {
+    var externalTarget = link.relay ? allowedBrowserRelay(link.relay) : null;
+    if (externalTarget) {
+      var targetHost = new URL(externalTarget).host;
+      about.textContent = 'This invite is for self-hosted relay ' + externalTarget + ' (not ' + RELAY_URL + ').';
+      next.textContent = 'Connect your browser directly to ' + targetHost + ' to enroll with zero custody — ' +
+        location.host + ' never sees your keys, invite token or messages.';
+      $('link-switch').textContent = 'Connect directly to ' + targetHost + ' & enroll';
+      $('link-switch-row').hidden = false;
+      $('link-card').open = true;
+    } else {
+      about.textContent = 'This invite belongs to ' + link.relay + '. Browsers cannot open plaintext ws:// to a remote relay — use the CLI command below over your private network, or ask for a wss:// invite.';
+      next.textContent = '';
+      $('link-card').open = true;
+      $('link-cli').open = true;
+    }
+    return;
   }
   var where = link.campaign ? 'campaign ' + link.campaign + ' on this relay' : 'this relay';
   if (link.channel) {
@@ -206,6 +220,40 @@ function renderLink() {
     (link.topic ? '. After joining, request access to #' + link.topic : '') + '.';
   if (link.spent) { next.textContent = 'The relay accepted this invite.'; next.className = 'good'; }
   else next.textContent = state.me ? 'Redeem with ' + short(state.me) + '.' : 'Redeem here to enroll your signing key.';
+}
+
+function switchRelay(nextUrl) {
+  var target = nextUrl ? allowedBrowserRelay(nextUrl) : HOST_RELAY_URL;
+  if (!target) {
+    $('byo-error').textContent = 'Enter a valid wss:// relay URL (for example wss://relay.example.com).';
+    return false;
+  }
+  $('byo-error').textContent = '';
+  if (state.ws) disconnect('Switched relay.');
+  if (state.signer && state.signer.clear) state.signer.clear();
+  state.signer = null;
+  state.relayKey = null;
+  state.gated = false;
+  $('backup').hidden = true;
+  $('backup-key').textContent = '';
+  RELAY_URL = target;
+  $('relay-url').textContent = RELAY_URL;
+  $('invite-relay').textContent = RELAY_URL;
+  $('byo-url').value = isExternalRelay() ? RELAY_URL : '';
+  $('byo-host').textContent = isExternalRelay() ? new URL(RELAY_URL).host : '';
+  $('byo-banner').hidden = !isExternalRelay();
+  $('byo-clear').hidden = !isExternalRelay();
+  if ($('viewer-relay')) $('viewer-relay').value = RELAY_URL;
+  if (!nextUrl && state.link && state.link.relay && canonicalRelay(state.link.relay) !== HOST_RELAY_URL) {
+    state.link = null;
+    $('open-token').value = '';
+  } else if (state.link && state.link.token) {
+    try { state.link = readGateInvite('#' + state.link.token); } catch (err) { state.link = { error: err.message }; }
+  }
+  if (typeof renderAccount === 'function') renderAccount();
+  render();
+  readInfo().catch(unreachable);
+  return true;
 }
 
 // ------------------------------------------------------------ pair a coding agent
@@ -338,6 +386,19 @@ function relaySoftwareLabel(info) {
   return [sw, ver].filter(Boolean).join(' ');
 }
 async function readInfo() {
+  if (isExternalRelay()) {
+    state.relayKey = null;
+    state.gated = false;
+    $('relay-name').textContent = new URL(RELAY_URL).host;
+    var extSw = $('relay-software');
+    extSw.textContent = 'direct · zero custody';
+    extSw.title = RELAY_URL;
+    $('relay-state').textContent = 'direct';
+    $('gate-state').textContent = 'checked on connect';
+    $('rooms-status').textContent = 'NIP-29 rooms';
+    $('facts').textContent = '';
+    return;
+  }
   var r = await fetch('/', { headers: { Accept: 'application/nostr+json' } });
   if (!r.ok) throw new Error('NIP-11 answered HTTP ' + r.status);
   var info = await r.json();
@@ -369,6 +430,11 @@ async function signIn() {
   if (proof.pubkey !== me) throw new Error('The signer returned a different public key.');
   var answer = await waitFor(state.pending, proof.id, () => send(['AUTH', proof]));
   if (!answer.ok) throw new Error('The relay refused sign-in: ' + answer.message);
+  if (isExternalRelay()) {
+    state.gated = true;
+    $('relay-state').textContent = 'online';
+    $('gate-state').textContent = 'invite-only';
+  }
   state.me = me;
   await probeMembership();
 }
@@ -430,7 +496,7 @@ async function enter(mode) {
       $('whoami').textContent = 'Use an invite issued for this relay.';
       return;
     }
-    if (!state.gated) {
+    if (!isExternalRelay() && !state.gated) {
       await readInfo();
       if (!state.gated) throw new Error('The relay does not advertise authenticated, invite-only access.');
     }
@@ -695,7 +761,8 @@ function render() {
   $('persona-npub').hidden = !npub;
   $('persona-npub').textContent = npub ? npub.slice(0, 12) + '…' + npub.slice(-6) : 'not signed in';
   $('workspace').hidden = !state.member;
-  var hostedInside = !!(account.me && account.me.authenticated === true && account.me.user);
+  var hostedInside = !isExternalRelay() && !(state.link && !forThisRelay(state.link)) &&
+    !!(account.me && account.me.authenticated === true && account.me.user);
   $('admission').hidden = state.member || hostedInside;
   const loaded = !!(state.link && usableHere(state.link) && !state.link.spent);
   $('open-token').required = !loaded;

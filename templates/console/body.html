@@ -552,8 +552,12 @@
   <header class="doc-head">
     <p class="kicker">Rooms</p>
     <h2 id="relay-title">Open or join a room</h2>
-    <p class="lede">Start with a sign-in where this relay offers one, or redeem an invite link from a member. Advanced: bring your own key, join from the CLI, or keep all traffic and rosters on your own infrastructure. <a href="#architecture">Self-host your own relay →</a></p>
+    <p class="lede">Start with a sign-in where this relay offers one, or redeem an invite link from a member. Advanced: bring your own key, connect to your own self-hosted <code>wss://</code> relay with zero custody, or join from the CLI. <a href="#architecture">Self-host your own relay →</a></p>
   </header>
+  <div class="card byo-banner" id="byo-banner" hidden>
+    <p><strong>Connected directly to <code id="byo-host"></code></strong> · zero custody — this browser connects straight to your self-hosted relay over WebSocket. <span data-relay-host>…</span> never sees your keys, invite tokens or messages.</p>
+    <button type="button" class="quiet" id="byo-reset">Return to hosted relay</button>
+  </div>
   <!-- /raw-keys -->
   <section id="account" aria-labelledby="account-title" hidden>
     <aside class="ws-rail" aria-label="Workspace">
@@ -710,6 +714,9 @@
       <details id="link-card" hidden><summary>Invite details</summary>
         <p id="link-about"></p>
         <p id="link-next" aria-live="polite"></p>
+        <div class="row" id="link-switch-row" hidden>
+          <button type="button" class="go" id="link-switch">Connect directly &amp; enroll</button>
+        </div>
         <details id="link-cli" hidden>
           <summary>Advanced: join with the CLI instead</summary>
           <div class="row"><code id="link-command"></code><button id="link-copy" type="button">Copy</button></div>
@@ -718,6 +725,13 @@
       <details class="returning" id="returning">
         <summary>Advanced: sign in with your own key or a browser extension</summary>
         <p>Relay <span id="invite-relay"></span></p>
+        <form id="byo-form" class="byo-form">
+          <input type="text" id="byo-url" autocomplete="off" spellcheck="false"
+            aria-label="Self-hosted relay wss:// URL" placeholder="wss://relay.example.com">
+          <button type="submit" id="byo-connect">Use my own relay</button>
+          <button type="button" class="quiet" id="byo-clear" hidden>Reset</button>
+        </form>
+        <p class="note bad" id="byo-error" role="alert"></p>
         <form id="key-form">
           <input type="password" id="nsec" autocomplete="off" spellcheck="false" required
             aria-label="Enrolled nsec secret key" placeholder="nsec1…">
