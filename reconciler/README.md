@@ -75,8 +75,9 @@ Because it shares the relay's pod, two things follow, and both are costs:
 
 ## Configuration
 
-`scripts/hydrate.py` writes all of this from `[reconciler]` in the configuration
-(`relay.toml.example` explains each setting). By hand:
+`scripts/hydrate.py` uses `[reconciler]` in the configuration for Kubernetes and Compose
+(`relay.toml.example` explains each setting). The table also covers deployments that supply
+their own environment and `relay.yaml`, including `GATEWAY_ROLE`.
 
 | Variable | Required | What it is |
 |---|---|---|
@@ -225,26 +226,27 @@ relay that already has members, compare `ncli relay members list` with the direc
 
 ### The gateway's own key
 
-Where `GATEWAY_PUBKEY` is set, each pass enrolls that key when the relay does not have it
-(`ncli relay members add`, a `relay.enroll` in the receipt), as it enrolls its own. So a freshly
-deployed relay needs no operator to enroll the gateway. Until a pass has, the relay refuses the
-gateway everything: its hosted roster, and the invite each of its accounts joins with. Like the
-keeper's own enrollment, this goes through the admin CLI, and goes on while the keeper is
-rate-limited.
+After accepting a signed document, the reconciler enrolls `GATEWAY_PUBKEY` if it is missing.
+It runs `ncli relay members add` and records `relay.enroll` in the receipt. This works even
+while the keeper is rate-limited. Until the gateway is enrolled, it cannot publish its hosted
+roster or mint the invites its accounts use to join.
 
-The relays `hydrate.py` renders let every member mint invite codes (`member_claims = true`), so
-there the gateway's key needs no role and is given none. Where plain members may not mint
-(`memberClaims: false`), a key mints only if it holds a role whose `can` lists `createclaim`.
-Name that role in `GATEWAY_ROLE`: the gateway's key is enrolled in it, and a gateway that lacks it
-at a pass is enrolled in it again. ncli's `members add` replaces the roles a key holds, so any
-other roles the gateway holds are named with it. Without `GATEWAY_ROLE`, a gateway already on the
-relay is never added again, so roles an operator gave it stay. ncli takes any role id and checks
-none: a role relay.yaml does not define grants nothing, and the gateway's invites are then refused
-`restricted`.
+The Kubernetes and Compose templates default to `member_claims = true`, so the gateway needs no
+role to mint invites. These templates define no membership roles. If you disable member claims,
+the gateway needs a role whose `can` lists `createclaim`. Define it in your own `relay.yaml` under
+`membership.roles` and set `GATEWAY_ROLE` in the reconciler's environment. ncli accepts an
+undefined role but grants nothing for it, so invites can still be refused with `restricted`.
 
-On the pass that enrolls it, the gateway has published no hosted roster yet. That pass reports
-`keeper_failed` for the gateway's key and evicts no key the directory never listed (see below).
-The roster is read from the next pass on.
+The reconciler restores a missing `GATEWAY_ROLE` and preserves all other roles when it does so.
+Changing or unsetting `GATEWAY_ROLE` leaves the previous role in place. Without a configured role,
+the reconciler never adds an existing gateway again. If enrollment fails, even a gateway listed
+in the directory waits for the next pass to read its roles again. A retry without roles would
+erase them because ncli's `members add` replaces the entire set.
+
+The keeper checks for a hosted roster even on the pass that enrolls the gateway, unless it is
+rate-limited. On a fresh relay the gateway may not have published one yet. In that case the
+receipt reports `keeper_failed` for the gateway's key and no key the directory never listed is
+evicted (see below).
 
 ### The gateway's hosted accounts
 
@@ -269,11 +271,10 @@ keys, never whose they are, and any member of the relay can read it.
 
 **Where `GATEWAY_PUBKEY` is set, a pass that reads no roster evicts no key the directory never
 listed.** It cannot tell a stranger from the gateway's accounts, so it holds all of them, logs how
-many, and reports `keeper_failed` with the gateway's key as its `pubkey`: for a gateway that has
-published none (it runs without `HOSTED_KEY_ROSTER=true`, or has not started), for an event that is
-not a roster, and while the relay rate-limits the keeper. A key the directory listed once and lists
-no more still leaves in that pass. So the order of an upgrade does not matter, and a gateway that
-is down evicts nobody: the relay keeps the roster it last published.
+many, and reports `keeper_failed` with the gateway's key as its `pubkey` for a missing or invalid
+roster. While the relay rate-limits the keeper, the receipt reports `rate_limited` instead.
+A key the directory listed once and lists no more still leaves in that pass. If the gateway
+is down, the relay keeps the roster it last published.
 
 When a key is evicted, **every open invite code is revoked**, not only the ones that key
 minted: `ncli relay invites list` names no minter, so the relay cannot say whose a code is, and

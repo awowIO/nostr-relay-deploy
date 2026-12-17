@@ -614,8 +614,9 @@ def test_the_settings_name_everything_that_is_missing_or_malformed(plane, tmp_pa
         config.load(ours)
     key = secp256k1.pubkey_gen(secp256k1.generate_secret()).hex()
     assert config.load({**ours, "GATEWAY_PUBKEY": key}).gateway_pubkey == key
-    with pytest.raises(config.ConfigError, match="GATEWAY_PUBKEY must be one key"):
-        config.load({**ours, "GATEWAY_PUBKEY": f"{key} {'ab' * 32}"})
+    for invalid in (", ,", f"{key} {'ab' * 32}", f"{key},{key}", f"{key[:32]} {key[32:]}"):
+        with pytest.raises(config.ConfigError, match="GATEWAY_PUBKEY must be one key"):
+            config.load({**ours, "GATEWAY_PUBKEY": invalid, "GATEWAY_ROLE": "minter"})
     # The relay role the gateway's key is enrolled in, where relay.yaml defines one; none without the key.
     assert config.load({**ours, "GATEWAY_PUBKEY": key, "GATEWAY_ROLE": "minter"}).gateway_role == "minter"
     with pytest.raises(config.ConfigError, match="GATEWAY_ROLE is set and GATEWAY_PUBKEY is not"):
@@ -624,6 +625,9 @@ def test_the_settings_name_everything_that_is_missing_or_malformed(plane, tmp_pa
         with pytest.raises(config.ConfigError, match="GATEWAY_ROLE must be one role id"):
             config.load({**ours, "GATEWAY_PUBKEY": key, "GATEWAY_ROLE": role})
     pasted = bech32.encode(bech32.NSEC, secp256k1.generate_secret())
+    with pytest.raises(config.ConfigError, match="GATEWAY_PUBKEY must be one key") as refused:
+        config.load({**env, "GATEWAY_PUBKEY": pasted})
+    assert pasted not in str(refused.value)
     with pytest.raises(config.ConfigError, match="RELAY_ALLOWLIST must list public keys") as refused:
         config.load({**env, "RELAY_ALLOWLIST": pasted})
     assert pasted not in str(refused.value), "a secret key pasted by mistake is not repeated"
@@ -1534,6 +1538,8 @@ def test_on_a_fresh_relay_the_first_pass_enrolls_the_gateway_so_it_publishes_its
     with pytest.raises(RelayRejected, match="membership"):
         hosting.mint()
 
+    assert world.apply(now=time.time() - 3600)["status"] == "refused"
+    assert not relay.members, "a refused document enrolls neither the keeper nor the gateway"
     alice = world.member("alice")
     receipt = world.apply([alice], [room("eng", {alice: "read-write"})])
     keeper = world.keeper.pubkey
@@ -1549,6 +1555,47 @@ def test_on_a_fresh_relay_the_first_pass_enrolls_the_gateway_so_it_publishes_its
     assert receipt["status"] == "applied", receipt["errors"]
     assert receipt["audit"] == [], "an enrolled gateway is not enrolled again, and its account stays"
     assert receipt["observed"]["members"] == {"enrolled": 4, "managed": 1, "hosted": 1}
+
+
+def test_a_gateway_in_the_directory_is_never_retried_without_its_role(plane, tmp_path, relay):
+    hosting = HostedGateway(tmp_path, relay, enrolled=False)
+
+    class LostReply(LoopbackAdmin):
+        def add(self, pubkey, roles=()):
+            super().add(pubkey, roles)
+            if pubkey == hosting.pubkey and roles:
+                raise AdminError("the relay enrolled the key but the CLI timed out")
+
+    world = World(plane, tmp_path, relay.url, LostReply(relay), GATEWAY_PUBKEY=hosting.pubkey,
+                  GATEWAY_ROLE="minter")
+    alice = world.member("alice")
+    receipt = world.apply([hosting.pubkey, alice])
+    assert {"code": "admin_failed", "pubkey": hosting.pubkey} in receipt["errors"]
+    assert world.admin.member_roles()[hosting.pubkey] == {"minter"}
+    assert actions(receipt) == [("relay.enroll", None, key, None) for key in (world.keeper.pubkey, alice.pubkey)]
+    hosting.roster.publish()
+    receipt = world.run()
+    assert receipt["status"] == "applied" and receipt["audit"] == []
+
+
+def test_the_same_key_is_enrolled_only_once_even_when_it_is_also_the_keeper(plane, tmp_path, relay):
+    secret = secp256k1.generate_secret()
+    key = secp256k1.pubkey_gen(secret).hex()
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), KEEPER_KEY=secret.hex(),
+                  GATEWAY_PUBKEY=key, GATEWAY_ROLE="minter")
+    assert actions(world.apply([key])) == [("relay.enroll", None, key, None)]
+    assert world.admin.member_roles()[key] == {"minter"}
+    assert world.run()["audit"] == []
+
+
+def test_without_a_gateway_role_an_operators_roles_survive_every_pass(plane, tmp_path, relay):
+    hosting = HostedGateway(tmp_path, relay)
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=hosting.pubkey)
+    world.admin.add(hosting.pubkey, ["moderator", "minter"])
+    hosting.roster.publish()
+    assert actions(world.apply([hosting.pubkey])) == [("relay.enroll", None, world.keeper.pubkey, None)]
+    assert world.apply()["audit"] == []
+    assert world.admin.member_roles()[hosting.pubkey] == {"moderator", "minter"}
 
 
 def test_the_gateways_accounts_in_good_standing_stay_and_leave_with_their_admission(plane, tmp_path, relay):
@@ -1646,7 +1693,8 @@ def test_a_rate_limited_keeper_reads_no_roster_and_evicts_no_stranger(plane, tmp
     """The roster is a read the keeper makes under its own budget. While the relay holds the keeper
     back, no roster is read, so no key outside the directory leaves."""
     hosting = HostedGateway(tmp_path, relay)
-    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=hosting.pubkey)
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=hosting.pubkey,
+                  GATEWAY_ROLE="minter")
     ada = hosting.account("ada")
     assert world.apply()["status"] == "applied"
     hosting.withdraw("ada")
@@ -1654,13 +1702,41 @@ def test_a_rate_limited_keeper_reads_no_roster_and_evicts_no_stranger(plane, tmp
     receipt = world.run()
     assert codes(receipt) == ["rate_limited"] and ada in relay.members
     relay.reads_left = None
-    assert ada in relay.members and "rate_limited" in codes(world.run()), "quiet for one window: still nothing read"
+    world.admin.remove(hosting.pubkey)
+    quiet = world.run()
+    assert ada in relay.members and codes(quiet) == ["rate_limited"], "quiet for one window: still nothing read"
+    assert actions(quiet) == [("relay.enroll", None, hosting.pubkey, None)]
+    assert world.admin.member_roles()[hosting.pubkey] == {"minter"}
     world.ahead += world.settings.limit_window_s + 1
     assert ("relay.evict", None, ada, None) in actions(world.run())
 
 
 # A role of relay.yaml's own that lets a key mint invite codes, on a relay whose plain members may not.
 MINTER_ROLES = "  roles:\n    minter:\n      label: Minter\n      can: [createclaim]\n"
+
+
+def test_an_ambiguous_member_list_cannot_cost_the_gateway_its_roles(ncli, plane, tmp_path, monkeypatch):
+    name, url = ncli
+    gateway = LocalSigner(secp256k1.generate_secret())
+    admin = NcliAdmin(NCLI_CONFIG, timeout_s=60, exec_prefix=("docker", "exec", name))
+    admin.add(gateway.pubkey, ["moderator"])
+    world = World(plane, tmp_path, url, admin, GATEWAY_PUBKEY=gateway.pubkey, GATEWAY_ROLE="minter")
+    run = admin._run
+
+    def conflicting_records(*args):
+        reply = run(*args)
+        if args == ("members", "list"):
+            [member] = reply["members"]
+            reply["members"].append({**member, "roles": []})
+        return reply
+
+    with monkeypatch.context() as patch:
+        patch.setattr(admin, "_run", conflicting_records)
+        receipt = world.apply()
+    assert codes(receipt) == ["admin_failed"] and receipt["audit"] == []
+    assert admin.member_roles() == {gateway.pubkey: {"moderator"}}
+    world.run()
+    assert admin.member_roles()[gateway.pubkey] == {"moderator", "minter"}
 
 
 @pytest.mark.relay_settings(member_claims=False, events_per_minute=6000, membership_roles=MINTER_ROLES)

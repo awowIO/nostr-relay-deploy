@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The reconciler now enrolls `GATEWAY_PUBKEY` on a fresh relay and restores it if removed.
+  Set `GATEWAY_ROLE` to keep that key in a role defined by the relay. Existing roles are preserved.
 - **A public gateway admits verified email addresses only, a breaking change for a provider that
   does not verify them.** A sign-in, and a bearer's first use, makes an account only when one token
   carries `email` and `email_verified: true`; anything less is refused before a key is made (403

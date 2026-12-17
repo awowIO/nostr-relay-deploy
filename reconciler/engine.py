@@ -231,19 +231,18 @@ class Reconciler:
             run.error("relay_unreachable")
             return {}
         self.keeper.prepare()
-        members: set[str] | None = None
-        held: dict[str, frozenset[str]] = {}
+        gateway = self.settings.gateway_pubkey
+        held: dict[str, frozenset[str]] | None = None
         with self._step(run, "enrolling the keeper", pubkey=self.keeper.pubkey):
-            held = self.admin.member_roles()
-            listed = set(held)
-            if self.keeper.pubkey not in listed:
-                self.admin.add(self.keeper.pubkey)
-                listed.add(self.keeper.pubkey)
-                run.did("relay.enroll", pubkey=self.keeper.pubkey)
-            members = listed
-        if members is None:                         # no admin CLI: nothing else can be read or changed
+            listed = self.admin.member_roles()
+            self._ensure_member(run, listed, self.keeper.pubkey)
+            held = listed
+        if held is None:                            # no admin CLI: nothing else can be read or changed
             return self._observed(run, info, None, {}, frozenset())
-        self._enroll_gateway(run, members, held)
+        if gateway is not None and gateway != self.keeper.pubkey:
+            with self._step(run, "enrolling the gateway", pubkey=gateway):
+                self._ensure_member(run, held, gateway)
+        members = set(held)
 
         if run.now < state.quiet_until:
             log.info("the keeper stays quiet for %ds more: the relay rate-limited it, and its budget is filling",
@@ -253,8 +252,8 @@ class Reconciler:
         wanted = set(desired.members)
         kept = {self.keeper.pubkey, *self.settings.relay_allowlist}
         hosted: frozenset[str] | None = frozenset()
-        if self.settings.gateway_pubkey is not None:
-            kept.add(self.settings.gateway_pubkey)
+        if gateway is not None:
+            kept.add(gateway)
             hosted = self._hosted(run)
             kept |= hosted or frozenset()
         # Keys the directory listed once and lists no more, whether or not they are still on the relay
@@ -306,6 +305,10 @@ class Reconciler:
             state.save()
 
         for key in sorted(wanted - members):
+            if key == gateway:
+                # The CLI may have applied the change before timing out. A roleless retry
+                # here would erase those roles. Read them back on the next pass.
+                continue
             with self._step(run, "enrolling a key on the relay", pubkey=key):
                 self.admin.add(key)
                 members.add(key)
@@ -315,23 +318,18 @@ class Reconciler:
                 self._give(run, room, views[room.id], members)
         return self._observed(run, info, members, views, hosted or frozenset())
 
-    def _enroll_gateway(self, run: _Pass, members: set[str], held: dict[str, frozenset[str]]) -> None:
-        """The gateway's key on the relay, in GATEWAY_ROLE when one is named: a relay nobody
-        enrolled it on lets it publish its hosted roster and mint its accounts' invites. Through
-        the admin CLI, so not held back while the keeper stays quiet. ncli's `members add`
-        replaces the roles a record holds, so the gateway's others are named with it, and an
-        enrolled gateway is never added again without one: with no GATEWAY_ROLE it is left as
-        it is."""
-        gateway, role = self.settings.gateway_pubkey, self.settings.gateway_role
-        if gateway is None:
+    def _ensure_member(self, run: _Pass, held: dict[str, frozenset[str]], key: str) -> None:
+        """Enroll the keeper or gateway once, even if they share a key. The admin CLI can
+        do this while the keeper is quiet. `members add` replaces all roles on the record."""
+        role = self.settings.gateway_role if key == self.settings.gateway_pubkey else None
+        roles = held.get(key, frozenset())
+        if key in held and (role is None or role in roles):
             return
-        roles = held.get(gateway, frozenset())
-        if gateway in members and (role is None or role in roles):
-            return
-        with self._step(run, "enrolling the gateway", pubkey=gateway):
-            self.admin.add(gateway, roles | {role} if role else ())
-            members.add(gateway)
-            run.did("relay.enroll", pubkey=gateway)
+        if role:
+            roles = roles | {role}
+        self.admin.add(key, roles)
+        held[key] = roles
+        run.did("relay.enroll", pubkey=key)
 
     def _hosted(self, run: _Pass) -> frozenset[str] | None:
         """The keys on the gateway's hosted roster (`Keeper.hosted_keys`), or None, with the

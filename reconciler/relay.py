@@ -83,15 +83,20 @@ class NcliAdmin:
         """Every key on the relay, with the roles its record holds (ncli leaves `roles` out of a
         record that holds none)."""
         listed = self._run("members", "list")
-        try:
-            held = {member["pubkey"]: member.get("roles", []) for member in listed["members"]}
-        except (KeyError, TypeError, AttributeError) as exc:
-            raise AdminError(f"`ncli relay members list --json` printed no member list: {exc!r}") from exc
-        for pubkey, roles in held.items():
-            if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
-                raise AdminError(f"`ncli relay members list --json` gave {pubkey[:12]}… roles that are not a list of "
-                                 f"role ids: {roles!r}")
-        return {pubkey: frozenset(roles) for pubkey, roles in held.items()}
+        records = listed.get("members") if isinstance(listed, dict) else None
+        if not isinstance(records, list):
+            raise AdminError("`ncli relay members list --json` printed no member list")
+        held = {}
+        for member in records:
+            pubkey = member.get("pubkey") if isinstance(member, dict) else None
+            if not isinstance(pubkey, str) or not _HEX64.fullmatch(pubkey) or pubkey in held:
+                # Picking one of two records can discard roles when we write the member back.
+                raise AdminError("`ncli relay members list --json` gave an invalid or repeated member key")
+            roles = member.get("roles", [])
+            if not isinstance(roles, list) or not all(isinstance(r, str) and r and "\0" not in r for r in roles):
+                raise AdminError(f"`ncli relay members list --json` gave {pubkey[:12]}… invalid roles")
+            held[pubkey] = frozenset(roles)
+        return held
 
     def members(self) -> frozenset[str]:
         return frozenset(self.member_roles())
@@ -100,7 +105,7 @@ class NcliAdmin:
         """`ncli relay members add`: enroll `pubkey` in `roles`. For a key already enrolled, ncli
         replaces the roles its record holds with `roles`: name every role it is to keep."""
         wanted = sorted(set(roles))
-        record = self._run("members", "add", pubkey, *(part for role in wanted for part in ("--role", role)))
+        record = self._run("members", "add", pubkey, *(f"--role={role}" for role in wanted))
         held = record.get("roles", []) if isinstance(record, dict) else None
         if (not isinstance(record, dict) or record.get("pubkey") != pubkey or not isinstance(held, list)
                 or not all(isinstance(role, str) for role in held) or not set(wanted) <= set(held)):
