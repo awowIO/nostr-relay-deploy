@@ -18,7 +18,8 @@ Every `POLL_SECONDS`:
 2. It checks the signature against the pinned keys, that the document is for this tenant and
    relay, that its generation is not older than the last one applied, and that it has not
    expired. A document that fails any of these changes nothing, and the receipt says which.
-3. It applies the difference, removals first:
+3. It enrolls its own key on the relay, and the gateway's (`GATEWAY_PUBKEY`, in `GATEWAY_ROLE`
+   when one is named), where either is missing. Then it applies the difference, removals first:
    1. each listed room is created if it is new; keys the document no longer lists are revoked
       (`topic revoke`: the relay stops serving them the room and the room rotates to a new
       epoch), and role changes that take something away are applied;
@@ -100,7 +101,8 @@ Because it shares the relay's pod, two things follow, and both are costs:
 | `KEEPER_HOME` | no | Default `STATE_DIR/keeper-home`. Point it at a tmpfs. |
 | `RELEASE_NCLI_IMAGE`, `RELEASE_RECONCILER_IMAGE` | yes | The images this data plane was deployed with, each pinned by digest. |
 | `RELEASE_GATEWAY_IMAGE` | no | The gateway image, where one runs. |
-| `GATEWAY_PUBKEY` | with `RELEASE_GATEWAY_IMAGE` | The public key of the gateway's `GATEWAY_NSEC`, `npub1…` or 64 hex: its key stays on the relay, and so do the keys on the hosted roster it signs. See [The relay's members](#the-relays-members). |
+| `GATEWAY_PUBKEY` | with `RELEASE_GATEWAY_IMAGE` | The public key of the gateway's `GATEWAY_NSEC`, `npub1…` or 64 hex: its key is enrolled on the relay and stays there, and so do the keys on the hosted roster it signs. See [The relay's members](#the-relays-members). |
+| `GATEWAY_ROLE` | no | A role of relay.yaml's `membership.roles` (such as `minter`, one whose `can` lists `createclaim`) that the gateway's key is enrolled in and held to. Only with `GATEWAY_PUBKEY`. See [The gateway's own key](#the-gateways-own-key). |
 | `RELAY_ALLOWLIST` | no | Other public keys that stay on the relay though the directory does not list them (`npub1…` or 64 hex, separated by commas or spaces). See [The relay's members](#the-relays-members). |
 
 A value that is missing or malformed stops the process with a message naming every one.
@@ -202,7 +204,8 @@ line or address, and an error is a code: its words stay in the data plane's own 
 
 ## The relay's members
 
-The reconciler enrolls every key the document lists, and evicts every other key but these:
+The reconciler enrolls its own key, the gateway's (`GATEWAY_PUBKEY`) and every key the document
+lists, and evicts every other key but these:
 
 - the keeper's own;
 - `GATEWAY_PUBKEY`, the gateway's own member key;
@@ -219,6 +222,29 @@ So an invite alone no longer keeps anyone on the relay: a guest's key stays from
 only once the directory, the gateway's roster or the allowlist names it. Before the first pass on a
 relay that already has members, compare `ncli relay members list` with the directory, and list in
 `RELAY_ALLOWLIST` whoever is to stay.
+
+### The gateway's own key
+
+Where `GATEWAY_PUBKEY` is set, each pass enrolls that key when the relay does not have it
+(`ncli relay members add`, a `relay.enroll` in the receipt), as it enrolls its own. So a freshly
+deployed relay needs no operator to enroll the gateway. Until a pass has, the relay refuses the
+gateway everything: its hosted roster, and the invite each of its accounts joins with. Like the
+keeper's own enrollment, this goes through the admin CLI, and goes on while the keeper is
+rate-limited.
+
+The relays `hydrate.py` renders let every member mint invite codes (`member_claims = true`), so
+there the gateway's key needs no role and is given none. Where plain members may not mint
+(`memberClaims: false`), a key mints only if it holds a role whose `can` lists `createclaim`.
+Name that role in `GATEWAY_ROLE`: the gateway's key is enrolled in it, and a gateway that lacks it
+at a pass is enrolled in it again. ncli's `members add` replaces the roles a key holds, so any
+other roles the gateway holds are named with it. Without `GATEWAY_ROLE`, a gateway already on the
+relay is never added again, so roles an operator gave it stay. ncli takes any role id and checks
+none: a role relay.yaml does not define grants nothing, and the gateway's invites are then refused
+`restricted`.
+
+On the pass that enrolls it, the gateway has published no hosted roster yet. That pass reports
+`keeper_failed` for the gateway's key and evicts no key the directory never listed (see below).
+The roster is read from the next pass on.
 
 ### The gateway's hosted accounts
 
@@ -238,8 +264,8 @@ admission ends (a refused sign-in, an address the allowlists no longer admit, th
 withdrawal) or its operator suspends it. The reconciler reads the roster at every pass and keeps
 exactly the keys on it: a key that left the roster is evicted at the next pass, like a key that left
 the directory. The reconciler enrolls none of them and gives them no room: enrolling is the
-gateway's own step. The roster names keys, never whose they are, and any member of the relay can
-read it.
+gateway's own step, an invite its own key mints and the account's key redeems. The roster names
+keys, never whose they are, and any member of the relay can read it.
 
 **Where `GATEWAY_PUBKEY` is set, a pass that reads no roster evicts no key the directory never
 listed.** It cannot tell a stranger from the gateway's accounts, so it holds all of them, logs how
@@ -379,8 +405,10 @@ pinned ncli):
 Real in these tests: nostr-mailbox's `LoopbackRelay` and, in Docker, the pinned ncli release
 with its own admin CLI and its own rate limiter; nostr-mailbox's keeper commands inside the
 reconciler and each member's own CLI, so an admission is witnessed by a member that reads the
-room and a removal by one that no longer can; the Ed25519 and BIP-340 signatures; the HTTP to
-everything it dials; `python -m reconciler --once` as a process; `kubectl kustomize` and
+room and a removal by one that no longer can; the gateway's roster publisher and its key's
+invites, refused on a fresh relay and minted once a pass has enrolled it, and, on the pinned ncli,
+a minting role that only a key enrolled in `GATEWAY_ROLE` can use; the Ed25519 and BIP-340
+signatures; the HTTP to everything it dials; `python -m reconciler --once` as a process; `kubectl kustomize` and
 `docker compose config` on what hydrate.py renders, and the reconciler's own settings loader
 reading the environment those write.
 

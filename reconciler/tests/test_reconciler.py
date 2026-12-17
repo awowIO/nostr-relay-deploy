@@ -46,7 +46,7 @@ from nostr_mailbox.event import unsigned, verify_event
 from nostr_mailbox.identity import LocalSigner, create_identity
 from nostr_mailbox.loopback import LoopbackRelay
 from nostr_mailbox.profile import Trust
-from nostr_mailbox.relay import RelayClient, fetch_info
+from nostr_mailbox.relay import RelayClient, RelayRejected, fetch_info
 
 from gateway import roster as gateway_roster
 from gateway.store import Sealer, Store
@@ -268,27 +268,32 @@ class Member:
 
 class LoopbackAdmin:
     """What `ncli relay members …` and `ncli relay invites …` do, on the loopback relay. A
-    stand-in: what ncli itself answers is witnessed against the image below."""
+    stand-in: what ncli itself answers is witnessed against the image below. The loopback relay
+    has no roles of its own, so a role here is a label that grants nothing."""
 
     def __init__(self, relay: LoopbackRelay):
         self.relay = relay
         self.fail: str | None = None
+        self.roles: dict[str, frozenset[str]] = {}
 
     def _check(self) -> None:
         if self.fail:
             raise AdminError(self.fail)
 
-    def members(self) -> frozenset[str]:
+    def member_roles(self) -> dict[str, frozenset[str]]:
         self._check()
-        return frozenset(self.relay.members)
+        return {key: self.roles.get(key, frozenset()) for key in self.relay.members}
 
-    def add(self, pubkey: str) -> None:
+    def add(self, pubkey: str, roles=()) -> None:
+        """As ncli's does: the key's roles are `roles` afterwards, whatever it held before."""
         self._check()
         self.relay.add_member(pubkey)
+        self.roles[pubkey] = frozenset(roles)
 
     def remove(self, pubkey: str) -> None:
         self._check()
         self.relay.remove_member(pubkey)
+        self.roles.pop(pubkey, None)
 
     def open_invites(self, now: int) -> list[str]:
         self._check()
@@ -336,28 +341,40 @@ class World:
 class HostedGateway:
     """The gateway's side of the hosted roster, as the gateway runs it: its own store (a SQLite
     file), its accounts' relay keys, and gateway/roster.py's publisher signing as GATEWAY_NSEC on
-    the relay. What the reconciler reads is what the gateway really wrote."""
+    the relay. What the reconciler reads is what the gateway really wrote. `enrolled`: its key
+    is on the relay already, as an operator's `ncli relay members add` put it there; False is a
+    relay nobody enrolled it on, where the reconciler's first pass does."""
 
-    def __init__(self, tmp_path: Path, relay: LoopbackRelay):
+    def __init__(self, tmp_path: Path, relay: LoopbackRelay, *, enrolled: bool = True):
         self.relay = relay
         self.signer = LocalSigner(secp256k1.generate_secret())
         self.pubkey = self.signer.pubkey
-        relay.add_member(self.pubkey)
+        if enrolled:
+            relay.add_member(self.pubkey)
         self.store = Store(tmp_path / "gateway" / "gateway.db", Sealer(os.urandom(32)))
         self.store.migrate()
         self.roster = gateway_roster.HostedRoster(
             self.store, self.signer, lambda key: RelayClient(relay.url, key, timeout_s=10, auth_url=RELAY_PUBLIC))
 
     def account(self, sub: str) -> str:
-        """A new account, as a sign-in makes one: its key listed first, then enrolled on the relay."""
+        """A new account, as a sign-in makes one: its key listed first, then enrolled on the relay
+        as gateway/provisioning.py enrolls it: the gateway's own key mints a single-use invite
+        (NIP-43), and the account's key redeems it."""
         secret = secp256k1.generate_secret()
         user = self.store.insert_user(sub, f"{sub}@acme.example", None, secret=secret,
                                       pubkey=secp256k1.pubkey_gen(secret).hex(), campaign_key="ab" * 32,
                                       now=time.time(), daily_limit=1000)
         self.roster.publish()
-        self.relay.add_member(user.pubkey)
+        code = self.mint()
+        with RelayClient(self.relay.url, LocalSigner(secret), timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+            client.join(code)
         self.store.mark_joined(sub, time.time())
         return user.pubkey
+
+    def mint(self) -> str:
+        """A single-use invite code, minted over the WebSocket by the gateway's own key."""
+        with RelayClient(self.relay.url, self.signer, timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+            return client.request_invite(relay_pubkey=fetch_info(self.relay.url).self_pubkey)["code"]
 
     def withdraw(self, sub: str) -> None:
         """The account's admission ends, as the Console's withdrawal ends it."""
@@ -591,7 +608,7 @@ def test_the_settings_name_everything_that_is_missing_or_malformed(plane, tmp_pa
     with pytest.raises(config.ConfigError, match="AZURE_FEDERATED_TOKEN_FILE is not set"):
         config.load({**env, "AZURE_IDENTITY": "workload"})
     # Who stays on the relay: a gateway that runs here must be named, or it would be evicted.
-    assert (settings.gateway_pubkey, settings.relay_allowlist) == (None, frozenset())
+    assert (settings.gateway_pubkey, settings.gateway_role, settings.relay_allowlist) == (None, None, frozenset())
     ours = {**env, "RELEASE_GATEWAY_IMAGE": RECONCILER_IMAGE}
     with pytest.raises(config.ConfigError, match="GATEWAY_PUBKEY is not set, and RELEASE_GATEWAY_IMAGE"):
         config.load(ours)
@@ -599,6 +616,13 @@ def test_the_settings_name_everything_that_is_missing_or_malformed(plane, tmp_pa
     assert config.load({**ours, "GATEWAY_PUBKEY": key}).gateway_pubkey == key
     with pytest.raises(config.ConfigError, match="GATEWAY_PUBKEY must be one key"):
         config.load({**ours, "GATEWAY_PUBKEY": f"{key} {'ab' * 32}"})
+    # The relay role the gateway's key is enrolled in, where relay.yaml defines one; none without the key.
+    assert config.load({**ours, "GATEWAY_PUBKEY": key, "GATEWAY_ROLE": "minter"}).gateway_role == "minter"
+    with pytest.raises(config.ConfigError, match="GATEWAY_ROLE is set and GATEWAY_PUBKEY is not"):
+        config.load({**env, "GATEWAY_ROLE": "minter"})
+    for role in ("--admin-url=http://elsewhere", "minter owner", "minter,owner"):
+        with pytest.raises(config.ConfigError, match="GATEWAY_ROLE must be one role id"):
+            config.load({**ours, "GATEWAY_PUBKEY": key, "GATEWAY_ROLE": role})
     pasted = bech32.encode(bech32.NSEC, secp256k1.generate_secret())
     with pytest.raises(config.ConfigError, match="RELAY_ALLOWLIST must list public keys") as refused:
         config.load({**env, "RELAY_ALLOWLIST": pasted})
@@ -1294,17 +1318,25 @@ _WRITE_CONFIG = 'printf "%s" "$RELAY_YAML" > /tmp/relay.yaml && exec "$@"'
 NCLI_CONFIG = "/tmp/relay.yaml"
 
 
-def hydrated_relay_yaml(**changes) -> str:
-    """relay.yaml as hydrate.py renders it from relay.toml.example, with `changes` to its settings."""
+def hydrated_relay_yaml(membership_roles: str = "", **changes) -> str:
+    """relay.yaml as hydrate.py renders it from relay.toml.example, with `changes` to its settings,
+    and `membership_roles` (a `roles:` block) in its `membership`, where the single container's
+    names its owner's role."""
     raw = {**tomllib.loads(hydrate.EXAMPLE_CONFIG.read_text()), **changes}
-    return hydrate.compose_files(hydrate.parse_config(raw, hydrate.EXAMPLE_CONFIG, ["compose"]))["relay.yaml"]
+    rendered = hydrate.compose_files(hydrate.parse_config(raw, hydrate.EXAMPLE_CONFIG, ["compose"]))["relay.yaml"]
+    if not membership_roles:
+        return rendered
+    anchor = "\n  publishAddRemoveEvents:"
+    assert rendered.count(anchor) == 1, "the membership block hydrate.py renders has moved: update this"
+    return rendered.replace(anchor, "\n" + membership_roles.rstrip("\n") + anchor)
 
 
 @pytest.fixture
 def ncli(request, monkeypatch):
     """The pinned ncli release on the hydrated relay.yaml, as compose.yaml runs it: UID 65532, a
     read-only root, its port published on loopback. Yields (container, relay URL). A test may
-    change the hydrated settings with `@pytest.mark.relay_settings(...)`."""
+    change the hydrated settings with `@pytest.mark.relay_settings(...)`, and give the relay roles
+    with its `membership_roles`."""
     problem = docker_problem()
     if problem is not None:
         pytest.skip(problem)
@@ -1489,6 +1521,36 @@ def test_the_two_packages_name_one_roster():
         reconciler_relay.ROSTER_KIND, reconciler_relay.ROSTER_D, reconciler_relay.ROSTER_VERSION)
 
 
+def test_on_a_fresh_relay_the_first_pass_enrolls_the_gateway_so_it_publishes_its_roster_and_mints(
+        plane, tmp_path, relay):
+    """A relay as it is first deployed: nobody has run `ncli relay members add` for the gateway's
+    key, and the relay refuses it everything, its hosted roster and the invite each account joins
+    with. The reconciler's first pass enrolls it beside the keeper. From then on the gateway
+    publishes its roster and mints, and the next pass keeps the account it let in."""
+    hosting = HostedGateway(tmp_path, relay, enrolled=False)
+    world = World(plane, tmp_path, relay.url, LoopbackAdmin(relay), GATEWAY_PUBKEY=bech32.npub(hosting.pubkey))
+    with pytest.raises(RelayRejected, match="membership"):
+        hosting.roster.publish()
+    with pytest.raises(RelayRejected, match="membership"):
+        hosting.mint()
+
+    alice = world.member("alice")
+    receipt = world.apply([alice], [room("eng", {alice: "read-write"})])
+    keeper = world.keeper.pubkey
+    assert actions(receipt)[:2] == [("relay.enroll", None, keeper, None), ("relay.enroll", None, hosting.pubkey, None)]
+    assert relay.members == {keeper, hosting.pubkey, alice.pubkey}
+    # Enrolled this pass, the gateway has published no roster yet: no key outside the directory
+    # could be told from its accounts, and the receipt says so for its key.
+    assert receipt["errors"] == [{"code": "keeper_failed", "pubkey": hosting.pubkey}]
+
+    ada = hosting.account("ada")                    # listed on its roster, then enrolled with the gateway's invite
+    assert ada in relay.members
+    receipt = world.run()
+    assert receipt["status"] == "applied", receipt["errors"]
+    assert receipt["audit"] == [], "an enrolled gateway is not enrolled again, and its account stays"
+    assert receipt["observed"]["members"] == {"enrolled": 4, "managed": 1, "hosted": 1}
+
+
 def test_the_gateways_accounts_in_good_standing_stay_and_leave_with_their_admission(plane, tmp_path, relay):
     """A gateway makes a relay key for each of its accounts, and no directory lists those. With the
     gateway's hosted roster the reconciler keeps exactly them beside the directory's keys: a stranger
@@ -1595,3 +1657,60 @@ def test_a_rate_limited_keeper_reads_no_roster_and_evicts_no_stranger(plane, tmp
     assert ada in relay.members and "rate_limited" in codes(world.run()), "quiet for one window: still nothing read"
     world.ahead += world.settings.limit_window_s + 1
     assert ("relay.evict", None, ada, None) in actions(world.run())
+
+
+# A role of relay.yaml's own that lets a key mint invite codes, on a relay whose plain members may not.
+MINTER_ROLES = "  roles:\n    minter:\n      label: Minter\n      can: [createclaim]\n"
+
+
+@pytest.mark.relay_settings(member_claims=False, events_per_minute=6000, membership_roles=MINTER_ROLES)
+def test_on_the_pinned_ncli_the_gateway_is_held_to_the_role_it_mints_in(ncli, plane, tmp_path):
+    """A relay whose plain members mint nothing (`memberClaims: false`), and whose minting role the
+    gateway's key is to hold (GATEWAY_ROLE). The pinned ncli refuses the gateway's invite until a
+    pass enrolls it in that role; then it mints, and its account joins. ncli's `members add`
+    replaces a key's roles, so a gateway added again without the role, or in another, is put back
+    in it at the next pass, with what else it holds."""
+    name, url = ncli
+    gateway = LocalSigner(secp256k1.generate_secret())
+    world = World(plane, tmp_path, url, NcliAdmin(NCLI_CONFIG, timeout_s=60, exec_prefix=("docker", "exec", name)),
+                  GATEWAY_PUBKEY=gateway.pubkey, GATEWAY_ROLE="minter")
+    relay_key = fetch_info(url).self_pubkey
+
+    def mint(signer) -> str:
+        with RelayClient(url, signer, timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+            return client.request_invite(relay_pubkey=relay_key)["code"]
+
+    def held() -> frozenset[str]:
+        return world.admin.member_roles()[gateway.pubkey]
+
+    with pytest.raises(RelayRejected):
+        mint(gateway)
+    alice = world.member("alice")
+    receipt = world.apply([alice], [room("eng", {alice: "read-write"})])
+    keeper = world.keeper.pubkey
+    assert actions(receipt)[:2] == [("relay.enroll", None, keeper, None), ("relay.enroll", None, gateway.pubkey, None)]
+    assert held() == {"minter"} and world.admin.member_roles()[keeper] == frozenset()
+
+    # The role is what mints: the gateway's code admits its account, and a plain member mints nothing.
+    account = LocalSigner(secp256k1.generate_secret())
+    with RelayClient(url, account, timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+        client.join(mint(gateway))
+    with pytest.raises(RelayRejected, match="restricted"):
+        mint(alice.signer())
+    with RelayClient(url, gateway, timeout_s=10, auth_url=RELAY_PUBLIC) as client:
+        client.publish(client.sign(gateway_roster.KIND, [["d", gateway_roster.D_TAG]],
+                                   gateway_roster.content([account.pubkey])))
+    receipt = world.run()
+    assert receipt["status"] == "applied" and receipt["audit"] == [], receipt
+    assert receipt["observed"]["members"] == {"enrolled": 4, "managed": 1, "hosted": 1}
+
+    # Added again by hand without the role, then in another one.
+    world.admin.add(gateway.pubkey)
+    assert held() == frozenset()
+    with pytest.raises(RelayRejected, match="restricted"):
+        mint(gateway)
+    assert actions(world.run()) == [("relay.enroll", None, gateway.pubkey, None)] and held() == {"minter"}
+    world.admin.add(gateway.pubkey, ["moderator"])
+    assert actions(world.run()) == [("relay.enroll", None, gateway.pubkey, None)]
+    assert held() == {"minter", "moderator"}
+    assert mint(gateway) and world.run()["audit"] == []

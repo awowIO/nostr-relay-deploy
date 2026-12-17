@@ -3,7 +3,9 @@
     1. Ask the control plane for the desired state, as the data plane's identity (azure.py).
     2. Check its signature against the pinned keys, that it is for this tenant and relay, that
        its generation is not older than the last one applied, and that it has not expired.
-    3. Compare it with what the relay holds, and apply the difference, removals first:
+    3. Enroll the keeper's key on the relay, and the gateway's (GATEWAY_PUBKEY) in its role
+       (GATEWAY_ROLE), where either is missing. Then compare the document with what the relay
+       holds, and apply the difference, removals first:
          a. each listed room: created if it is new; keys the document no longer lists are
             revoked (the room rotates), and roles that take something away are applied;
          b. every key on the relay that is neither in the directory, nor the keeper's, nor the
@@ -230,8 +232,10 @@ class Reconciler:
             return {}
         self.keeper.prepare()
         members: set[str] | None = None
+        held: dict[str, frozenset[str]] = {}
         with self._step(run, "enrolling the keeper", pubkey=self.keeper.pubkey):
-            listed = set(self.admin.members())
+            held = self.admin.member_roles()
+            listed = set(held)
             if self.keeper.pubkey not in listed:
                 self.admin.add(self.keeper.pubkey)
                 listed.add(self.keeper.pubkey)
@@ -239,6 +243,7 @@ class Reconciler:
             members = listed
         if members is None:                         # no admin CLI: nothing else can be read or changed
             return self._observed(run, info, None, {}, frozenset())
+        self._enroll_gateway(run, members, held)
 
         if run.now < state.quiet_until:
             log.info("the keeper stays quiet for %ds more: the relay rate-limited it, and its budget is filling",
@@ -309,6 +314,24 @@ class Reconciler:
             if room.id in views:
                 self._give(run, room, views[room.id], members)
         return self._observed(run, info, members, views, hosted or frozenset())
+
+    def _enroll_gateway(self, run: _Pass, members: set[str], held: dict[str, frozenset[str]]) -> None:
+        """The gateway's key on the relay, in GATEWAY_ROLE when one is named: a relay nobody
+        enrolled it on lets it publish its hosted roster and mint its accounts' invites. Through
+        the admin CLI, so not held back while the keeper stays quiet. ncli's `members add`
+        replaces the roles a record holds, so the gateway's others are named with it, and an
+        enrolled gateway is never added again without one: with no GATEWAY_ROLE it is left as
+        it is."""
+        gateway, role = self.settings.gateway_pubkey, self.settings.gateway_role
+        if gateway is None:
+            return
+        roles = held.get(gateway, frozenset())
+        if gateway in members and (role is None or role in roles):
+            return
+        with self._step(run, "enrolling the gateway", pubkey=gateway):
+            self.admin.add(gateway, roles | {role} if role else ())
+            members.add(gateway)
+            run.did("relay.enroll", pubkey=gateway)
 
     def _hosted(self, run: _Pass) -> frozenset[str] | None:
         """The keys on the gateway's hosted roster (`Keeper.hosted_keys`), or None, with the

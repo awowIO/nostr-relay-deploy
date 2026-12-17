@@ -54,7 +54,7 @@ constraint-dependencies = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "gateway/tests", "reconciler/tests"]
-markers = ["relay_settings: relay.toml.example settings a test's ncli relay is hydrated with instead"]
+markers = ["relay_settings: relay.toml.example settings a test's ncli relay is hydrated with instead, and membership_roles: a roles block for its membership"]
 
 [tool.ruff]
 line-length = 108
