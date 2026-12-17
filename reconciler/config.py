@@ -25,6 +25,8 @@ _RELAY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _CAMPAIGN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9./_:-]*@(sha256:[0-9a-f]{64})")
 _AUDIENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._-]*")
+# A role id of relay.yaml `membership.roles`, passed to ncli as one argument: never one it could read as a flag.
+_ROLE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 
 
 class ConfigError(Exception):
@@ -98,8 +100,9 @@ class Settings:
     running_images: dict[str, str]      # component -> the digest this data plane was deployed with
     token_file: Path | None = None      # token_file: the projected service account token, for CONTROL_AUDIENCE
     # The keys that stay on the relay beside the directory's and the keeper's; every other is evicted.
-    gateway_pubkey: str | None = None   # the gateway's own member key, where one runs
+    gateway_pubkey: str | None = None   # the gateway's own member key, where one runs: enrolled, and kept
     relay_allowlist: frozenset[str] = frozenset()       # whoever else this data plane's operator names
+    gateway_role: str | None = None     # the gateway's required role in relay.yaml `membership.roles`
 
     @property
     def desired_state_url(self) -> str:
@@ -211,18 +214,26 @@ def load(env: Mapping[str, str]) -> Settings:
             except ConfigError as exc:
                 problems.append(str(exc))
 
-    kept: dict[str, frozenset[str]] = {}
-    for name in ("GATEWAY_PUBKEY", "RELAY_ALLOWLIST"):
-        kept[name] = frozenset()
+    gateway_keys = env.get("GATEWAY_PUBKEY", "").split()
+    gateway_pubkey = None
+    if gateway_keys:
         try:
-            kept[name] = _pubkeys(env.get(name, ""), name)
-        except ConfigError as exc:
-            problems.append(str(exc))
-    if len(kept["GATEWAY_PUBKEY"]) > 1:
-        problems.append("GATEWAY_PUBKEY must be one key, the gateway's own. Others belong in RELAY_ALLOWLIST")
-    elif "gateway" in running and not env.get("GATEWAY_PUBKEY", "").strip():
+            [key] = gateway_keys
+            gateway_pubkey = bech32.pubkey_hex(key)
+        except ValueError:
+            problems.append("GATEWAY_PUBKEY must be one key, npub1… or 64 hex. Others belong in RELAY_ALLOWLIST")
+    elif "gateway" in running:
         problems.append("GATEWAY_PUBKEY is not set, and RELEASE_GATEWAY_IMAGE says a gateway runs here: name the public "
                         "key of its GATEWAY_NSEC, or the reconciler would evict it from the relay")
+    gateway_role = checked("GATEWAY_ROLE", _ROLE, "one role id of relay.yaml `membership.roles`, such as minter",
+                           optional=True)
+    if gateway_role and not gateway_keys:
+        problems.append("GATEWAY_ROLE is set and GATEWAY_PUBKEY is not: it names the relay role of the gateway's key")
+    try:
+        relay_allowlist = _pubkeys(env.get("RELAY_ALLOWLIST", ""), "RELAY_ALLOWLIST")
+    except ConfigError as exc:
+        problems.append(str(exc))
+        relay_allowlist = frozenset()
 
     state_dir = Path(env.get("STATE_DIR", "").strip() or "/var/lib/crosswire-reconciler")
     keeper_home = Path(env.get("KEEPER_HOME", "").strip() or state_dir / "keeper-home")
@@ -242,7 +253,7 @@ def load(env: Mapping[str, str]) -> Settings:
         state_dir=state_dir, keeper_home=keeper_home, poll_seconds=int(poll) if poll.isdigit() and poll.isascii() else 0,
         limit_window_s=int(window) if window.isdigit() and window.isascii() else 0,
         relay_timeout_s=relay_timeout, running_images=running, token_file=service_token,
-        gateway_pubkey=next(iter(kept["GATEWAY_PUBKEY"]), None), relay_allowlist=kept["RELAY_ALLOWLIST"])
+        gateway_pubkey=gateway_pubkey, gateway_role=gateway_role or None, relay_allowlist=relay_allowlist)
     if problems:
         raise ConfigError("the reconciler's environment is not complete:\n  - " + "\n  - ".join(problems))
     return settings

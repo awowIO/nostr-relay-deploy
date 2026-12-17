@@ -25,6 +25,7 @@ import json
 import logging
 import re
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
 from nostr_mailbox import bech32, cli, identity, secp256k1
@@ -78,15 +79,38 @@ class NcliAdmin:
         except json.JSONDecodeError as exc:
             raise AdminError(f"`{shown} …` did not print JSON: {exc}") from exc
 
-    def members(self) -> frozenset[str]:
+    def member_roles(self) -> dict[str, frozenset[str]]:
+        """Every key on the relay, with the roles its record holds (ncli leaves `roles` out of a
+        record that holds none)."""
         listed = self._run("members", "list")
-        try:
-            return frozenset(member["pubkey"] for member in listed["members"])
-        except (KeyError, TypeError) as exc:
-            raise AdminError(f"`ncli relay members list --json` printed no member list: {exc!r}") from exc
+        records = listed.get("members") if isinstance(listed, dict) else None
+        if not isinstance(records, list):
+            raise AdminError("`ncli relay members list --json` printed no member list")
+        held = {}
+        for member in records:
+            pubkey = member.get("pubkey") if isinstance(member, dict) else None
+            if not isinstance(pubkey, str) or not _HEX64.fullmatch(pubkey) or pubkey in held:
+                # Picking one of two records can discard roles when we write the member back.
+                raise AdminError("`ncli relay members list --json` gave an invalid or repeated member key")
+            roles = member.get("roles", [])
+            if not isinstance(roles, list) or not all(isinstance(r, str) and r and "\0" not in r for r in roles):
+                raise AdminError(f"`ncli relay members list --json` gave {pubkey[:12]}… invalid roles")
+            held[pubkey] = frozenset(roles)
+        return held
 
-    def add(self, pubkey: str) -> None:
-        self._run("members", "add", pubkey)
+    def members(self) -> frozenset[str]:
+        return frozenset(self.member_roles())
+
+    def add(self, pubkey: str, roles: Iterable[str] = ()) -> None:
+        """`ncli relay members add`: enroll `pubkey` in `roles`. For a key already enrolled, ncli
+        replaces the roles its record holds with `roles`: name every role it is to keep."""
+        wanted = sorted(set(roles))
+        record = self._run("members", "add", pubkey, *(f"--role={role}" for role in wanted))
+        held = record.get("roles", []) if isinstance(record, dict) else None
+        if (not isinstance(record, dict) or record.get("pubkey") != pubkey or not isinstance(held, list)
+                or not all(isinstance(role, str) for role in held) or not set(wanted) <= set(held)):
+            raise AdminError(f"`ncli relay members add` did not enroll {pubkey[:12]}… in roles {wanted}: it answered "
+                             f"{json.dumps(record, sort_keys=True)}")
 
     def remove(self, pubkey: str) -> None:
         self._run("members", "remove", pubkey)
